@@ -5,22 +5,22 @@ mod approval_modal;
 use agent_onboarding::{AgentOnboardingPaneWidgetRefExt, OnboardingAction};
 use agent_panel::{AgentFeedItem, AgentPaneAction, AgentPaneWidgetRefExt};
 use approval_modal::{ApprovalModalAction, ApprovalModalWidgetRefExt, PendingApprovalView};
-use dorobot_agent_bridge::{
-    probe_all_runtimes, serve_env_mcp_stdio, write_owner_only_file, AgentControllable, AgentError,
-    AgentOrigin, AgentPolicy, BridgeCredentials, BridgeEvent, ChatModel, HostSecurityDispatcher,
-    LocalAgentProfile, ProviderProbe, RuntimeKind,
-};
 #[cfg(unix)]
 use dorobot_agent_bridge::ControlSocketServer;
+use dorobot_agent_bridge::{
+    probe_all_runtimes, serve_env_mcp_stdio, types::AccountPreference, write_owner_only_file,
+    AgentControllable, AgentError, AgentOrigin, AgentPolicy, BridgeCredentials, BridgeEvent,
+    ChatModel, HostSecurityDispatcher, LocalAgentProfile, ProviderProbe, RuntimeKind,
+};
 use dorobot_plugin_aisle::{
-    scene_editor::SceneEditorPaneWidgetRefExt,
-    task_binding::TaskBindingWidgetRefExt,
-    trial_evidence::TrialEvidenceWidgetRefExt,
-    AislePlugin,
+    scene_editor::SceneEditorPaneWidgetRefExt, task_binding::TaskBindingWidgetRefExt,
+    trial_evidence::TrialEvidenceWidgetRefExt, AislePlugin,
 };
 use dorobot_studio_core::{
     api::{
-        aisle::{Action as AisleAction, Planner as AislePlanner, Robot, REFERENCE as AISLE_REFERENCE},
+        aisle::{
+            Action as AisleAction, Planner as AislePlanner, Robot, REFERENCE as AISLE_REFERENCE,
+        },
         files::FileBackend,
         Backend, Intent, Screen,
     },
@@ -56,15 +56,21 @@ fn agent_profile_path() -> std::path::PathBuf {
     dorobot_studio_core::runtime::user_data().join("agent_profile.json")
 }
 
-fn load_agent_profile(probes: &[ProviderProbe]) -> LocalAgentProfile {
+fn load_agent_profile(probes: &[ProviderProbe]) -> (LocalAgentProfile, AccountPreference) {
     if let Ok(bytes) = std::fs::read(agent_profile_path()) {
-        if let Ok(profile) = serde_json::from_slice::<LocalAgentProfile>(&bytes) {
-            return profile;
+        if let Ok(mut profile) = serde_json::from_slice::<LocalAgentProfile>(&bytes) {
+            let preference = if profile.connected {
+                AccountPreference::Selected
+            } else {
+                AccountPreference::Disconnected
+            };
+            profile.connected = false;
+            return (profile, preference);
         }
     }
     // Auto-select the first locally installed CLI runtime (Codex -> Claude -> Octos)
     // matching Hagency Desktop's local-first onboarding model.
-    let first_installed = [RuntimeKind::Codex, RuntimeKind::ClaudeCode, RuntimeKind::Octos]
+    let first_installed = RuntimeKind::ALL
         .into_iter()
         .find(|rt| probes.iter().any(|p| p.runtime == *rt && p.installed));
     let runtime = first_installed.unwrap_or(RuntimeKind::Codex);
@@ -73,14 +79,15 @@ fn load_agent_profile(probes: &[ProviderProbe]) -> LocalAgentProfile {
         .first()
         .map(|(id, _)| id.clone())
         .unwrap_or_else(|| "gpt-5.4".into());
-    LocalAgentProfile {
-        runtime,
-        model_or_profile: default_model,
-        reasoning_effort: "medium".into(),
-        policy: AgentPolicy::PreviewFirst,
-        custom_workspace: None,
-        connected: first_installed.is_some(),
-    }
+    (
+        LocalAgentProfile {
+            runtime,
+            model_or_profile: default_model,
+            connected: false,
+            ..LocalAgentProfile::default()
+        },
+        AccountPreference::FirstVerified,
+    )
 }
 
 fn save_agent_profile(profile: &LocalAgentProfile) {
@@ -305,6 +312,8 @@ struct App {
     #[rust]
     agent_profile: LocalAgentProfile,
     #[rust]
+    account_preference: AccountPreference,
+    #[rust]
     provider_probes: Vec<ProviderProbe>,
     #[rust]
     agent_feed: Vec<AgentFeedItem>,
@@ -315,7 +324,7 @@ struct App {
     #[rust]
     agent_rx: Option<mpsc::Receiver<BridgeEvent>>,
     #[rust]
-    qual_rx: Option<mpsc::Receiver<ProviderProbe>>,
+    account_checks: Vec<(RuntimeKind, mpsc::Receiver<ProviderProbe>)>,
     #[rust]
     agent_streaming_active: bool,
     #[rust]
@@ -1611,21 +1620,58 @@ impl App {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir())
             .unwrap_or_else(dorobot_studio_core::runtime::root);
-        let (tx, rx) = mpsc::channel::<ProviderProbe>();
-        self.qual_rx = Some(rx);
-        std::thread::Builder::new()
-            .name("aisle-native-qualify".into())
-            .spawn(move || {
-                for rt in runtimes {
-                    let probe = dorobot_agent_bridge::qualify_runtime(rt, &cwd);
-                    if tx.send(probe).is_err() {
-                        break;
-                    }
+        for rt in runtimes {
+            if self
+                .account_checks
+                .iter()
+                .any(|(pending, _)| *pending == rt)
+            {
+                continue;
+            }
+            let (tx, rx) = mpsc::channel();
+            let cwd = cwd.clone();
+            if std::thread::Builder::new()
+                .name(format!("aisle-check-{}", rt.default_binary()))
+                .spawn(move || {
+                    let _ = tx.send(dorobot_agent_bridge::qualify_runtime(rt, &cwd));
                     SignalToUI::set_ui_signal();
+                })
+                .is_ok()
+            {
+                self.account_checks.push((rt, rx));
+            } else if let Some(p) = self.provider_probes.iter_mut().find(|p| p.runtime == rt) {
+                p.auth_detail = Some("Local account check could not start.".into());
+            }
+        }
+    }
+
+    fn reuse_verified_account(&mut self) {
+        let target = self
+            .account_preference
+            .verified_runtime(self.agent_profile.runtime, &self.provider_probes);
+        self.agent_profile.connected = target.is_some();
+        if let Some(rt) = target {
+            let models = agent_onboarding::runtime_models(rt, &self.provider_probes);
+            let live_catalog = self
+                .provider_probes
+                .iter()
+                .any(|p| p.runtime == rt && !p.live_models.is_empty());
+            if rt != self.agent_profile.runtime
+                || (live_catalog
+                    && !models
+                        .iter()
+                        .any(|(id, _)| id == &self.agent_profile.model_or_profile))
+            {
+                if let Some((id, _)) = models.first() {
+                    self.agent_profile.model_or_profile = id.clone();
                 }
-            })
-            .ok();
+            }
+            self.agent_profile.runtime = rt;
+            self.account_preference = AccountPreference::Selected;
+        }
+        self.sync_bus_profile();
     }
 
     fn execute_native_agent_actions(&mut self, cx: &mut Cx) {
@@ -1814,32 +1860,25 @@ impl App {
 
     fn poll_agent_bridge(&mut self) -> bool {
         let mut changed = false;
-        if let Some(rx) = &self.qual_rx {
-            while let Ok(probe) = rx.try_recv() {
-                changed = true;
-                if let Some(slot) = self
-                    .provider_probes
-                    .iter_mut()
-                    .find(|p| p.runtime == probe.runtime)
-                {
-                    *slot = probe.clone();
-                } else {
-                    self.provider_probes.push(probe.clone());
-                }
-                if probe.runtime == self.agent_profile.runtime {
-                    if !probe.live_models.is_empty()
-                        && !probe
-                            .live_models
-                            .iter()
-                            .any(|(id, _)| id == &self.agent_profile.model_or_profile)
-                    {
-                        self.agent_profile.model_or_profile = probe.live_models[0].0.clone();
-                    }
-                    if probe.auth_verified && agent_profile_path().is_file() {
-                        self.agent_profile.connected = true;
+        self.account_checks.retain(|(rt, rx)| {
+            let result = rx.try_recv();
+            if matches!(result, Err(mpsc::TryRecvError::Empty)) {
+                return true;
+            }
+            if let Some(slot) = self.provider_probes.iter_mut().find(|p| p.runtime == *rt) {
+                match result {
+                    Ok(probe) => *slot = probe,
+                    Err(_) => {
+                        slot.auth_verified = false;
+                        slot.auth_detail = Some("Local account check did not finish.".into());
                     }
                 }
             }
+            changed = true;
+            false
+        });
+        if changed {
+            self.reuse_verified_account();
         }
         if let Some(rx) = &self.agent_rx {
             while let Ok(ev) = rx.try_recv() {
@@ -3036,11 +3075,11 @@ impl MatchEvent for App {
             .expect("Mount navigation");
         self.apply_tab_symbols(cx);
         self.provider_probes = probe_all_runtimes();
-        let has_saved_profile = agent_profile_path().is_file();
-        self.agent_profile = load_agent_profile(&self.provider_probes);
+        (self.agent_profile, self.account_preference) = load_agent_profile(&self.provider_probes);
         // Hagency-style first-run onboarding on interactive desktop launches when no saved profile exists.
-        if !has_saved_profile && std::env::var_os("DOROBOT_UX_REPORT").is_none() {
-            self.agent_profile.connected = false;
+        if self.account_preference == AccountPreference::FirstVerified
+            && std::env::var_os("DOROBOT_UX_REPORT").is_none()
+        {
             self.onboarding_open = true;
         }
         self.spawn_native_qualification(RuntimeKind::ALL.to_vec());
@@ -3205,12 +3244,14 @@ impl MatchEvent for App {
                 return;
             }
             OnboardingAction::SelectRuntime(rt) => {
+                self.account_preference = AccountPreference::Selected;
                 self.agent_profile.runtime = rt;
                 let models = agent_onboarding::runtime_models(rt, &self.provider_probes);
                 if let Some((first_id, _)) = models.first() {
                     self.agent_profile.model_or_profile = first_id.clone();
                 }
                 self.agent_profile.reasoning_effort = "medium".into();
+                self.reuse_verified_account();
                 self.sync(cx);
                 return;
             }
@@ -3231,6 +3272,8 @@ impl MatchEvent for App {
             }
             OnboardingAction::ConnectLocal => {
                 let rt = self.agent_profile.runtime;
+                self.account_preference = AccountPreference::Selected;
+                if self.account_checks.iter().any(|(pending, _)| *pending == rt) { return; }
                 let verified = self
                     .provider_probes
                     .iter()
@@ -3274,6 +3317,7 @@ impl MatchEvent for App {
                 return;
             }
             OnboardingAction::DisconnectLocal => {
+                self.account_preference = AccountPreference::Disconnected;
                 self.agent_profile.connected = false;
                 save_agent_profile(&self.agent_profile);
                 self.sync(cx);

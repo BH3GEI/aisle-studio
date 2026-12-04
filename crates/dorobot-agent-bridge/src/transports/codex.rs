@@ -525,11 +525,8 @@ pub fn qualify_codex_native(
 
     let (auth_verified, account_label, auth_detail) = match acct {
         Ok(val) => {
-            let account_obj = val.get("account").filter(|v| !v.is_null());
-            let requires_auth = val
-                .get("requiresOpenaiAuth")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let account_obj = val.get("account").and_then(Value::as_object);
+            let requires_auth = val.get("requiresOpenaiAuth").and_then(Value::as_bool);
             if let Some(acc) = account_obj {
                 let kind = acc
                     .get("type")
@@ -555,7 +552,7 @@ pub fn qualify_codex_native(
                     Some(label),
                     Some("Verified via native codex app-server account/read".into()),
                 )
-            } else if !requires_auth {
+            } else if requires_auth == Some(false) {
                 (
                     true,
                     Some("Custom provider".into()),

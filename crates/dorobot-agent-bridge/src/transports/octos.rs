@@ -557,6 +557,125 @@ pub fn parse_octos_frame(frame: &Value) -> Option<BridgeEvent> {
     }
 }
 
+/// Ask the same OUP runtime used for turns which provider each profile selects.
+/// The CLI reports credential availability without revealing credential values.
+pub(super) fn profiles_with_credentials(
+    binary: &Path,
+    cwd: &Path,
+    profiles: &[String],
+) -> Result<Vec<String>, AgentError> {
+    if profiles.is_empty() {
+        return Ok(Vec::new());
+    }
+    let auth_summary = |args: &[&str]| {
+        let mut cmd = Command::new(binary);
+        cmd.args(args).current_dir(cwd);
+        apply_sanitized_env(&mut cmd, None);
+        cmd.output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    let oauth = auth_summary(&["auth", "status"]);
+    let cfg = OctosLaunchConfig {
+        binary: binary.to_owned(),
+        mode: OctosMode::OupStdio,
+        cwd: cwd.to_owned(),
+        instance_data_dir: None,
+        provider: None,
+        model: None,
+        ack_timeout_ms: 15_000,
+    };
+    let mut session = OctosStdioSession::spawn(&cfg, None)?;
+    session.handshake()?;
+    let mut ready = Vec::new();
+    for id in profiles {
+        let status = match session.rpc_call_str_id("profile/llm/list", json!({ "profile_id": id })) {
+            Ok(status) if status["profile_id"].as_str() == Some(id.as_str()) => status,
+            Ok(_) | Err(AgentError::Protocol(_)) => continue,
+            Err(err) => return Err(err),
+        };
+        let primary = &status["primary"];
+        if primary["model_id"].as_str().unwrap_or_default().is_empty() {
+            continue;
+        }
+        let key_name = primary["api_key_env"].as_str().unwrap_or_default();
+        let keys = if key_name.is_empty() {
+            String::new()
+        } else {
+            auth_summary(&["auth", "keys", "--profile", id])
+        };
+        if has_profile_credential(primary, &keys, &oauth) {
+            ready.push(id.clone());
+        }
+    }
+    Ok(ready)
+}
+
+fn has_profile_credential(primary: &Value, keys: &str, oauth: &str) -> bool {
+    let key = primary["api_key_env"].as_str();
+    let has_key = keys
+        .lines()
+        .filter_map(|line| line.trim().rsplit_once(": "))
+        .any(|(name, status)| {
+            key.is_some()
+                && name.split_whitespace().next() == key
+                && matches!(status, "available" | "plaintext")
+        });
+    has_key
+        || oauth
+            .lines()
+            .filter_map(|line| line.trim().split_once(": "))
+            .any(|(name, status)| {
+                status.starts_with("active [")
+                    && [primary["family_id"].as_str(), primary["route_id"].as_str()]
+                        .contains(&Some(name))
+            })
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+
+    #[test]
+    fn profile_credentials_must_match_the_selected_provider() {
+        let primary = json!({"api_key_env": "TEST_API_KEY", "family_id": "test-provider"});
+        assert!(has_profile_credential(
+            &primary,
+            "  TEST_API_KEY (work): available",
+            ""
+        ));
+        assert!(has_profile_credential(
+            &primary,
+            "  TEST_API_KEY: plaintext",
+            ""
+        ));
+        assert!(has_profile_credential(
+            &primary,
+            "",
+            "  test-provider: active [oauth]"
+        ));
+        assert!(!has_profile_credential(&primary, "backend: keychain (available)\n  OTHER_KEY: available\n  TEST_API_KEY: missing from keychain!", "  other: active [oauth]\n  test-provider: expired [oauth]"));
+    }
+
+    #[test]
+    fn profile_discovery_handles_manifests_without_directories_and_disabled_profiles() {
+        let dir = crate::security::short_runtime_dir("octos-profiles").unwrap();
+        std::fs::create_dir(dir.join("disabled")).unwrap();
+        std::fs::create_dir(dir.join("legacy")).unwrap();
+        std::fs::write(
+            dir.join("disabled.json"),
+            r#"{"id":"disabled","enabled":false}"#,
+        )
+        .unwrap();
+        assert!(list_profiles(&dir).is_empty());
+        std::fs::write(dir.join("new.json"), r#"{"id":"new","enabled":true}"#).unwrap();
+        assert_eq!(list_profiles(&dir), vec!["new"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// Discovers local Octos profile IDs from `$OCTOS_HOME/profiles` or `~/.octos/profiles`
 /// without reading any secret credentials (`hagency-runtime/src/octos/profile_binding.rs` pattern).
 pub fn discover_local_profiles() -> Vec<String> {
@@ -566,36 +685,36 @@ pub fn discover_local_profiles() -> Vec<String> {
     let Some(root) = base else {
         return Vec::new();
     };
-    let profiles_dir = root.join("profiles");
+    list_profiles(&root.join("profiles"))
+}
+
+fn list_profiles(profiles_dir: &Path) -> Vec<String> {
+    #[derive(serde::Deserialize)]
+    struct ProfileHeader {
+        id: Option<String>,
+        enabled: Option<bool>,
+    }
     let mut enabled_ids = Vec::new();
     let mut fallback_ids = Vec::new();
     let mut saw_manifest = false;
-    if let Ok(entries) = std::fs::read_dir(&profiles_dir) {
+    if let Ok(entries) = std::fs::read_dir(profiles_dir) {
         for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if !is_valid_profile_id(name) || name == "skill-output" {
-                        continue;
-                    }
-                    let manifest = profiles_dir.join(format!("{name}.json"));
-                    if manifest.is_file() {
-                        saw_manifest = true;
-                        let is_enabled = std::fs::read_to_string(&manifest)
-                            .ok()
-                            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                            .and_then(|v| v.get("enabled").and_then(Value::as_bool))
-                            .unwrap_or(true);
-                        if is_enabled {
-                            enabled_ids.push(name.to_owned());
-                        }
-                    } else {
-                        fallback_ids.push(name.to_owned());
-                    }
-                }
+            let path = entry.path();
+            let Some(name) = path.file_stem().and_then(|n| n.to_str()) else { continue };
+            if !is_valid_profile_id(name) || name == "skill-output" { continue; }
+            if path.is_dir() && path.extension().is_none() {
+                fallback_ids.push(name.to_owned());
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("json") && path.is_file() {
+                let header = std::fs::File::open(&path).ok()
+                    .and_then(|file| serde_json::from_reader::<_, ProfileHeader>(BufReader::new(file)).ok());
+                let Some(header) = header else { continue };
+                if header.id.as_deref() != Some(name) && !(header.id.is_none() && profiles_dir.join(name).is_dir()) { continue; }
+                saw_manifest = true;
+                if header.enabled.unwrap_or(true) { enabled_ids.push(name.to_owned()); }
             }
         }
     }
-    let mut ids = if saw_manifest && !enabled_ids.is_empty() {
+    let mut ids = if saw_manifest {
         enabled_ids
     } else {
         fallback_ids

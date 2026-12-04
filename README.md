@@ -16,6 +16,12 @@ For a first run, choose **Robot → Unitree G1**, continue through **Scene → T
 
 [Build and verify the installer](tools/release/README.md)
 
+## Use an existing agent account
+
+Open **Agent setup** to see the Codex, Claude Code, and Octos installations Studio detected on this computer. On first launch, Studio checks each CLI and connects the first verified runtime in that order. Choose another signed-in runtime to switch. A saved provider selection or explicit disconnect takes precedence on later launches.
+
+Codex and Claude Code reuse their own signed-in sessions. For Octos, choose a local profile whose selected provider has an available credential. Credentials stay with the CLI. If you sign in or change a profile while Studio is open, select that runtime and click **Check local account**.
+
 ## Run from source
 
 The tested setup uses an Apple Silicon Mac, Rust, Python 3.13, uv, FFmpeg with development headers, and a GPU supported by Nexus. From this repository:

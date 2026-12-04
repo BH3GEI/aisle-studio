@@ -397,6 +397,8 @@ pub struct AgentOnboardingPane {
     #[rust]
     effort_ids: Vec<String>,
     #[rust]
+    runtime_statuses: Option<[Option<bool>; 3]>,
+    #[rust]
     applied_theme_rev: u64,
     #[rust]
     applied_lang: Option<i18n::Language>,
@@ -645,12 +647,37 @@ impl AgentOnboardingPaneRef {
         );
 
         // Runtime dropdown
+        let cur_lang = i18n::language();
+        let lang_changed = inner.applied_lang != Some(cur_lang);
+        let statuses = RuntimeKind::ALL.map(|rt| {
+            probes
+                .iter()
+                .find(|p| p.runtime == rt && p.installed)
+                .map(|p| p.auth_verified)
+        });
+        let rt_drop = inner.view.drop_down(cx, ids!(ob_runtime));
+        if inner.runtime_statuses != Some(statuses) || lang_changed {
+            let labels = RuntimeKind::ALL
+                .into_iter()
+                .zip(statuses)
+                .map(|(rt, status)| {
+                    let status = match status {
+                        Some(true) if rt == RuntimeKind::Octos => "Local profile ready",
+                        Some(true) => "Local account ready",
+                        Some(false) => "Detected locally",
+                        None => "Not detected",
+                    };
+                    format!("{} · {}", rt.display_name(), i18n::tr(status))
+                })
+                .collect();
+            rt_drop.set_labels(cx, labels);
+            inner.runtime_statuses = Some(statuses);
+        }
         let rt_idx = match profile.runtime {
             RuntimeKind::Codex => 0,
             RuntimeKind::ClaudeCode => 1,
             RuntimeKind::Octos => 2,
         };
-        let rt_drop = inner.view.drop_down(cx, ids!(ob_runtime));
         if rt_drop.selected_item() != rt_idx {
             rt_drop.set_selected_item(cx, rt_idx);
         }
@@ -716,10 +743,13 @@ impl AgentOnboardingPaneRef {
             format!(
                 "{} · {}",
                 profile.runtime.display_name(),
-                i18n::tr("CLI not found in PATH")
+                i18n::tr("CLI not found locally")
             )
         };
-        let sub_line = if let Some(detail) = probe.and_then(|p| p.auth_detail.as_deref()) {
+        let checking = probe.is_some_and(|p| p.installed && p.auth_detail.is_none());
+        let sub_line = if checking {
+            i18n::tr("Checking your existing local account…")
+        } else if let Some(detail) = probe.and_then(|p| p.auth_detail.as_deref()) {
             let cleaned = detail.replace('`', "");
             i18n::tr(&cleaned)
         } else if connected {
@@ -733,24 +763,23 @@ impl AgentOnboardingPaneRef {
         };
         inner.view.label(cx, ids!(account_status)).set_text(cx, &status_line);
         inner.view.label(cx, ids!(account_sub)).set_text(cx, &sub_line);
-        let connect_btn_lbl = if auth_verified {
+        let connect_btn_lbl = if checking {
+            i18n::tr("Checking local account…")
+        } else if auth_verified {
             i18n::tr("Connect verified account")
         } else {
             i18n::tr("Sign in on provider's page")
         };
         inner.view.button(cx, ids!(btn_connect)).set_text(cx, &connect_btn_lbl);
+        frame::set_button_enabled(
+            cx,
+            &inner.view.widget(cx, ids!(btn_connect)),
+            !checking && probe.is_some_and(|p| p.installed),
+        );
         inner.view.widget(cx, ids!(btn_connect)).set_visible(cx, !connected);
 
-        let cur_lang = i18n::language();
-        let lang_changed = inner.applied_lang != Some(cur_lang);
         if lang_changed {
             inner.applied_lang = Some(cur_lang);
-            let rt_labels = vec![
-                i18n::tr("Codex (OpenAI Codex CLI)"),
-                i18n::tr("Claude Code (Anthropic CLI)"),
-                i18n::tr("Octos (Local Octos Profiles)"),
-            ];
-            inner.view.drop_down(cx, ids!(ob_runtime)).set_labels(cx, rt_labels);
             let pol_labels = vec![
                 i18n::tr("Preview draft edits first · Ask operator on hardware/release (Recommended)"),
                 i18n::tr("Auto-apply draft edits (+1-click Undo) · Ask operator on hardware/release"),

@@ -610,13 +610,11 @@ fn native_hagency_qualification_without_mcp_verifies_account_and_models() {
     for rt in RuntimeKind::ALL {
         let q = dorobot_agent_bridge::qualify_runtime(rt, &dir);
         eprintln!(
-            "[qualify {:?}] installed={} auth_verified={} account={:?} models={} detail={:?}",
+            "[qualify {:?}] installed={} auth_verified={} models={}",
             rt,
             q.installed,
             q.auth_verified,
-            q.account_label,
-            q.live_models.len(),
-            q.auth_detail
+            q.live_models.len()
         );
         if rt == RuntimeKind::Codex && q.installed {
             let cfg = CodexLaunchConfig::native(
