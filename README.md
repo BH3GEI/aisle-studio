@@ -22,6 +22,8 @@ Open **Agent setup** to see the Codex, Claude Code, and Octos installations Stud
 
 Codex and Claude Code reuse their own signed-in sessions. For Octos, choose a local profile whose selected provider has an available credential. Credentials stay with the CLI. If you sign in or change a profile while Studio is open, select that runtime and click **Check local account**.
 
+To use the selected agent without its normal permission prompts, choose **Runtime permissions → YOLO · Bypass permissions**, then **Save local agent profile**. The next turn uses that provider’s bypass mode. Codex and Octos request full host access, and Claude Code skips its tool permission checks. Studio remembers this choice separately for each provider. Select **Standard** and save to restore the default for future turns. Studio’s own edit, hardware, and release approvals apply independently.
+
 ## Run from source
 
 The tested setup uses an Apple Silicon Mac, Rust, Python 3.13, uv, FFmpeg with development headers, and a GPU supported by Nexus. From this repository:

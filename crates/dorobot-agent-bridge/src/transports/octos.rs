@@ -37,6 +37,8 @@ pub enum OctosMode {
 pub struct OctosLaunchConfig {
     pub binary: PathBuf,
     pub mode: OctosMode,
+    /// Operator-selected full access for a dedicated local stdio session.
+    pub solo_full_access: bool,
     pub cwd: PathBuf,
     pub instance_data_dir: Option<PathBuf>,
     pub provider: Option<String>,
@@ -62,6 +64,9 @@ impl OctosLaunchConfig {
                     "--cwd".into(),
                     self.cwd.to_string_lossy().into_owned(),
                 ];
+                if self.solo_full_access {
+                    args.push("--solo".into());
+                }
                 if let Some(inst) = &self.instance_data_dir {
                     args.push("--instance-data-dir".into());
                     args.push(inst.to_string_lossy().into_owned());
@@ -103,6 +108,7 @@ impl OctosLaunchConfig {
 /// and fallback ACP (`octos acp --profile coding-full`).
 pub struct OctosStdioSession {
     mode: OctosMode,
+    solo_full_access: bool,
     child: ProcessGroupChild,
     stdin: std::process::ChildStdin,
     rx: mpsc::Receiver<Result<String, String>>,
@@ -186,6 +192,7 @@ impl OctosStdioSession {
 
         Ok(Self {
             mode: cfg.mode,
+            solo_full_access: cfg.solo_full_access,
             child,
             stdin,
             rx,
@@ -254,17 +261,23 @@ impl OctosStdioSession {
             .as_nanos();
         let session_id = format!("{safe_profile}:local:aisle-{nanos:x}");
         let cwd_str = cwd.to_string_lossy().into_owned();
-        let _ = self.rpc_call_str_id(
+        let update = if self.solo_full_access {
+            json!({ "mode": "danger_full_access", "network": "allow", "approval_policy": "never" })
+        } else {
+            json!({ "mode": "read_only", "network": "deny", "approval_policy": "on-request" })
+        };
+        let permissions = self.rpc_call_str_id(
             "permission/profile/set",
-            json!({
-                "session_id": session_id,
-                "update": {
-                    "mode": "read_only",
-                    "network": "deny",
-                    "approval_policy": "on-request"
-                }
-            }),
+            json!({ "session_id": session_id, "update": update }),
         )?;
+        if self.solo_full_access
+            && (permissions["current"]["mode"] != "danger_full_access"
+                || permissions["current"]["network"] != "allow")
+        {
+            return Err(AgentError::Protocol(
+                "Octos did not grant full access for this session".into(),
+            ));
+        }
         let open_with_cwd = self.rpc_call_str_id(
             "session/open",
             json!({
@@ -581,6 +594,7 @@ pub(super) fn profiles_with_credentials(
     let cfg = OctosLaunchConfig {
         binary: binary.to_owned(),
         mode: OctosMode::OupStdio,
+        solo_full_access: false,
         cwd: cwd.to_owned(),
         instance_data_dir: None,
         provider: None,

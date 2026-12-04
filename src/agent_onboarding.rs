@@ -11,6 +11,7 @@ pub enum OnboardingAction {
     SelectRuntime(RuntimeKind),
     SelectModel(String),
     SelectEffort(String),
+    SelectYolo(bool),
     SelectPolicy(AgentPolicy),
     ConnectLocal,
     CheckLocal,
@@ -298,7 +299,12 @@ script_mod! {
                     }
                     View{
                         width: Fill height: Fit flow: Down spacing: 4
-                        policy_lbl := ObFieldLabel{text: "Tool mutation & approval policy"}
+                        permissions_lbl := ObFieldLabel{text: "Runtime permissions"}
+                        ob_permissions := ObChoice{labels: ["Standard" "YOLO · Bypass permissions"]}
+                    }
+                    View{
+                        width: Fill height: Fit flow: Down spacing: 4
+                        policy_lbl := ObFieldLabel{text: "Studio edit and approval policy"}
                         ob_policy := ObChoice{
                             labels: [
                                 "Preview draft edits first · Ask operator on hardware/release (Recommended)"
@@ -433,6 +439,9 @@ impl Widget for AgentOnboardingPane {
                 cx.widget_action(uid, OnboardingAction::SelectEffort(id));
             }
         }
+        if let Some(idx) = self.view.drop_down(cx, ids!(ob_permissions)).selected(&actions) {
+            cx.widget_action(uid, OnboardingAction::SelectYolo(idx == 1));
+        }
         if let Some(idx) = self.view.drop_down(cx, ids!(ob_policy)).selected(&actions) {
             let policy = match idx {
                 1 => AgentPolicy::AutoApplyWithUndo,
@@ -505,6 +514,8 @@ impl Widget for AgentOnboardingPane {
                     (ids!(model_lbl), frame::Themed::Text),
                     (ids!(effort_lbl), frame::Themed::Text),
                     (ids!(policy_lbl), frame::Themed::Text),
+                    (ids!(permissions_lbl), frame::Themed::Text),
+                    (ids!(ob_permissions), frame::Themed::Bg),
                     (ids!(ob_model), frame::Themed::Bg),
                     (ids!(ob_effort), frame::Themed::Bg),
                     (ids!(ob_policy), frame::Themed::Bg),
@@ -605,6 +616,7 @@ impl AgentOnboardingPaneRef {
         profile: &LocalAgentProfile,
         probes: &[ProviderProbe],
         advanced_open: bool,
+        yolo: bool,
     ) {
         let Some(mut inner) = self.borrow_mut() else {
             return;
@@ -780,6 +792,9 @@ impl AgentOnboardingPaneRef {
 
         if lang_changed {
             inner.applied_lang = Some(cur_lang);
+            inner.view.drop_down(cx, ids!(ob_permissions)).set_labels(cx, vec![
+                i18n::tr("Standard"), i18n::tr("YOLO · Bypass permissions"),
+            ]);
             let pol_labels = vec![
                 i18n::tr("Preview draft edits first · Ask operator on hardware/release (Recommended)"),
                 i18n::tr("Auto-apply draft edits (+1-click Undo) · Ask operator on hardware/release"),
@@ -834,6 +849,12 @@ impl AgentOnboardingPaneRef {
             e_drop.set_selected_item(cx, e_idx);
         }
         e_drop.set_disabled(cx, !connected);
+
+        let permissions = inner.view.drop_down(cx, ids!(ob_permissions));
+        let selected = usize::from(yolo);
+        if permissions.selected_item() != selected {
+            permissions.set_selected_item(cx, selected);
+        }
 
         // Policy dropdown
         let p_idx = match profile.policy {

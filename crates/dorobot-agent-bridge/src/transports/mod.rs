@@ -198,18 +198,24 @@ where
     })?;
     let model = (!profile.model_or_profile.trim().is_empty())
         .then(|| profile.model_or_profile.clone());
+    let yolo = profile.yolo_runtimes.contains(&profile.runtime);
 
     match profile.runtime {
         RuntimeKind::Codex => {
+            let sandbox = if yolo {
+                codex::CodexSandbox::DangerFullAccess
+            } else {
+                codex::CodexSandbox::ReadOnly
+            };
             let cfg = codex::CodexLaunchConfig::native(
                 bin,
                 cwd.to_path_buf(),
                 model.clone(),
-                codex::CodexSandbox::ReadOnly,
+                sandbox,
             );
             let mut session = codex::CodexAppServerSession::spawn(&cfg, None)?;
             session.initialize()?;
-            let thread_id = session.thread_start(cwd, codex::CodexSandbox::ReadOnly)?;
+            let thread_id = session.thread_start(cwd, sandbox)?;
             let _ = tx.send(BridgeEvent::SessionReady {
                 runtime: RuntimeKind::Codex,
                 protocol: "codex app-server --listen stdio://".into(),
@@ -219,7 +225,7 @@ where
             session.turn_start_with_options(
                 &thread_id,
                 prompt,
-                codex::CodexSandbox::ReadOnly,
+                sandbox,
                 model.as_deref(),
                 (!profile.reasoning_effort.trim().is_empty())
                     .then_some(profile.reasoning_effort.as_str()),
@@ -251,7 +257,8 @@ where
             Ok(final_msg.unwrap_or(reply))
         }
         RuntimeKind::ClaudeCode => {
-            let cfg = claude::ClaudeLaunchConfig::native(bin, cwd.to_path_buf(), model);
+            let mut cfg = claude::ClaudeLaunchConfig::native(bin, cwd.to_path_buf(), model);
+            cfg.bypass_permissions = yolo;
             let mut runner = claude::ClaudeTurnRunner::start(&cfg, prompt, None)?;
             let mut reply = String::new();
             let mut final_msg: Option<String> = None;
@@ -279,6 +286,7 @@ where
             let cfg = octos::OctosLaunchConfig {
                 binary: bin,
                 mode: octos::OctosMode::OupStdio,
+                solo_full_access: yolo,
                 cwd: cwd.to_path_buf(),
                 instance_data_dir: None,
                 provider: None,

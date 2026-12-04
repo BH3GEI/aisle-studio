@@ -33,6 +33,7 @@ use dorobot_studio_core::{
 };
 use dorobot_studio_plugin::{PanelContext, PluginRegistry};
 use makepad_widgets::*;
+use std::collections::BTreeSet;
 use std::sync::{mpsc, Arc};
 
 app_main!(App, font_assets: [INTER_FONT_ASSET], configure: |_cx: &mut Cx| {
@@ -311,6 +312,8 @@ struct App {
     applied_dock_bottom: bool,
     #[rust]
     agent_profile: LocalAgentProfile,
+    #[rust]
+    pending_yolo: Option<BTreeSet<RuntimeKind>>,
     #[rust]
     account_preference: AccountPreference,
     #[rust]
@@ -2054,12 +2057,19 @@ impl App {
             .widget(cx, ids!(agent_onboarding_slot))
             .set_visible(cx, self.onboarding_open && !self.replay);
         if self.onboarding_open && !self.replay {
+            let yolo = self.pending_yolo
+                .as_ref()
+                .unwrap_or(&self.agent_profile.yolo_runtimes)
+                .contains(&self.agent_profile.runtime);
             self.ui.agent_onboarding_pane(cx, ids!(agent_onboarding)).sync_profile(
                 cx,
                 &self.agent_profile,
                 &self.provider_probes,
                 self.onboarding_advanced,
+                yolo,
             );
+        } else {
+            self.pending_yolo = None;
         }
 
         // Responsive layout: on narrow windows (< 1180px), automatically dock the Studio Agent
@@ -3270,6 +3280,17 @@ impl MatchEvent for App {
                 self.sync(cx);
                 return;
             }
+            OnboardingAction::SelectYolo(enabled) => {
+                let selected = self.pending_yolo
+                    .get_or_insert_with(|| self.agent_profile.yolo_runtimes.clone());
+                if enabled {
+                    selected.insert(self.agent_profile.runtime);
+                } else {
+                    selected.remove(&self.agent_profile.runtime);
+                }
+                self.sync(cx);
+                return;
+            }
             OnboardingAction::ConnectLocal => {
                 let rt = self.agent_profile.runtime;
                 self.account_preference = AccountPreference::Selected;
@@ -3328,6 +3349,9 @@ impl MatchEvent for App {
                 return;
             }
             OnboardingAction::Save => {
+                if let Some(selected) = self.pending_yolo.take() {
+                    self.agent_profile.yolo_runtimes = selected;
+                }
                 save_agent_profile(&self.agent_profile);
                 self.sync_bus_profile();
                 self.onboarding_open = false;

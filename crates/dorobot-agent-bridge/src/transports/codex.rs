@@ -26,22 +26,25 @@ pub const CODEX_ACKNOWLEDGEMENT_MS: u64 = 60_000;
 pub enum CodexSandbox {
     ReadOnly,
     WorkspaceWrite,
+    DangerFullAccess,
 }
 
 impl CodexSandbox {
-    /// Kebab-case for `thread/start` (`read-only` / `workspace-write`).
+    /// Kebab-case wire value for `thread/start`.
     pub fn thread_start_str(self) -> &'static str {
         match self {
             Self::ReadOnly => "read-only",
             Self::WorkspaceWrite => "workspace-write",
+            Self::DangerFullAccess => "danger-full-access",
         }
     }
 
-    /// Camel-case for `turn/start` (`readOnly` / `workspaceWrite`).
+    /// Tagged policy for `turn/start`.
     pub fn turn_start_policy(self) -> Value {
         match self {
             Self::ReadOnly => json!({ "type": "readOnly", "networkAccess": false }),
             Self::WorkspaceWrite => json!({ "type": "workspaceWrite", "networkAccess": false }),
+            Self::DangerFullAccess => json!({ "type": "dangerFullAccess" }),
         }
     }
 }
@@ -79,9 +82,12 @@ impl CodexLaunchConfig {
     /// Builds `codex app-server` CLI args. Uses pure-native `app-server --listen stdio://`
     /// when `mcp_bridge_binary` is empty (Hagency native bridge model), or injects optional
     /// `aisle_studio` MCP config when an explicit bridge binary path is supplied.
-    /// Never passes `--yolo` or `--dangerously-bypass-approvals-and-sandbox`.
     pub fn build_args(&self) -> Vec<String> {
-        let mut args = vec!["app-server".to_owned()];
+        let mut args = Vec::new();
+        if self.sandbox == CodexSandbox::DangerFullAccess {
+            args.push("--dangerously-bypass-approvals-and-sandbox".into());
+        }
+        args.push("app-server".to_owned());
         if self.mcp_bridge_binary.as_os_str().is_empty() {
             args.push("--listen".into());
             args.push("stdio://".into());
@@ -223,7 +229,7 @@ impl CodexAppServerSession {
             json!({
                 "cwd": cwd.to_string_lossy(),
                 "sandbox": sandbox.thread_start_str(),
-                "approvalPolicy": "on-request"
+                "approvalPolicy": if sandbox == CodexSandbox::DangerFullAccess { "never" } else { "on-request" }
             }),
         )?;
         res.get("thread")

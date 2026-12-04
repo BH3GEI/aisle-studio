@@ -3,9 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 /// Supported local coding-agent runtimes configured on the dedicated Onboarding page (ADR 0003 D2b/D3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeKind {
     Codex,
@@ -544,6 +545,8 @@ pub struct LocalAgentProfile {
     pub model_or_profile: String,
     pub reasoning_effort: String,
     pub policy: AgentPolicy,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub yolo_runtimes: BTreeSet<RuntimeKind>,
     pub connected: bool,
     pub custom_workspace: Option<String>,
 }
@@ -555,6 +558,7 @@ impl Default for LocalAgentProfile {
             model_or_profile: "gpt-5.4".into(),
             reasoning_effort: "medium".into(),
             policy: AgentPolicy::PreviewFirst,
+            yolo_runtimes: BTreeSet::new(),
             connected: false,
             custom_workspace: None,
         }
