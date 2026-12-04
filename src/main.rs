@@ -2057,16 +2057,12 @@ impl App {
             .widget(cx, ids!(agent_onboarding_slot))
             .set_visible(cx, self.onboarding_open && !self.replay);
         if self.onboarding_open && !self.replay {
-            let yolo = self.pending_yolo
-                .as_ref()
-                .unwrap_or(&self.agent_profile.yolo_runtimes)
-                .contains(&self.agent_profile.runtime);
             self.ui.agent_onboarding_pane(cx, ids!(agent_onboarding)).sync_profile(
                 cx,
                 &self.agent_profile,
                 &self.provider_probes,
                 self.onboarding_advanced,
-                yolo,
+                self.pending_yolo.as_ref(),
             );
         } else {
             self.pending_yolo = None;

@@ -2,6 +2,7 @@
 use dorobot_agent_bridge::{AgentPolicy, LocalAgentProfile, ProviderProbe, RuntimeKind};
 use dorobot_studio_core::{i18n, ui::frame};
 use makepad_widgets::*;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum OnboardingAction {
@@ -616,7 +617,7 @@ impl AgentOnboardingPaneRef {
         profile: &LocalAgentProfile,
         probes: &[ProviderProbe],
         advanced_open: bool,
-        yolo: bool,
+        pending_yolo: Option<&BTreeSet<RuntimeKind>>,
     ) {
         let Some(mut inner) = self.borrow_mut() else {
             return;
@@ -851,7 +852,8 @@ impl AgentOnboardingPaneRef {
         e_drop.set_disabled(cx, !connected);
 
         let permissions = inner.view.drop_down(cx, ids!(ob_permissions));
-        let selected = usize::from(yolo);
+        let yolo_runtimes = pending_yolo.unwrap_or(&profile.yolo_runtimes);
+        let selected = usize::from(yolo_runtimes.contains(&profile.runtime));
         if permissions.selected_item() != selected {
             permissions.set_selected_item(cx, selected);
         }
@@ -884,7 +886,8 @@ impl AgentOnboardingPaneRef {
             cx,
             &i18n::tr("Native Rust stdio bridge (no MCP required · zero credentials stored)"),
         );
-        frame::set_button_enabled(cx, &inner.view.widget(cx, ids!(btn_save)), connected);
+        let can_save = connected || yolo_runtimes != &profile.yolo_runtimes;
+        frame::set_button_enabled(cx, &inner.view.widget(cx, ids!(btn_save)), can_save);
     }
 
     pub fn force_theme_refresh(&self, cx: &mut Cx) {
