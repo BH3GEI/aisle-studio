@@ -214,14 +214,22 @@ script_mod! {
                         rt_card_hint := ObMuted{width: Fit max_lines: 1 text: "Uses your local sign-in"}
                     }
                     View{
-                        width: Fill height: Fit flow: Down spacing: 4
-                        rt_lbl := ObFieldLabel{text: "Local agent runtime"}
-                        ob_runtime := ObChoice{
-                            labels: [
-                                "Codex (OpenAI Codex CLI)"
-                                "Claude Code (Anthropic CLI)"
-                                "Octos (Local Octos Profiles)"
-                            ]
+                        width: Fill height: Fit flow: Right spacing: 12
+                        View{
+                            width: Fill height: Fit flow: Down spacing: 4
+                            rt_lbl := ObFieldLabel{text: "Local agent runtime"}
+                            ob_runtime := ObChoice{
+                                labels: [
+                                    "Codex (OpenAI Codex CLI)"
+                                    "Claude Code (Anthropic CLI)"
+                                    "Octos (Local Octos Profiles)"
+                                ]
+                            }
+                        }
+                        View{
+                            width: Fill height: Fit flow: Down spacing: 4
+                            permissions_lbl := ObFieldLabel{text: "Runtime permissions"}
+                            ob_permissions := ObChoice{labels: ["Standard" "YOLO · Bypass permissions"]}
                         }
                     }
                     account_box := View{
@@ -297,11 +305,6 @@ script_mod! {
                             effort_lbl := ObFieldLabel{text: "Reasoning effort"}
                             ob_effort := ObChoice{labels: ["Low" "Medium (default)" "High" "Xhigh"]}
                         }
-                    }
-                    View{
-                        width: Fill height: Fit flow: Down spacing: 4
-                        permissions_lbl := ObFieldLabel{text: "Runtime permissions"}
-                        ob_permissions := ObChoice{labels: ["Standard" "YOLO · Bypass permissions"]}
                     }
                     View{
                         width: Fill height: Fit flow: Down spacing: 4
