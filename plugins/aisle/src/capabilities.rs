@@ -8,9 +8,6 @@ use std::path::Path;
 pub(crate) struct RobotCapabilities {
     pub supports_onboard_rgb: bool,
     pub supports_camera_calibration: bool,
-    pub supports_turned_stance: bool,
-    pub supports_grasp_training: bool,
-    pub supports_reach_training: bool,
     pub calibration_note: &'static str,
     pub camera_mounts: &'static [(&'static str, &'static str)],
 }
@@ -27,23 +24,32 @@ impl RobotCapabilities {
             Robot::Nano => Self {
                 supports_onboard_rgb: true,
                 supports_camera_calibration: true,
-                supports_turned_stance: false,
-                supports_grasp_training: true,
-                supports_reach_training: false,
                 calibration_note: "",
                 camera_mounts: NANO_CAMERAS,
             },
             Robot::G1 => Self {
                 supports_onboard_rgb: false,
                 supports_camera_calibration: false,
-                supports_turned_stance: true,
-                supports_grasp_training: false,
-                supports_reach_training: true,
-                calibration_note: "Standing reach uses joint encoders and the IMU. Check telemetry in Hardware preflight.",
+                calibration_note: "Uses joint encoders and IMU telemetry. Check adapters in Hardware preflight.",
                 camera_mounts: &[],
             },
         }
     }
+}
+
+/// One line of Robot > Cameras for a camera of the active survey (the imported robot override or
+/// the workspace survey): its own frame size, vertical field of view and mount link, in place
+/// of the built-in defaults. `None` when the survey does not describe the camera's optics.
+pub(crate) fn surveyed_camera_line(label: &str, camera: &serde_json::Value) -> Option<String> {
+    let size = camera["resolution"].as_array()?;
+    let (width, height) = (size.first()?.as_f64()?, size.get(1)?.as_f64()?);
+    let focal = camera["intrinsics"][1][1].as_f64().filter(|f| *f > 0.0)?;
+    let fov = (2.0 * (height / (2.0 * focal)).atan()).to_degrees();
+    let mut line = format!("{label} · {width:.0}×{height:.0} · FOV {fov:.0}°");
+    if let Some(link) = camera["parent_link"].as_str() {
+        line.push_str(&format!(" · {link}"));
+    }
+    Some(line)
 }
 
 /// Shared worker registry loader backed by `DOROBOT_AISLE_WORKERS`, used by
@@ -71,24 +77,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nano_capabilities_enable_cameras_and_grasp_training() {
+    fn nano_capabilities_enable_cameras() {
         let caps = RobotCapabilities::for_robot(Robot::Nano);
         assert!(caps.supports_onboard_rgb);
         assert!(caps.supports_camera_calibration);
-        assert!(caps.supports_grasp_training);
-        assert!(!caps.supports_turned_stance);
-        assert!(!caps.supports_reach_training);
         assert_eq!(caps.camera_mounts.len(), 3);
     }
 
     #[test]
-    fn g1_capabilities_enable_stance_and_reach_training() {
+    fn a_surveyed_camera_is_described_by_its_own_optics() {
+        let camera = serde_json::json!({
+            "parent_link": "head_tilt",
+            "resolution": [480, 360],
+            "intrinsics": [[300.0, 0, 240], [0, 300.0, 180], [0, 0, 1]],
+        });
+        assert_eq!(
+            surveyed_camera_line("Head", &camera).as_deref(),
+            Some("Head · 480×360 · FOV 62° · head_tilt")
+        );
+        // No optics in the survey: the caller keeps its default line.
+        assert_eq!(surveyed_camera_line("Head", &serde_json::Value::Null), None);
+        assert_eq!(
+            surveyed_camera_line("Head", &serde_json::json!({"resolution": [480, 360]})),
+            None
+        );
+    }
+
+    #[test]
+    fn g1_capabilities_report_encoder_telemetry() {
         let caps = RobotCapabilities::for_robot(Robot::G1);
         assert!(!caps.supports_onboard_rgb);
         assert!(!caps.supports_camera_calibration);
-        assert!(!caps.supports_grasp_training);
-        assert!(caps.supports_turned_stance);
-        assert!(caps.supports_reach_training);
         assert!(caps.camera_mounts.is_empty());
         assert!(!caps.calibration_note.is_empty());
     }

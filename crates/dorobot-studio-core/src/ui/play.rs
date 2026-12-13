@@ -209,7 +209,7 @@ script_mod! {
         }
 
         toolbar := View{width: Fill height: 32 flow: Right spacing: 8.0
-            episodes_btn := mod.widgets.ux.ToolButton{height: 32 text: "Episodes"}
+            episodes_btn := mod.widgets.ux.ToolButton{height: 32 text: "Hide episodes"}
             signals_btn := mod.widgets.ux.ToolButton{height: 32 text: "Show signals"}
             view_mode_btn := mod.widgets.ux.ToolButton{height: 32 text: "View: Follow" visible: false}
             signal_nav := View{width: Fit height: 32 flow: Right spacing: 4.0 align: Align{y: 0.5} visible: false
@@ -218,7 +218,7 @@ script_mod! {
                 signal_next := mod.widgets.ux.ToolButton{width: 32 height: 32 text: "↓"}
             }
             Filler{}
-            details_btn := mod.widgets.ux.ToolButton{height: 32 text: "Details"}
+            details_btn := mod.widgets.ux.ToolButton{height: 32 text: "Hide details"}
             panels_btn := mod.widgets.ux.ToolButton{height: 32 text: "Panels"}
         }
         panel_tools := View{visible: false width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6.0
@@ -369,6 +369,7 @@ script_mod! {
                         }
                     }
                     btn_del := ActionBtn{ text: "Exclude episode" margin: Inset{top: 8.} }
+                    btn_restore := ActionBtn{ visible: false text: "Restore excluded" margin: Inset{top: 8.} }
                     btn_push := ActionBtn{ text: "Push to Hub"   draw_bg +: {tone: 3.0} draw_text +: {tone: 3.0} margin: Inset{top: 8.} }
                     Filler{}
                 }
@@ -600,7 +601,8 @@ script_mod! {
 pub struct PlayScreen {
     #[deref]
     view: View,
-    #[rust(false)]
+    // The episode list and the details open with the screen, as laid out above.
+    #[rust(true)]
     episodes_open: bool,
     #[rust]
     signal_first: usize,
@@ -610,7 +612,7 @@ pub struct PlayScreen {
     signal_order: Vec<usize>,
     #[rust]
     loaded_signal_first: Option<usize>,
-    #[rust(false)]
+    #[rust(true)]
     details_open: bool,
     #[rust(false)]
     signals_open: bool,
@@ -643,6 +645,9 @@ pub struct PlayScreen {
     loaded_episode: Option<u64>,
     #[rust]
     loaded_dataset: String,
+    /// Folder of that dataset: every export is a folder named `dataset`.
+    #[rust]
+    loaded_path: std::path::PathBuf,
     #[rust]
     model_loader: crate::data::robot_model::RobotModelLoader,
     #[rust]
@@ -1209,17 +1214,24 @@ impl PlayScreenRef {
         // so the list flattens and one header reports the position instead.
         let total = ordered.len();
         let scrolling = total > ROW_IDS.len();
+        // Another recording is another list: it starts at its top, and its plot, cameras and
+        // panes are loaded even when name and episode number are those of the one before.
+        let new_dataset =
+            inner.loaded_dataset != st.dataset_name || inner.loaded_path != st.dataset_path;
+        if new_dataset {
+            inner.scroll = 0;
+        }
         inner.total_rows = total;
         inner.scroll = inner.scroll.min(total.saturating_sub(ROW_IDS.len()));
         let start = if scrolling { inner.scroll } else { 0 };
 
         // Media is opened once per selection, so the decision is taken before
         // the view is borrowed.
-        let need_media =
-            inner.loaded_episode != st.selected || inner.loaded_dataset != st.dataset_name;
+        let need_media = inner.loaded_episode != st.selected || new_dataset;
         if need_media {
             inner.loaded_episode = st.selected;
             inner.loaded_dataset = st.dataset_name.clone();
+            inner.loaded_path = st.dataset_path.clone();
             inner.signal_order = signal_order(&st.state_series, &st.action_series);
             inner.signal_first = 0;
             inner.loaded_signal_first = None;
@@ -1276,6 +1288,7 @@ impl PlayScreenRef {
                 (ids!(upper.side.side_body.btn_good), Themed::Both),
                 (ids!(upper.side.side_body.btn_bad), Themed::Both),
                 (ids!(upper.side.side_body.btn_del), Themed::Both),
+                (ids!(upper.side.side_body.btn_restore), Themed::Both),
                 (ids!(upper.side.side_body.btn_push), Themed::Both),
                 (ids!(timeline), Themed::Bg),
                 (ids!(timeline.tl_body.drift), Themed::Bg),
@@ -1478,8 +1491,14 @@ impl PlayScreenRef {
             ids!(upper.side.side_body.btn_bad),
             ids!(upper.side.side_body.btn_del),
         ] {
-            root.button(cx, path).set_enabled(cx, st.live.is_none());
+            root.button(cx, path).set_enabled(cx, st.live.is_none() && st.selected.is_some());
         }
+        // Excluded episodes leave the list, so the way back is offered here for as long as
+        // any are hidden: also after a restart, and when the list is empty.
+        root.widget(cx, ids!(upper.side.side_body.btn_restore))
+            .set_visible(cx, st.live.is_none() && st.excluded > 0);
+        root.button(cx, ids!(upper.side.side_body.btn_restore))
+            .set_text(cx, &format!("Restore excluded ({})", st.excluded));
         let tag_now = st
             .selected
             .and_then(|i| st.episodes.iter().find(|e| e.index == i))
@@ -1901,11 +1920,19 @@ impl PlayScreenRef {
         None
     }
 
-    /// Curation button presses, as intents the caller can dispatch.
-    pub fn curation_intent(&self, cx: &mut Cx, actions: &Actions, episode: u64) -> Option<Intent> {
+    /// Curation button presses, as intents the caller can dispatch. `episode` is the selected
+    /// one; restoring excluded episodes and the Hub button need none.
+    pub fn curation_intent(&self, cx: &mut Cx, actions: &Actions, episode: Option<u64>) -> Option<Intent> {
         let mut inner = self.borrow_mut()?;
         let v = &mut inner.view;
         let hit = |v: &mut View, cx: &mut Cx, p: &[LiveId]| v.button(cx, p).clicked(actions);
+        if hit(v, cx, ids!(upper.side.side_body.btn_restore)) {
+            return Some(Intent::RestoreExcluded);
+        }
+        if hit(v, cx, ids!(upper.side.side_body.btn_push)) {
+            return Some(Intent::PushToHub);
+        }
+        let episode = episode?;
         if hit(v, cx, ids!(upper.side.side_body.btn_good)) {
             return Some(Intent::TagEpisode {
                 episode,
@@ -1921,11 +1948,37 @@ impl PlayScreenRef {
         if hit(v, cx, ids!(upper.side.side_body.btn_del)) {
             return Some(Intent::DeleteEpisode(episode));
         }
-        if hit(v, cx, ids!(upper.side.side_body.btn_push)) {
-            return Some(Intent::PushToHub);
-        }
         None
     }
+
+    /// A press of the Speed button, as the intent that selects the next playback speed.
+    pub fn speed_intent(&self, cx: &mut Cx, actions: &Actions, st: &PlaybackState) -> Option<Intent> {
+        let inner = self.borrow()?;
+        inner
+            .view
+            .button(cx, ids!(timeline.tl_body.controls.speed_btn))
+            .clicked(actions)
+            .then(|| Intent::SetSpeed(next_speed(st.speed)))
+    }
+
+    /// True when the Follow / Room view button was pressed; see [`Self::toggle_room_view`].
+    pub fn view_mode_clicked(&self, cx: &mut Cx, actions: &Actions) -> bool {
+        self.borrow().is_some_and(|inner| {
+            inner.view.button(cx, ids!(toolbar.view_mode_btn)).clicked(actions)
+        })
+    }
+}
+
+/// Speeds the Speed button steps through, slowest first.
+const SPEEDS: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
+
+/// The speed after `current`: the next faster one, and from the fastest back to the slowest.
+fn next_speed(current: f64) -> f64 {
+    SPEEDS
+        .iter()
+        .copied()
+        .find(|speed| *speed > current + 1e-9)
+        .unwrap_or(SPEEDS[0])
 }
 
 /// Derive annotations from the same guarded target stream as the cameras.
@@ -2077,6 +2130,26 @@ pub fn custom_camera_caption_paths(st: &PlaybackState) -> Vec<&'static str> {
     ]).filter(|(key, _)| key.as_deref().is_some_and(|key|
         !matches!(key.rsplit('.').next(), Some("head" | "left_wrist" | "right_wrist"))))
         .flat_map(|(_, paths)| paths).collect()
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use super::*;
+
+    #[test]
+    fn speed_button_steps_through_every_speed_and_wraps() {
+        let mut speed = 1.0;
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            speed = next_speed(speed);
+            seen.push(speed);
+        }
+        assert_eq!(seen, [2.0, 4.0, 0.5, 1.0, 2.0]);
+        // A speed set elsewhere joins the cycle at the next faster step.
+        assert_eq!(next_speed(0.05), 0.5);
+        assert_eq!(next_speed(1.5), 2.0);
+        assert_eq!(next_speed(8.0), 0.5);
+    }
 }
 
 #[cfg(test)]

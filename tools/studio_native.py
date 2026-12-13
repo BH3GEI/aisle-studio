@@ -113,6 +113,19 @@ class NativeStudio:
         for code in ["Home"] + ["ArrowDown"] * index + ["ReturnKey"]:
             self.act("key","w=0","c="+code,"wait=1")
 
+    def show_scene_library(self):
+        """Make sure the Scene Library bar is showing and return its scene picker.
+
+        The bar is open when the Scene page loads, and File > Scene library… toggles it,
+        so the menu is only used when the bar is hidden.
+        """
+        key = "aisle_scene.composer.library"
+        time.sleep(0.3)
+        picker = self.wait(lambda s: key in s["controls"], key)["controls"][key]
+        if not (picker.get("visible") and picker["rect"][2] > 0):
+            self.modeling_menu("file", 1)
+        return self.control(key)
+
     def select_scene_object(self, name):
         pane = "aisle_scene.composer."
         def type_filter():

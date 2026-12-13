@@ -538,7 +538,7 @@ def main():
         edit("y", "0.6")
         edit("yaw", "30")
         key("ReturnKey")
-        app.modeling_menu("file", 1)
+        app.show_scene_library()
         edit("scene_name", "Mesh workshop")
         click("save")
         show("feedback", "Scene revision saved")

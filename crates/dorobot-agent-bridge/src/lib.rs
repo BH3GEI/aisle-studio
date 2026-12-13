@@ -22,7 +22,7 @@ pub use security::{
     INHERITED_RUNNER_ENV_KEYS,
 };
 pub use transports::{
-    probe_all_runtimes, probe_runtime, qualify_runtime, run_native_turn, start_provider_login,
+    probe_all_runtimes, probe_runtime, qualify_runtime, run_native_turn, run_native_turn_stoppable, start_provider_login, TurnStop,
 };
 pub use types::{
     AgentCommand, AgentControllable, AgentError, AgentOrigin, AgentPolicy, ApplyMode,

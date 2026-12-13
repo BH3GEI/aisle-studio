@@ -34,8 +34,15 @@ impl Entry {
     pub fn id(&self) -> &str {
         self.row["run_id"].as_str().unwrap_or("")
     }
+    /// The trial's folder: `trials/<run id>` in a worker batch, `<run id>` beside `batch.json`
+    /// in a batch simulated by the native engine.
     pub fn trial(&self) -> PathBuf {
-        self.batch.join("trials").join(self.id())
+        let worker = self.batch.join("trials").join(self.id());
+        let native = self.batch.join(self.id());
+        if !worker.is_dir() && native.is_dir() && !self.id().is_empty() {
+            return native;
+        }
+        worker
     }
     pub fn revisions(&self) -> Result<Vec<PathBuf>> {
         Ok(files(&self.batch.join("annotations").join(self.id()))?
@@ -87,7 +94,15 @@ pub fn catalog(root: &Path) -> Result<Vec<Entry>> {
             continue;
         }
         let job = read(&batch.join("batch.json"))?;
-        let task = read(&batch.join("controller/bound-task.json"))?;
+        // A worker batch keeps its task beside the controller copy, a native batch beside
+        // `batch.json`; a native batch of a controller with no bound task has none.
+        let task = match [batch.join("controller/bound-task.json"), batch.join("bound-task.json")]
+            .iter()
+            .find(|p| p.is_file())
+        {
+            Some(p) => read(p)?,
+            None => Value::Null,
+        };
         let name = job["configuration"]["name"]
             .as_str()
             .unwrap_or("Experiment");
@@ -134,12 +149,19 @@ impl Replay {
     pub fn open(entry: &Entry) -> Result<Self> {
         let dir = entry.trial();
         let g1 = entry.row["robot"] == "G1";
-        let tick_ns = if g1 { 5_000_000 } else { 10_000_000 };
         let record = dir.join("recording.json");
         let rec = if record.is_file() {
             read(&record)?
         } else {
             Value::Null
+        };
+        // A native recording names its own step length and has one camera, the operator view,
+        // whose frames it counts in `video_frames`.
+        let native_frames = rec["video_frames"].as_u64();
+        let tick_ns = match rec["dt_s"].as_f64().filter(|dt| *dt > 0.0) {
+            Some(dt) => (dt * 1e9).round() as u64,
+            None if g1 => 5_000_000,
+            None => 10_000_000,
         };
         let mut steps = rec["samples"]
             .as_array()
@@ -147,7 +169,7 @@ impl Replay {
             .flatten()
             .map(|v| v["step"].as_u64().context("Missing sample time"))
             .collect::<Result<Vec<_>>>()?;
-        let cameras = rec["cameras"]
+        let cameras: Vec<String> = rec["cameras"]
             .as_array()
             .into_iter()
             .flatten()
@@ -160,6 +182,7 @@ impl Replay {
                 }
             })
             .map(String::from)
+            .chain(native_frames.filter(|n| *n > 0).map(|_| "operator".to_owned()))
             .collect();
         let phases = if dir.join("phases.json").is_file() {
             read(&dir.join("phases.json"))?
@@ -209,7 +232,7 @@ impl Replay {
             }
             trace = Some(file);
         }
-        let camera_frames = steps.len();
+        let camera_frames = native_frames.map_or(steps.len(), |n| n as usize);
         if steps.is_empty() && !offsets.is_empty() {
             // Recorded traces use a 100 Hz clock. Show five points per second in the player.
             steps = (1..=offsets.len() as u64)
@@ -251,7 +274,14 @@ impl Replay {
         } else {
             root.join(camera)
         };
-        Ok(image::open(root.join(format!("{index:04}.png")))?.into_rgb8())
+        let frame = root.join(format!("{index:04}.png"));
+        let frame = if frame.is_file() {
+            frame
+        } else {
+            // The native engine numbers its frames with six digits.
+            root.join(format!("{index:06}.png"))
+        };
+        Ok(image::open(frame)?.into_rgb8())
     }
     pub fn trace_at(&mut self, tick: u64) -> Result<Option<Value>> {
         let Some(file) = &mut self.trace else {
@@ -272,5 +302,66 @@ impl Replay {
             "Trace time differs from camera time"
         );
         Ok(Some(point))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, value: Value) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn the_catalog_lists_worker_batches_and_native_batches_and_replays_a_native_trial() {
+        let root = tempfile::tempdir().unwrap();
+        // A worker batch: task beside the controller copy, trials under `trials/`.
+        let worker = root.path().join("100-worker");
+        write(&worker.join("batch.json"), json!({"configuration": {"name": "Worker sweep"},
+            "repetitions": [{"run_id": "aaaa1111", "repetition": 1, "status": "completed", "created": "2026-01-01T00:00:00+00:00"}]}));
+        write(&worker.join("controller/bound-task.json"), json!({"instruction": "Lift the cube", "scene": {"name": "Bench"}}));
+        fs::create_dir_all(worker.join("trials/aaaa1111")).unwrap();
+        // A native batch of a bound task: task beside batch.json, trials beside it too.
+        let native = root.path().join("200-native-batch");
+        write(&native.join("batch.json"), json!({"engine": "nexus3d-native", "configuration": {"name": "Native sweep"},
+            "repetitions": [{"run_id": "rep-0001", "repetition": 1, "status": "failed", "robot": "Nano", "created": "200",
+                             "recording": {"robot_trace": true, "agent_history": false}}]}));
+        write(&native.join("bound-task.json"), json!({"instruction": "Reach the shelf", "scene": {"name": "Tabletop"}}));
+        let trial = native.join("rep-0001");
+        write(&trial.join("recording.json"), json!({"fps": 20, "dt_s": 0.01, "video_frames": 2, "samples": [{"step": 1}, {"step": 6}]}));
+        fs::create_dir_all(trial.join("camera")).unwrap();
+        for index in 0..2u8 {
+            image::RgbImage::from_pixel(4, 2, image::Rgb([index, 0, 0]))
+                .save(trial.join(format!("camera/{index:06}.png")))
+                .unwrap();
+        }
+        let lines: String = (1..=6).map(|step| json!({"physics_step": step, "target_joint": "j"}).to_string() + "\n").collect();
+        fs::write(trial.join("robot-trace.jsonl"), lines).unwrap();
+        // A native batch of a controller with no bound task has no task file at all.
+        let unbound = root.path().join("300-native-batch");
+        write(&unbound.join("batch.json"), json!({"configuration": {"name": "Unbound"},
+            "repetitions": [{"run_id": "rep-0001", "repetition": 1, "status": "planned", "created": "300"}]}));
+
+        let entries = catalog(root.path()).expect("every batch is listed");
+        let find = |name: &str| entries.iter().find(|e| e.batch_name == name).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!((find("Worker sweep").scene_name.as_str(), find("Worker sweep").trial()), ("Bench", worker.join("trials/aaaa1111")));
+        assert_eq!((find("Native sweep").scene_name.as_str(), find("Native sweep").instruction.as_str()), ("Tabletop", "Reach the shelf"));
+        assert_eq!(find("Native sweep").trial(), trial);
+        assert_eq!(find("Unbound").scene_name, "");
+
+        let mut clip = Replay::open(find("Native sweep")).expect("a native trial opens");
+        assert_eq!(clip.steps, vec![1, 6]);
+        assert_eq!((clip.camera_frames, clip.tick_ns, clip.interval_ms), (2, 10_000_000, 50));
+        assert_eq!(clip.cameras, vec!["operator".to_owned()]);
+        assert_eq!(clip.rgb(1, "operator").unwrap().get_pixel(0, 0).0, [1, 0, 0]);
+        assert_eq!(clip.trace_at(6).unwrap().unwrap()["physics_step"], 6);
+        assert!(clip.trace_at(7).unwrap().is_none());
+
+        // A trial that has not run yet opens empty instead of failing the page.
+        let waiting = Replay::open(find("Unbound")).expect("a planned trial opens");
+        assert!(waiting.steps.is_empty() && waiting.cameras.is_empty() && waiting.camera_frames == 0);
     }
 }

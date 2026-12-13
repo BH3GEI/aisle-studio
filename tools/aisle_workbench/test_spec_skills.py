@@ -5,7 +5,7 @@ from pathlib import Path
 from shutil import copytree
 from unittest.mock import patch
 
-from spec_catalog import BUILTIN, describe, digest, encode, listed, resolved
+from spec_catalog import BUILTIN, describe, digest, encode, listed, locked, resolved
 from spec_runtime import verify_trial
 
 
@@ -47,6 +47,31 @@ class PackageIdentityTests(unittest.TestCase):
             entries, errors = listed("Nano")
         self.assertEqual(entries, [self.pin])
         self.assertIn("observation contract", errors[0])
+
+    def test_lock_for_a_new_controller_is_the_selected_package_and_its_runtime(self):
+        state = self.root / "spec-skills"
+        self.assertEqual(locked(state, "Nano"), dict(spec_skill=None))
+        state.mkdir()
+        (state / "selected-Nano.json").write_bytes(encode(self.pin))
+        runtime = {"node_sha256": "expected"}
+        with patch("spec_runtime.runtime_identity", return_value=runtime):
+            self.assertEqual(
+                locked(state, "Nano"),
+                dict(spec_skill=dict(package=self.pin, runtime=runtime)),
+            )
+            self.assertEqual(locked(state, "G1"), dict(spec_skill=None))
+            # A package that changed after it was selected is not locked under the old identity.
+            (self.install / "helper.json").write_text('{"scale":2}')
+            reply = locked(state, "Nano")
+            self.assertIsNone(reply["spec_skill"])
+            self.assertIn("differs", reply["error"])
+            self.assertNotIn("runtime_missing", reply)
+            (self.install / "helper.json").unlink()
+        # Without the simulation runtime the skill cannot be locked, and the caller is told why.
+        with patch("spec_runtime.runtime_identity", side_effect=ImportError("No module named 'aisle'")):
+            reply = locked(state, "Nano")
+        self.assertIsNone(reply["spec_skill"])
+        self.assertTrue(reply["runtime_missing"])
 
     def test_device_preflight_rechecks_the_independent_measurement(self):
         lock = dict(package=self.pin, runtime={"node_sha256": "expected"})

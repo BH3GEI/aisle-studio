@@ -545,7 +545,7 @@ def main() -> None:
             orbit_3d(120, -18, steps=10, hold=0.14)
 
             # Name and save revision 1 of the room scene.
-            app.modeling_menu("file", 1)
+            app.show_scene_library()
             time.sleep(0.2)
             edit_field(comp + "scene_name", "Living room task", enter=True)
             app.click(comp + "save")

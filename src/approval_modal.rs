@@ -167,14 +167,20 @@ script_mod! {
                             }
                         }
                     }
-                    tech_payload := Label{
-                        visible: false width: Fill max_lines: 12
-                        padding: Inset{left: 12 right: 12 top: 6 bottom: 10}
-                        text: ""
-                        draw_text +: {
-                            light: instance(0.0)
-                            text_style: mod.widgets.ux.FONT_REGULAR{font_size: 11.0}
-                            get_color: fn() { return mix(#xD4DAE6, #x232933, self.light) }
+                    // A fixed, scrolling window on the raw request: however long the arguments
+                    // are, Deny and Approve stay on screen.
+                    tech_scroll := ScrollYView{
+                        visible: false width: Fill height: 132 flow: Down
+                        scroll_bars +:{scroll_bar_y +:{bar_size:8.0 bar_side_margin:2.0}}
+                        tech_payload := Label{
+                            width: Fill
+                            padding: Inset{left: 12 right: 12 top: 6 bottom: 10}
+                            text: ""
+                            draw_text +: {
+                                light: instance(0.0)
+                                text_style: mod.widgets.ux.FONT_REGULAR{font_size: 11.0}
+                                get_color: fn() { return mix(#xD4DAE6, #x232933, self.light) }
+                            }
                         }
                     }
                 }
@@ -262,8 +268,26 @@ pub struct ApprovalModal {
     view: View,
     #[rust]
     tech_open: bool,
+    /// The request the sheet shows; a new request always opens with the details folded.
+    #[rust]
+    shown_request: Option<String>,
     #[rust]
     applied_theme_rev: u64,
+}
+
+impl ApprovalModal {
+    fn set_tech_open(&mut self, cx: &mut Cx, open: bool) {
+        self.tech_open = open;
+        self.view.widget(cx, ids!(tech_scroll)).set_visible(cx, open);
+        self.view.button(cx, ids!(btn_tech)).set_text(
+            cx,
+            if open {
+                "▾ Technical details (JSON)"
+            } else {
+                "▸ Technical details (JSON)"
+            },
+        );
+    }
 }
 
 impl Widget for ApprovalModal {
@@ -278,16 +302,7 @@ impl Widget for ApprovalModal {
         }
         let actions = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
         if self.view.button(cx, ids!(btn_tech)).clicked(&actions) {
-            self.tech_open = !self.tech_open;
-            self.view.widget(cx, ids!(tech_payload)).set_visible(cx, self.tech_open);
-            self.view.button(cx, ids!(btn_tech)).set_text(
-                cx,
-                if self.tech_open {
-                    "▾ Technical details (JSON)"
-                } else {
-                    "▸ Technical details (JSON)"
-                },
-            );
+            self.set_tech_open(cx, !self.tech_open);
         }
         if self.view.button(cx, ids!(btn_deny)).clicked(&actions) {
             cx.widget_action(uid, ApprovalModalAction::Deny);
@@ -353,8 +368,12 @@ impl ApprovalModalRef {
             return;
         };
         inner.view.set_visible(cx, pending.is_some());
+        let request = pending.map(|p| p.request_id.clone());
+        if inner.shown_request != request {
+            inner.shown_request = request;
+            inner.set_tech_open(cx, false);
+        }
         let Some(p) = pending else {
-            inner.tech_open = false;
             return;
         };
         let mins = p.remaining_secs / 60;

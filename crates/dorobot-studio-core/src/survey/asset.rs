@@ -182,6 +182,13 @@ pub struct Asset {
     pub shape_origin: Option<Origin>,
 }
 impl Asset {
+    /// Two revisions hold the same asset when only their revision numbers differ.
+    pub fn same_content(&self, other: &Asset) -> bool {
+        let mut other = other.clone();
+        other.revision = self.revision;
+        *self == other
+    }
+
     pub fn set_dimension(
         &mut self,
         axis: usize,
@@ -189,6 +196,11 @@ impl Asset {
         unit: Unit,
         photo: &Photo,
     ) -> Result<()> {
+        // Saving recomputes a mesh asset's size from its mesh, so a typed length could not be kept.
+        ensure!(
+            self.mesh.is_none(),
+            "A mesh asset takes its size from its mesh. Resize it in the Scene editor."
+        );
         ensure!(
             axis < 3 && value.is_finite() && value > 0.,
             "Enter a positive known length"
@@ -367,9 +379,13 @@ impl Survey {
     }
 
     pub fn save_asset(&self, draft: &Asset) -> Result<Asset> {
-        self.persist_asset(draft, None)
+        self.persist_asset(draft, false, None)
+    }
+    pub fn save_asset_as(&self, draft: &Asset) -> Result<Asset> {
+        self.persist_asset(draft, true, None)
     }
     /// A retried room import reuses the same immutable first revision of each named component.
+    /// A new import is named like Save As names a copy: numbered when the name is already in use.
     pub fn import_mesh_asset(&self, draft: &Asset) -> Result<Asset> {
         use sha2::{Digest, Sha256};
         ensure!(
@@ -377,9 +393,46 @@ impl Survey {
             "Expected a new mesh"
         );
         let key = format!("import-{:x}", Sha256::digest(serde_json::to_vec(draft)?));
-        self.persist_asset(draft, Some(&key))
+        self.persist_asset(draft, false, Some(&key))
     }
-    fn persist_asset(&self, draft: &Asset, import_key: Option<&str>) -> Result<Asset> {
+    /// Undo or Redo moved a scene object from revision `left` to revision `restored` of one asset.
+    /// While the library still offers what `left` holds, the restored content becomes its newest
+    /// revision, so later placements match the scene again. Any other newest revision is kept.
+    pub fn follow_asset_history(
+        &self,
+        left: &super::scene::Revision,
+        restored: &super::scene::Revision,
+    ) -> Result<Option<Asset>> {
+        if left.id != restored.id || left.revision == restored.revision {
+            return Ok(None);
+        }
+        let Some(latest) = self.assets()?.into_iter().find(|a| a.id == restored.id) else {
+            return Ok(None);
+        };
+        let (left, restored) = (self.asset_revision(left)?, self.asset_revision(restored)?);
+        if !latest.same_content(&left) || latest.same_content(&restored) {
+            return Ok(None);
+        }
+        self.save_asset(&Asset {
+            revision: latest.revision,
+            ..restored
+        })
+        .map(Some)
+    }
+    pub fn unique_asset_name(&self, desired: &str) -> String {
+        let assets = self.assets().unwrap_or_default();
+        super::disambiguate_unique_name(
+            desired,
+            "Object",
+            assets.iter().map(|a| a.name.as_str()),
+        )
+    }
+    fn persist_asset(
+        &self,
+        draft: &Asset,
+        save_as: bool,
+        import_key: Option<&str>,
+    ) -> Result<Asset> {
         ensure!(
             !draft.name.trim().is_empty(),
             "Name the asset before saving"
@@ -434,6 +487,32 @@ impl Survey {
         }
         let mut saved = draft.clone();
         saved.name = saved.name.trim().into();
+        if save_as {
+            saved.id.clear();
+            saved.revision = 0;
+        }
+        if let Some(key) = import_key {
+            // Every later save checks the name, so an import must not store a name twice.
+            // A retried import keeps the name its first revision was stored under.
+            saved.name = match fs::read(self.asset_path(key)?.join("1.json")) {
+                Ok(first) => serde_json::from_slice::<Asset>(&first)?.name,
+                Err(_) => self.unique_asset_name(&saved.name),
+            };
+        } else {
+            let existing_id = if save_as { "" } else { saved.id.as_str() };
+            if let Ok(existing) = self.assets() {
+                if super::has_duplicate_name(
+                    &saved.name,
+                    existing_id,
+                    existing.iter().map(|a| (a.id.as_str(), a.name.as_str())),
+                ) {
+                    bail!(
+                        "An asset named '{}' already exists. Choose a unique name or update the existing asset.",
+                        saved.name
+                    );
+                }
+            }
+        }
         for (axis, dim) in saved.dimensions.iter_mut().enumerate() {
             if let Some(Dimension {
                 provenance: Origin::Measured { photo, endpoints },
@@ -733,6 +812,81 @@ mod tests {
             saved.geometry.colliders.is_empty() && saved.dimensions.iter().all(Option::is_none)
         );
         assert_eq!(saved.physics.mass_kg.provenance, Origin::Operator);
+        // Save As forbids duplicate names and unique_asset_name auto-numbers cleanly.
+        assert!(survey.save_asset_as(&saved).is_err());
+        let mut copy = saved.clone();
+        copy.name = survey.unique_asset_name(&saved.name);
+        assert_eq!(copy.name, "Cube (2)");
+        let saved_copy = survey.save_asset_as(&copy)?;
+        assert_ne!(saved_copy.id, saved.id);
+        assert_eq!(saved_copy.revision, 1);
+        assert_eq!(survey.unique_asset_name(&saved_copy.name), "Cube (3)");
+        // Renaming an existing asset to another existing asset's name on Save is also rejected.
+        let mut rename_conflict = saved_copy.clone();
+        rename_conflict.name = "Cube".into();
+        assert!(survey.save_asset(&rename_conflict).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn undo_and_redo_of_an_object_edit_put_back_what_the_library_offers() -> Result<()> {
+        use crate::survey::scene::Revision;
+        let tmp = tempfile::tempdir()?;
+        let survey = Survey::new(tmp.path().into());
+        let photo_path = tmp.path().join("photo.png");
+        image::RgbImage::new(40, 30).save(&photo_path)?;
+        let photo = survey.import(&photo_path)?;
+        let mut cube = Asset {
+            name: "Cube".into(),
+            ..Default::default()
+        };
+        for axis in 0..3 {
+            cube.set_dimension(axis, 6., Unit::Cm, &photo)?;
+        }
+        let v1 = survey.save_asset(&cube)?;
+        let mut doubled = v1.clone();
+        for axis in 0..3 {
+            doubled.set_dimension(axis, 12., Unit::Cm, &photo)?;
+        }
+        let v2 = survey.save_asset(&doubled)?;
+        let pin = |asset: &Asset| Revision {
+            id: asset.id.clone(),
+            revision: asset.revision,
+        };
+        let width = |asset: &Asset| asset.geometry.colliders[0].size_m[0];
+        // Undo of the edit that made revision 2: the library offers the size of revision 1 again.
+        let v3 = survey.follow_asset_history(&pin(&v2), &pin(&v1))?.unwrap();
+        assert_eq!((v3.revision, width(&v3)), (3, width(&v1)));
+        assert_eq!(survey.follow_asset_history(&pin(&v2), &pin(&v1))?, None);
+        // Redo: the edited size is offered again. The earlier revisions stay as they were.
+        let v4 = survey.follow_asset_history(&pin(&v1), &pin(&v2))?.unwrap();
+        assert_eq!((v4.revision, width(&v4)), (4, width(&v2)));
+        assert_eq!(survey.asset_revision(&pin(&v2))?, v2);
+        // A newer revision made on purpose in the library is not replaced by a later Undo.
+        let mut renamed = v4.clone();
+        renamed.physics.friction.edit(0.9);
+        let v5 = survey.save_asset(&renamed)?;
+        assert_eq!(survey.follow_asset_history(&pin(&v2), &pin(&v1))?, None);
+        assert_eq!(survey.assets()?, vec![v5]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_typed_length_is_refused_for_a_mesh_asset() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let survey = Survey::new(tmp.path().into());
+        let photo_path = tmp.path().join("photo.png");
+        image::RgbImage::new(40, 30).save(&photo_path)?;
+        let photo = survey.import(&photo_path)?;
+        let wall = survey.import_mesh_asset(&Asset {
+            name: "Wall".into(),
+            mesh: Some(crate::survey::mesh::Mesh::primitive(0)),
+            ..Default::default()
+        })?;
+        let mut draft = wall.clone();
+        let error = draft.set_dimension(0, 5., Unit::M, &photo).unwrap_err();
+        assert!(error.to_string().contains("takes its size from its mesh"));
+        assert_eq!(draft, wall);
         Ok(())
     }
 }

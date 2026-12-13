@@ -206,7 +206,7 @@ impl StudioControlBus {
         } else if scene_rev > 0 {
             "ready"
         } else {
-            "optional_default"
+            "unassigned"
         };
         let task_ready = task.prepared_controller_ready();
         let trial_count = evidence.trials.len();

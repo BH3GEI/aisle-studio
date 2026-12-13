@@ -138,7 +138,6 @@ def main():
                     for name in (
                         "reference",
                         "codex",
-                        "octos",
                         "onboard",
                         "skill_mode",
                         "select_scene",
@@ -295,7 +294,7 @@ def main():
         app.click(pre + "tree_filter")
         app.act("key", "w=0", "k=press", "c=KeyS", "logo=1", "wait=1")
         app.wait(lambda s: "Scene revision saved" in s["controls"][pre+"feedback"]["text"], "save with Command-S")
-        app.modeling_menu("file", 1)
+        app.show_scene_library()
         app.control("aisle_scene.create_bound_task")
         app.scroll_to(pre + "discard", pre + "inspector", whole=True)
         app.click(pre + "discard")

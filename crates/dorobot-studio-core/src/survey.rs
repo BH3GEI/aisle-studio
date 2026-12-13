@@ -150,9 +150,80 @@ impl Survey {
     }
 }
 
+/// Strip a trailing numeric copy suffix like ` (2)` or ` (12)` so repeated
+/// auto-numbering produces `Room`, `Room (2)`, `Room (3)` instead of `Room (2) (2)`.
+pub(crate) fn strip_numeric_suffix(name: &str) -> &str {
+    let trimmed = name.trim();
+    if let Some(without_close) = trimmed.strip_suffix(')') {
+        if let Some((head, digits)) = without_close.rsplit_once(" (") {
+            if !head.trim().is_empty()
+                && !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return head.trim_end();
+            }
+        }
+    }
+    trimmed
+}
+
+/// Check whether `name` collides (trimmed, case-insensitive) with any existing `(id, name)`
+/// entry whose `id != exclude_id`.
+pub(crate) fn has_duplicate_name<'a>(
+    name: &str,
+    exclude_id: &str,
+    items: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    let needle = name.trim().to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    items
+        .into_iter()
+        .any(|(id, existing)| id != exclude_id && existing.trim().to_lowercase() == needle)
+}
+
+/// Return `desired` if unique among `existing` (trimmed, case-insensitive), or append
+/// a sequential numeric suffix `(2)`, `(3)`, ... after stripping any existing `(N)` suffix.
+pub(crate) fn disambiguate_unique_name<'a>(
+    desired: &str,
+    fallback: &str,
+    existing: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let base = desired.trim();
+    let base = if base.is_empty() { fallback } else { base };
+    let taken: std::collections::HashSet<String> = existing
+        .into_iter()
+        .map(|n| n.trim().to_lowercase())
+        .collect();
+    if !taken.contains(&base.to_lowercase()) {
+        return base.to_owned();
+    }
+    let stem = strip_numeric_suffix(base);
+    for idx in 2..=9999 {
+        let cand = format!("{stem} ({idx})");
+        if !taken.contains(&cand.to_lowercase()) {
+            return cand;
+        }
+    }
+    format!("{stem} ({})", std::process::id())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unique_name_disambiguation_avoids_nested_suffixes_and_checks_case() {
+        let taken = ["办公室", "办公室 (2)", "My Room"];
+        assert_eq!(disambiguate_unique_name("办公室", "Room", taken), "办公室 (3)");
+        assert_eq!(disambiguate_unique_name("办公室 (2)", "Room", taken), "办公室 (3)");
+        assert_eq!(disambiguate_unique_name("my room", "Room", taken), "my room (2)");
+        assert_eq!(disambiguate_unique_name("新房间", "Room", taken), "新房间");
+        assert!(has_duplicate_name("  MY ROOM ", "id-2", [("id-1", "My Room")]));
+        assert!(!has_duplicate_name("My Room", "id-1", [("id-1", "My Room")]));
+    }
+
     #[test]
     fn originals_and_previews_survive_source_relocation_and_duplicate_imports() -> Result<()> {
         let dir = tempfile::tempdir()?;

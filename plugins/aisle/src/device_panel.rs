@@ -2,9 +2,11 @@ use super::*;
 
 impl Panel {
     pub(super) fn device_panel(&self, cx: &mut Cx, w: &Workbench, setup: bool) {
-        let g1 = w.evidence["robot"] == "G1";
-        let standing =
-            g1 && (!setup || w.robot == Robot::G1) && w.evidence["kind"] == "standing-inspection";
+        let g1 = if setup {
+            w.robot == Robot::G1
+        } else {
+            w.evidence["robot"] == "G1"
+        };
         let matching = w.evidence["robot"] == w.robot.name();
         let selected = w.evidence["task_success"] == true && (!setup || matching);
         self.root
@@ -38,20 +40,18 @@ impl Panel {
             "Open Robot → Hardware preflight to check an adapter for the selected robot."
         } else if !selected {
             "Hardware preflight checklist (read-only · zero motor commands):\n1. Complete a passing closed-loop simulation for this robot in Run.\n2. Verify adapter / DDS telemetry endpoint (e.g. en0@0).\n3. Confirm operator approval via AISLE Studio host security boundary."
-        } else if standing {
-            "Replay encoders and IMU from the selected simulation or observe an external DDS publisher. Motor output stays disabled."
         } else if g1 {
-            "Select a standing-reach trial to run the G1 telemetry preflight."
+            "Replay encoders and IMU from the selected simulation or observe an external DDS publisher. Motor output stays disabled."
         } else {
             "Check which measurements the installed Feetech adapter provides for this controller."
         };
         self.label(cx, ids!(device_info), instructions);
         self.root
             .widget(cx, ids!(device_endpoint))
-            .set_visible(cx, setup && standing);
+            .set_visible(cx, setup && g1);
         self.root
             .widget(cx, ids!(device_listen))
-            .set_visible(cx, setup && standing);
+            .set_visible(cx, setup && g1);
         self.root
             .widget(cx, ids!(device_stop))
             .set_visible(cx, setup && w.preflighting());
@@ -65,10 +65,10 @@ impl Panel {
         );
         self.root
             .button(cx, ids!(device_replay))
-            .set_enabled(cx, !w.busy() && selected && (standing || !g1));
+            .set_enabled(cx, !w.busy() && selected);
         self.root
             .button(cx, ids!(device_listen))
-            .set_enabled(cx, !w.busy() && selected && standing);
+            .set_enabled(cx, !w.busy() && selected && g1);
         self.root
             .widget(cx, ids!(device_replay))
             .set_visible(cx, setup && selected);

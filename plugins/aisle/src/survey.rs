@@ -64,7 +64,7 @@ script_mod! {
                     suggest_instruction := Field{empty_text:"Describe the target in the selected photo"}
                     suggest_scale := Field{empty_text:"Coplanar ruler length (m), optional"}
                     suggest_axis := Caption{}
-                    Line{suggest_codex := Tool{text:"Ask Codex"} suggest_octos := Tool{text:"Ask DeepSeek"}}
+                    Line{suggest_codex := Tool{width:Fill text:"Ask Studio Agent"}}
                     suggest_groups := AisleChoice{width:Fill}
                     suggest_source := Caption{}
                     Line{suggest_photo := Tool{text:"Show source photo"} suggest_outline := Tool{text:"Edit outline"}}
@@ -95,7 +95,7 @@ script_mod! {
                     Line{preview_physics := Tool{text:"Preview changes"} rotate_geometry := Tool{text:"Rotate"}}
                 }
                 }
-                Line{save_asset := mod.widgets.ux.PrimaryButton{text:"Save asset revision"} discard_edits := Tool{text:"Discard edits"}}
+                Line{save_asset := mod.widgets.ux.PrimaryButton{text:"Save"} save_asset_as := Tool{text:"Save As"} discard_edits := Tool{text:"Discard edits"}}
                 asset_feedback := Caption{}
             }
         }
@@ -123,6 +123,9 @@ pub struct SurveyPane {
     queue: Option<Sender<Import>>,
     #[rust]
     applied_lang_rev: u64,
+    /// The pane was hidden since its photo list was read.
+    #[rust]
+    stale: bool,
 }
 
 enum Import {
@@ -289,6 +292,8 @@ impl Widget for SurveyPane {
             }
         }
         if !self.view.visible {
+            // Room from photo in the Layout view adds photographs too: list them again when shown.
+            self.stale = true;
             return;
         }
         let actions = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
@@ -419,6 +424,26 @@ impl Widget for SurveyPane {
         } else if self.applied_lang_rev != lang_rev {
             self.applied_lang_rev = lang_rev;
             self.show_photo(cx);
+        }
+        if self.stale && self.view.visible {
+            self.stale = false;
+            let selected = self.photos.get(self.index).map(|p| p.id.clone());
+            match project().list() {
+                Ok(photos) if photos != self.photos => {
+                    self.photos = photos;
+                    self.index = self
+                        .photos
+                        .iter()
+                        .position(|p| Some(&p.id) == selected.as_ref())
+                        .unwrap_or(0);
+                    self.show(cx);
+                }
+                Ok(_) => {}
+                Err(e) => self
+                    .view
+                    .label(cx, ids!(import_result))
+                    .set_text(cx, &e.to_string()),
+            }
         }
         self.view.draw_walk(cx, scope, walk)
     }

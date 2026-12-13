@@ -148,7 +148,7 @@ impl ToolRegistry {
         if contains_safety_tier_key(args) {
             return Err(AgentError::SpoofedSafetyTier);
         }
-        if policy == AgentPolicy::ReadOnlyAdvisor && spec.safety_tier != SafetyTier::ReadOnly {
+        if !policy.allows(spec.safety_tier) {
             return Err(AgentError::ReadOnlyPolicyBlocked(tool_name.to_owned()));
         }
         Ok(spec)
@@ -214,18 +214,29 @@ pub struct PendingApproval {
     pub created_at: Instant,
     pub deadline: Duration,
     pub decision: Option<bool>,
+    /// Set when the approved call has been let through: an approval covers one call.
+    pub redeemed: bool,
 }
 
 #[derive(Default)]
 pub struct ApprovalGate {
     pending: HashMap<String, PendingApproval>,
     next_id: u64,
+    /// Distinguishes this launch's ids from the ids of earlier launches, which stay visible in
+    /// the saved conversation and the audit log.
+    session: String,
 }
 
 impl ApprovalGate {
     pub fn request(&mut self, tool: impl Into<String>, args: Value, deadline: Duration) -> String {
+        if self.session.is_empty() {
+            let millis = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            self.session = format!("{millis:x}");
+        }
         self.next_id += 1;
-        let id = format!("appr-{:04}", self.next_id);
+        let id = format!("appr-{}-{:04}", self.session, self.next_id);
         self.pending.insert(
             id.clone(),
             PendingApproval {
@@ -235,13 +246,38 @@ impl ApprovalGate {
                 created_at: Instant::now(),
                 deadline,
                 decision: None,
+                redeemed: false,
             },
         );
         id
     }
 
+    /// Lets one call through on an approval. True only when the operator approved this request,
+    /// it is still inside its deadline, it has not been used before, and the call is the very
+    /// tool with the very arguments the operator was shown. An approval id is therefore no
+    /// pass for anything else, and no pass for a second call.
+    pub fn redeem(&mut self, id: &str, tool: &str, args: &Value, now: Instant) -> bool {
+        let Some(entry) = self.pending.get_mut(id) else {
+            return false;
+        };
+        if entry.decision != Some(true)
+            || entry.redeemed
+            || entry.tool != tool
+            || entry.args != *args
+            || now.saturating_duration_since(entry.created_at) >= entry.deadline
+        {
+            return false;
+        }
+        entry.redeemed = true;
+        true
+    }
+
     pub fn decide(&mut self, id: &str, approved: bool) -> bool {
         if let Some(entry) = self.pending.get_mut(id) {
+            // Decided once: a request that was denied, withdrawn or has expired stays so.
+            if entry.decision.is_some() {
+                return false;
+            }
             if entry.created_at.elapsed() >= entry.deadline {
                 entry.decision = Some(false);
                 return false;
@@ -406,6 +442,9 @@ pub struct AuditRecord {
     pub state_rev_before: u64,
     pub state_rev_after: u64,
     pub outcome: String,
+    /// Safety policy in force when the entry was written (absent in logs written before it existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<AgentPolicy>,
 }
 
 pub fn append_audit_record(path: &Path, record: &AuditRecord) -> std::io::Result<()> {

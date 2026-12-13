@@ -27,7 +27,7 @@ impl Default for WorkflowState {
             active: false,
             ready: false,
             phase: "idle".into(),
-            detail: "Nano · Living room · Sofa, table and cubes · 3 cameras".into(),
+            detail: "Workspace simulation ready".into(),
             frames: 0,
             saved: 0,
             dataset: None,
@@ -37,7 +37,7 @@ impl Default for WorkflowState {
                 .join("DoRobot/Recordings")
                 .display()
                 .to_string(),
-            task: "Pick up a cube and place it on the table".into(),
+            task: String::new(),
             calibrated: false,
         }
     }

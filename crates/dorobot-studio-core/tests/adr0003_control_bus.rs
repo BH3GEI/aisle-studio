@@ -604,3 +604,91 @@ fn phase3_cross_page_orchestration_security_audit_and_unix_socket() {
         assert_eq!(wf["mission_recipe"]["controller_ready"], true);
     }
 }
+
+#[test]
+fn saving_an_open_scene_under_a_new_name_leaves_the_original_alone() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bus = Arc::new(StudioControlBus::new(tmp.path().join("aisle")));
+    let dispatcher = StudioControlBus::build_dispatcher(Arc::clone(&bus), AgentPolicy::PreviewFirst);
+    let save = |args: Value| {
+        let rev = dispatcher.handler.current_state_rev("scene");
+        let mut args = args;
+        args["expected_state_rev"] = json!(rev);
+        dispatcher
+            .dispatch_tool("scene.save_revision", &args, Some(rev), None)
+            .expect("scene.save_revision")
+            .0
+    };
+
+    let first = save(json!({ "name": "Lab" }));
+    assert_eq!(first["revision"], 1);
+    let lab_id = first["scene_id"].as_str().unwrap().to_owned();
+
+    // The same name again: a new revision of the same scene.
+    let again = save(json!({ "name": "Lab" }));
+    assert_eq!(again["scene_id"], lab_id.as_str());
+    assert_eq!(again["revision"], 2);
+
+    // A new name: a new scene; "Lab" keeps its name and its two revisions.
+    let copy = save(json!({ "name": "Lab with shelf" }));
+    let copy_id = copy["scene_id"].as_str().unwrap().to_owned();
+    assert_ne!(copy_id, lab_id, "a new name must not rewrite the open scene");
+    assert_eq!(copy["revision"], 1);
+    let lab_dir = tmp.path().join("aisle").join("survey").join("scenes").join(&lab_id);
+    let lab_revisions = fs::read_dir(&lab_dir).unwrap().count();
+    assert_eq!(lab_revisions, 2, "the original scene has no new revision");
+    let lab_latest: Value = serde_json::from_slice(&fs::read(lab_dir.join("2.json")).unwrap()).unwrap();
+    assert_eq!(lab_latest["name"], "Lab");
+
+    // Renaming is still there for a caller that asks for it.
+    let renamed = save(json!({ "name": "Lab with two shelves", "save_as": false }));
+    assert_eq!(renamed["scene_id"], copy_id.as_str());
+    assert_eq!(renamed["revision"], 2);
+    assert_eq!(renamed["name"], "Lab with two shelves");
+}
+
+
+#[test]
+fn the_scene_selection_brief_names_the_selected_object_like_the_full_export() {
+    use dorobot_studio_core::survey::scene::Instance;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bus = StudioControlBus::new(tmp.path().join("aisle"));
+    let mut store = bus.scene.lock().unwrap();
+    let object = |id: &str, name: &str, x: f64| -> Instance {
+        serde_json::from_value(json!({
+            "id": id, "name": name, "asset": {"id": "asset-not-loaded", "revision": 1},
+            "position_m": [x, 0.1, 0.0], "yaw_deg": 30.0
+        }))
+        .expect("instance")
+    };
+    let mut scene = store.export_for_ui().scene;
+    scene.name = "Bench".into();
+    scene.instances = vec![object("a", "Red cube", 0.4), object("b", "Blue cube", 0.5)];
+
+    // The operator has the second object selected on the page.
+    let sync = |store: &mut dorobot_studio_core::studio_state::SceneStore, selected: Option<&str>| {
+        store
+            .sync_from_ui(None, scene.clone(), Default::default(), Vec::new(), selected.map(str::to_owned))
+            .expect("sync")
+    };
+    sync(&mut store, Some("b"));
+    let brief = store.selection_brief();
+    let export = store.export_for_ui();
+    assert_eq!((brief.scene_name.as_str(), brief.object_count), ("Bench", 2));
+    assert_eq!(export.selected_id.as_deref(), Some("b"), "the brief and the export read the same selection");
+    let selected = brief.selected.expect("a selected object");
+    assert_eq!(selected.name, "Blue cube");
+    assert_eq!(selected.position_m, [0.5, 0.1, 0.0]);
+    assert_eq!(selected.yaw_deg, 30.0);
+    assert_eq!(selected.asset_name, None, "an asset that is not loaded has no name to show");
+
+    // Another object, then none: the brief follows, and the scene stays named.
+    sync(&mut store, Some("a"));
+    assert_eq!(store.selection_brief().selected.map(|s| s.name), Some("Red cube".to_owned()));
+    sync(&mut store, None);
+    let none = store.selection_brief();
+    assert_eq!((none.scene_name.as_str(), none.object_count, none.selected), ("Bench", 2, None));
+    // An id that is not in the scene selects nothing.
+    sync(&mut store, Some("gone"));
+    assert_eq!(store.selection_brief().selected, None);
+}

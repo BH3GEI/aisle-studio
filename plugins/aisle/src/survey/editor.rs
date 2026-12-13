@@ -3,6 +3,27 @@ use dorobot_studio_core::survey::asset::{Asset, Markup, Origin, Pixel, Shape, Un
 
 const AXES: [&str; 3] = ["Width", "Depth", "Height"];
 
+/// A stored length as the editor shows it. The size of a mesh asset is computed from its mesh, so it
+/// is rounded to the millimetre (to 0.01 in for inches); a typed length is shown as it was typed.
+/// The stored value is never changed.
+fn shown_length(value: f64, unit: Unit, computed: bool) -> String {
+    if !computed {
+        return value.to_string();
+    }
+    let decimals = match unit {
+        Unit::M => 3,
+        Unit::Cm => 1,
+        Unit::Mm => 0,
+        Unit::In => 2,
+    };
+    let text = format!("{value:.decimals$}");
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        text
+    }
+}
+
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 enum Tool {
     #[default]
@@ -87,11 +108,12 @@ impl SurveyPane {
     }
     fn axis_fields(&mut self, cx: &mut Cx) {
         let dim = &self.editor.asset.dimensions[self.editor.axis];
+        let computed = self.editor.asset.mesh.is_some();
         self.editor.unit = dim.as_ref().map(|d| d.unit).unwrap_or_default();
         self.view.text_input(cx, ids!(length_value)).set_text(
             cx,
             &dim.as_ref()
-                .map(|d| d.value.to_string())
+                .map(|d| shown_length(d.value, d.unit, computed))
                 .unwrap_or_default(),
         );
         self.view
@@ -170,7 +192,7 @@ impl SurveyPane {
             .map(|(d, axis)| match d {
                 Some(d) => format!(
                     "{axis}   {} {} · {}",
-                    d.value,
+                    shown_length(d.value, d.unit, a.mesh.is_some()),
                     d.unit.label(),
                     match d.provenance {
                         Origin::Measured { .. } => "measured",
@@ -299,9 +321,30 @@ impl SurveyPane {
         }
         Ok(p)
     }
-    fn save_revision(&mut self, cx: &mut Cx) {
+    fn save_revision(&mut self, cx: &mut Cx, save_as: bool) {
+        let store = project();
         let mut a = self.editor.asset.clone();
-        let name = self.field(cx, ids!(asset_name));
+        let typed = self.field(cx, ids!(asset_name));
+        let mut auto_numbered = false;
+        let name = if save_as {
+            let desired = if typed.is_empty() {
+                a.name.trim().to_owned()
+            } else {
+                typed
+            };
+            if desired.is_empty() {
+                // Save answers the same on a draft with no name; nothing is stored under a made-up one.
+                self.note(cx, "Name the asset before saving");
+                return;
+            }
+            let unique = store.unique_asset_name(&desired);
+            if unique != desired {
+                auto_numbered = true;
+            }
+            unique
+        } else {
+            typed
+        };
         if name != a.name {
             a.name_origin = Some(Origin::Operator);
         }
@@ -317,12 +360,45 @@ impl SurveyPane {
         if let Some(p) = self.photos.get(self.index) {
             a.photos.entry(p.id.clone()).or_default();
         }
-        match project().save_asset(&a) {
+        let result = if save_as {
+            store.save_asset_as(&a)
+        } else {
+            store.save_asset(&a)
+        };
+        match result {
             Ok(saved) => {
+                let saved_name = saved.name.clone();
                 self.load_asset(cx, saved);
-                self.note(cx, "Saved asset revision");
+                if auto_numbered {
+                    let msg = if dorobot_studio_core::i18n::language()
+                        == dorobot_studio_core::i18n::Language::Chinese
+                    {
+                        format!("已另存为资产「{saved_name}」（原名已存在，已自动编号）")
+                    } else {
+                        format!(
+                            "Saved asset copy '{saved_name}' (auto-numbered to avoid duplicate)"
+                        )
+                    };
+                    self.note(cx, &msg);
+                } else {
+                    self.note(cx, "Saved asset revision");
+                }
             }
-            Err(err) => self.note(cx, &err.to_string()),
+            Err(err) => {
+                let raw = err.to_string();
+                let msg = if raw.contains("already exists")
+                    && dorobot_studio_core::i18n::language()
+                        == dorobot_studio_core::i18n::Language::Chinese
+                {
+                    format!(
+                        "已存在同名资产「{}」，禁止重名。请修改名称后再保存，或点「另存为」自动编号。",
+                        a.name
+                    )
+                } else {
+                    raw
+                };
+                self.note(cx, &msg);
+            }
         }
     }
 
@@ -371,7 +447,11 @@ impl SurveyPane {
             return;
         }
         if clicked(ids!(save_asset)) {
-            self.save_revision(cx);
+            self.save_revision(cx, false);
+            return;
+        }
+        if clicked(ids!(save_asset_as)) {
+            self.save_revision(cx, true);
             return;
         }
         if clicked(ids!(edit_marks))
@@ -594,5 +674,23 @@ impl SurveyPane {
         }
         self.editor.dirty = true;
         self.show_photo(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computed_sizes_are_shown_to_the_millimetre_and_typed_lengths_as_typed() {
+        assert_eq!(shown_length(0.08000000000000007, Unit::M, true), "0.08");
+        assert_eq!(shown_length(3.2999999999999994, Unit::M, true), "3.3");
+        assert_eq!(shown_length(10., Unit::M, true), "10");
+        assert_eq!(shown_length(14.4204, Unit::M, true), "14.42");
+        assert_eq!(shown_length(120.04, Unit::Cm, true), "120");
+        assert_eq!(shown_length(800.4, Unit::Mm, true), "800");
+        assert_eq!(shown_length(12.504, Unit::In, true), "12.5");
+        assert_eq!(shown_length(0.0625, Unit::M, false), "0.0625");
+        assert_eq!(shown_length(0.5, Unit::Mm, false), "0.5");
     }
 }

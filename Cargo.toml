@@ -86,3 +86,20 @@ opt-level = 2
 
 [profile.dev.package.stl_io]
 opt-level = 2
+
+# The Nexus kernels in this crate are GPU shaders that also run as plain Rust on the CPU fallback
+# backend (every machine without Metal). Two settings keep that fallback correct:
+# - opt-level 0. On the CPU each lane of a workgroup is a coroutine that holds its own `&mut` to
+#   memory the other lanes write between barriers. An optimized build keeps values across a
+#   barrier: the multibody solver is wrong from the second physics step and NaN by the fourth
+#   (measured with opt-level 2 and with the release default). Unoptimized, the CPU backend gives
+#   the same joint motion as Metal, at about 0.5 s per 10 ms physics step. Metal is not affected
+#   either way. Before raising this, run `cargo test -p dorobot-nexus-native --test cpu_backend`
+#   and the crate's other tests with DOROBOT_NEXUS_FORCE_CPU=1.
+# - no overflow checks. The kernels' hashes and colour masks wrap on purpose, as on the GPU.
+[profile.dev.package.nexus_rbd_shaders3d]
+opt-level = 0
+overflow-checks = false
+
+[profile.release.package.nexus_rbd_shaders3d]
+opt-level = 0

@@ -39,6 +39,57 @@ class InspectionTests(unittest.TestCase):
             [False, False, False, False, True, False, True],
         )
 
+    def test_a_failed_job_names_the_missing_entry_instead_of_a_bare_key(self):
+        self.assertEqual(
+            worker.failure_message("calibrate", KeyError("resolution")),
+            "The camera survey has no 'resolution' entry",
+        )
+        self.assertEqual(
+            worker.failure_message("device-preflight", KeyError("controller_hash")),
+            "The selected simulation trial has no 'controller_hash' entry",
+        )
+        self.assertEqual(
+            worker.failure_message("run", ValueError("Target outside the robot joint limits")),
+            "Target outside the robot joint limits",
+        )
+
+    def test_camera_survey_may_be_a_json_file_or_a_zip_holding_one(self):
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            plain = root / "survey.json"
+            plain.write_text('{"model_sha256":"m","source":"bench","cameras":{}}')
+            self.assertEqual(worker.camera_survey_file(plain, root / "x"), plain)
+            with self.assertRaisesRegex(ValueError, "not found: .*missing.json"):
+                worker.camera_survey_file(root / "missing.json", root / "x")
+
+            bundle = root / "survey.zip"
+            with zipfile.ZipFile(bundle, "w") as z:
+                z.write(plain, "bench/survey.json")
+                z.writestr("bench/head.png", b"image")
+                z.writestr("__MACOSX/bench/._survey.json", b"fork")
+            unpacked = worker.camera_survey_file(bundle, root / "unpacked")
+            self.assertEqual(unpacked, root / "unpacked/bench/survey.json")
+            self.assertEqual(unpacked.read_bytes(), plain.read_bytes())
+            # Landmark images are named relative to the survey, so they travel with it.
+            self.assertTrue((unpacked.parent / "head.png").is_file())
+            self.assertFalse((root / "unpacked/__MACOSX").exists())
+
+            for name, entries, reason in [
+                ("none.zip", {"notes.txt": b"x"}, "holds 0"),
+                ("two.zip", {"a.json": b"{}", "b.json": b"{}"}, "holds 2"),
+                ("escape.zip", {"../survey.json": b"{}"}, "outside the archive"),
+            ]:
+                archive = root / name
+                with zipfile.ZipFile(archive, "w") as z:
+                    for member, body in entries.items():
+                        z.writestr(member, body)
+                with self.subTest(name), self.assertRaisesRegex(ValueError, reason):
+                    worker.camera_survey_file(archive, root / ("out-" + name))
+            # A refused archive is not unpacked.
+            self.assertEqual(sorted(p.name for p in root.glob("out-*")), [])
+
     def test_nano_joint_catalog_includes_grippers_and_unbounded_wheels(self):
         model = worker.describe("Nano")
         joints = {joint["name"]: joint for joint in model["joints"]}

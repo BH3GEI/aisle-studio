@@ -61,11 +61,28 @@ impl ExperimentPane {
         }
         if self.use_native() {
             let seed = super::repetition_seed(&cfg, repetition - 1);
-            let scene = self
-                .task
-                .as_ref()
-                .map(|t| t.scene.clone())
-                .unwrap_or_default();
+            // The layout this repetition's trial will simulate: the bound scene with the values
+            // drawn for its seed.
+            let task_doc = match &self.controller {
+                Some(controller) => match super::bound_task_source(controller)? {
+                    Some(path) => Some(super::json_file(&path).map_err(|e| e.to_string())?),
+                    None => None,
+                },
+                None => None,
+            };
+            let layout = dorobot_nexus_native::sample_trial_layout(task_doc.as_ref(), &cfg, seed)?;
+            let scene: Scene = if task_doc.is_some() {
+                serde_json::from_value(layout["scene"].clone()).map_err(|e| e.to_string())?
+            } else {
+                Scene::default()
+            };
+            let sampled = layout["values"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(name, sample)| super::sampled_label(name, sample).trim_end().to_owned())
+                .chain(super::placement_labels(&layout["placements"]))
+                .collect::<Vec<_>>();
             let assets = self
                 .task
                 .as_ref()
@@ -112,12 +129,14 @@ impl ExperimentPane {
                 let heading = format!(
                     "Repetition {repetition} of {count} · Seed {seed} · Nexus3D Native ({robot})"
                 );
-                let values = format!(
+                let mut values = vec![format!(
                     "{} objects · {:.1} × {:.1} m · fixture {fixture}",
                     scene.instances.len(),
                     scene.room_m[0],
                     scene.room_m[1],
-                );
+                )];
+                values.extend(sampled);
+                let values = values.join("  ·  ");
                 let _ = tx.send(Ok(RenderedLayout {
                     rgb: view.image.into_raw(),
                     heading,

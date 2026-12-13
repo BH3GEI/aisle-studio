@@ -1,3 +1,4 @@
+mod agent_context;
 mod agent_onboarding;
 mod agent_panel;
 mod approval_modal;
@@ -9,8 +10,9 @@ use approval_modal::{ApprovalModalAction, ApprovalModalWidgetRefExt, PendingAppr
 use dorobot_agent_bridge::ControlSocketServer;
 use dorobot_agent_bridge::{
     probe_all_runtimes, serve_env_mcp_stdio, types::AccountPreference, write_owner_only_file,
-    AgentControllable, AgentError, AgentOrigin, AgentPolicy, BridgeCredentials, BridgeEvent,
-    ChatModel, HostSecurityDispatcher, LocalAgentProfile, ProviderProbe, RuntimeKind,
+    AgentControllable, AgentError, AgentOrigin, AgentPolicy, ApprovalState, BridgeCredentials,
+    BridgeEvent, ChatItem, ChatModel, HostSecurityDispatcher, LocalAgentProfile, PreviewStatus,
+    ProviderProbe, RuntimeKind, SafetyTier, ToolRunStatus,
 };
 use dorobot_plugin_aisle::{
     scene_editor::SceneEditorPaneWidgetRefExt, task_binding::TaskBindingWidgetRefExt,
@@ -33,7 +35,6 @@ use dorobot_studio_core::{
 };
 use dorobot_studio_plugin::{PanelContext, PluginRegistry};
 use makepad_widgets::*;
-use std::collections::BTreeSet;
 use std::sync::{mpsc, Arc};
 
 app_main!(App, font_assets: [INTER_FONT_ASSET], configure: |_cx: &mut Cx| {
@@ -48,6 +49,146 @@ app_main!(App, font_assets: [INTER_FONT_ASSET], configure: |_cx: &mut Cx| {
         std::process::exit(code);
     }
 });
+
+/// How far an action the in-app agent asks for by name reaches, for the operator's safety
+/// policy. Scene edits and the hardware preflight are judged again by the host dispatcher.
+fn native_action_tier(op: &str) -> SafetyTier {
+    match op {
+        "highlight_joint" | "diagnose_evidence" => SafetyTier::ReadOnly,
+        "prepare_task" | "start_simulation" | "repair_and_rerun" | "run_aisle_loop" => {
+            SafetyTier::ComputeJob
+        }
+        "hardware_preflight" => SafetyTier::RequiresHumanApproval,
+        _ => SafetyTier::DraftMutation,
+    }
+}
+
+/// What the operator's policy means for the agent, said to the agent itself.
+fn policy_prompt_note(profile: &LocalAgentProfile, cwd: &std::path::Path) -> String {
+    match profile.policy {
+        AgentPolicy::ReadOnlyAdvisor => " The operator's policy is READ-ONLY: inspect, explain and diagnose only. Do not emit actions that change or start anything; AISLE Studio refuses them.".to_owned(),
+        AgentPolicy::FullAccess if profile.runtime == RuntimeKind::Codex => format!(
+            " The operator has granted FULL ACCESS: when the request needs it you may run shell commands, edit files under {} and use the network without asking. Changes to the Studio itself still go through AISLE_ACTION lines. Hardware and release sign-off always wait for the operator.",
+            cwd.display()
+        ),
+        AgentPolicy::FullAccess => " The operator has granted FULL ACCESS to AISLE Studio: actions apply without confirmation. Hardware and release sign-off always wait for the operator.".to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// The agent conversation as it is kept between sessions (`agent-sessions/<id>.json`).
+/// Rows hold English source text; the panel translates when it draws.
+fn chat_from_feed(feed: &[AgentFeedItem]) -> Vec<ChatItem> {
+    // The last rows are what the panel can usefully show again.
+    let start = feed.len().saturating_sub(500);
+    feed[start..]
+        .iter()
+        .map(|item| match item {
+            // A user row has no speaker of its own: the slot keeps where it was sent from.
+            AgentFeedItem::User { text, context } => ChatItem::Message {
+                role: "user".into(),
+                speaker: (!context.is_empty()).then(|| context.clone()),
+                text: text.clone(),
+                turn_id: String::new(),
+            },
+            AgentFeedItem::Assistant { speaker, text } => ChatItem::Message {
+                role: "assistant".into(),
+                speaker: Some(speaker.clone()),
+                text: text.clone(),
+                turn_id: String::new(),
+            },
+            AgentFeedItem::Tool { name, detail, warn } => ChatItem::Tool {
+                call_id: String::new(),
+                name: name.clone(),
+                status: if *warn { ToolRunStatus::Failed } else { ToolRunStatus::Done },
+                detail: detail.clone(),
+            },
+            AgentFeedItem::Preview { summary, applied } => ChatItem::StagePreview {
+                tx_id: String::new(),
+                summary: summary.clone(),
+                affected_ids: Vec::new(),
+                status: if *applied { PreviewStatus::Applied } else { PreviewStatus::Pending },
+            },
+            AgentFeedItem::Approval { request_id, title, status } => ChatItem::Approval {
+                id: request_id.clone(),
+                tool: title.clone(),
+                title: title.clone(),
+                // The outcome in words, as the row showed it.
+                args_summary: status.clone(),
+                state: match status.as_str() {
+                    "Waiting for operator" => ApprovalState::Waiting,
+                    "Approved once" | "Approved, not run" => ApprovalState::Approved,
+                    "Denied by operator" => ApprovalState::Denied,
+                    _ => ApprovalState::Cancelled,
+                },
+            },
+        })
+        .collect()
+}
+
+/// The rows the panel shows for a conversation from an earlier session. They are history:
+/// a change applied then comes back without its Undo button (that undo belonged to that
+/// session's editor), and a request nobody decided comes back as closed, not as waiting.
+fn feed_from_chat(items: &[ChatItem]) -> Vec<AgentFeedItem> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ChatItem::Message { role, speaker, text, .. } if role == "user" => {
+                Some(AgentFeedItem::User { text: text.clone(), context: speaker.clone().unwrap_or_default() })
+            }
+            ChatItem::Message { speaker, text, .. } => Some(AgentFeedItem::Assistant {
+                speaker: speaker.clone().unwrap_or_else(|| "Studio Agent".into()),
+                text: text.clone(),
+            }),
+            ChatItem::Tool { name, status, detail, .. } => Some(AgentFeedItem::Tool {
+                name: name.clone(),
+                detail: detail.clone(),
+                warn: *status == ToolRunStatus::Failed,
+            }),
+            ChatItem::StagePreview { summary, status, .. } => Some(AgentFeedItem::Tool {
+                name: if *status == PreviewStatus::Applied { "Applied" } else { "Preview" }.into(),
+                detail: summary.clone(),
+                warn: false,
+            }),
+            ChatItem::Approval { id, tool, args_summary, state, .. } => Some(AgentFeedItem::Approval {
+                request_id: id.clone(),
+                title: tool.clone(),
+                status: match state {
+                    ApprovalState::Waiting => "Closed without a decision".into(),
+                    _ if !args_summary.is_empty() => args_summary.clone(),
+                    ApprovalState::Approved => "Approved once".into(),
+                    ApprovalState::Denied => "Denied by operator".into(),
+                    _ => "Timed out (denied)".into(),
+                },
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Input that belongs to the approval sheet alone while it is on screen.
+fn approval_sheet_owns(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::MouseDown(_)
+            | Event::MouseMove(_)
+            | Event::MouseUp(_)
+            | Event::TouchUpdate(_)
+            | Event::LongPress(_)
+            | Event::Scroll(_)
+            | Event::Pinch(_)
+            | Event::KeyDown(_)
+            | Event::KeyUp(_)
+            | Event::TextInput(_)
+            | Event::TextRangeReplace(_)
+            | Event::TextCopy(_)
+            | Event::TextCut(_)
+            | Event::ImeAction(_)
+            | Event::Drag(_)
+            | Event::Drop(_)
+            | Event::MacosMenuCommand(_)
+    )
+}
 
 fn preferences_path() -> std::path::PathBuf {
     dorobot_studio_core::runtime::user_data().join("preferences.json")
@@ -91,13 +232,22 @@ fn load_agent_profile(probes: &[ProviderProbe]) -> (LocalAgentProfile, AccountPr
     )
 }
 
-fn save_agent_profile(profile: &LocalAgentProfile) {
+fn save_agent_profile(profile: &LocalAgentProfile) -> std::io::Result<()> {
     let path = agent_profile_path();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
-    if let Ok(json) = serde_json::to_string_pretty(profile) {
-        let _ = std::fs::write(path, json);
+    let json = serde_json::to_string_pretty(profile).map_err(std::io::Error::other)?;
+    std::fs::write(path, json)
+}
+
+/// How the runtime of a turn is confined, as it is written to the audit log.
+fn turn_sandbox_label(runtime: RuntimeKind, policy: AgentPolicy, yolo: bool) -> &'static str {
+    match runtime {
+        RuntimeKind::Codex if policy.unrestricted_runtime() || yolo => "no sandbox",
+        RuntimeKind::Codex => "read-only sandbox",
+        _ if yolo => "YOLO (bypass permissions)",
+        _ => "runtime's own sandbox",
     }
 }
 
@@ -148,7 +298,7 @@ script_mod! {
                         width: Fill height: Fill flow: Right align: Align{y: 0.5}
                         padding: Inset{left: 14 right: 14}
                         spacing: 4
-                        View{width:Fill height:Fill flow:Right align:Align{y:0.5}
+                        header_left := View{width:Fill height:Fill flow:Right align:Align{y:0.5}
                             caption_window_gap := View{visible: false width: 64 height: 1}
                             brand := Label{width:Fit max_lines:1 text:"AISLE Studio" draw_text +:{
                                 light: instance(0.0)
@@ -160,7 +310,7 @@ script_mod! {
                             width: Fit height: 46 flow: Right spacing: 2 padding: 0
                             align: Align{y:0.5}
                         }
-                        View{width:Fill height:Fill flow:Right spacing:6 align:Align{x:1.0 y:0.5}
+                        header_right := View{width:Fill height:Fill flow:Right spacing:6 align:Align{x:1.0 y:0.5}
                             shell_stop_all := mod.widgets.ux.StopButton{height:28 min_height:28 padding:Inset{left:10 right:10} text:"Stop All" visible:false}
                             agent_setup_btn := mod.widgets.ux.ToolButton{height:28 min_height:28 padding:Inset{left:9 right:9} text:"⚙ Agent setup" a11y_name:"Local Agent Onboarding"}
                             agent_toggle_btn := mod.widgets.ux.AgentPillButton{text:"Agent ⌘J" a11y_name:"Toggle Studio Agent panel"}
@@ -300,10 +450,30 @@ struct App {
     bound_digest: Option<String>,
     #[rust(1280.0)]
     window_width: f64,
+    /// How the header is laid out now: 0 tabs centred, 1 tabs moved left, 2 short brand, 3 no brand.
+    #[rust]
+    header_fit: u8,
+    #[rust]
+    brand_full_w: f64,
+    #[rust]
+    header_lead: f64,
+    /// The conversation as last written to the session file.
+    #[rust]
+    persisted_feed: Vec<AgentFeedItem>,
     #[rust]
     onboarding_open: bool,
     #[rust]
     onboarding_advanced: bool,
+    /// Edits made on the Agent setup page. They become `agent_profile` on Save and are dropped
+    /// on Cancel / Back, so the policy shown in the agent panel is always the one enforced.
+    #[rust]
+    onboarding_draft: Option<LocalAgentProfile>,
+    /// The agent panel was asked for while the Scene editor is in fullscreen modeling.
+    #[rust]
+    agent_in_modeling: bool,
+    /// Give the agent prompt the keyboard as soon as it has been drawn.
+    #[rust]
+    focus_agent_input: bool,
     #[rust]
     agent_open_override: Option<bool>,
     #[rust]
@@ -312,8 +482,6 @@ struct App {
     applied_dock_bottom: bool,
     #[rust]
     agent_profile: LocalAgentProfile,
-    #[rust]
-    pending_yolo: Option<BTreeSet<RuntimeKind>>,
     #[rust]
     account_preference: AccountPreference,
     #[rust]
@@ -326,6 +494,13 @@ struct App {
     approval_started: Option<std::time::Instant>,
     #[rust]
     agent_rx: Option<mpsc::Receiver<BridgeEvent>>,
+    /// The agent turn in flight: the switch that ends it, and whether its thread has finished.
+    #[rust]
+    turn_live: Option<(dorobot_agent_bridge::TurnStop, Arc<std::sync::atomic::AtomicBool>)>,
+    /// The policy, runtime, and YOLO mode the last turn was started under: they decided its
+    /// sandbox, and they are what its audit entries state, whatever is saved in Agent setup meanwhile.
+    #[rust]
+    turn_started_under: Option<(AgentPolicy, RuntimeKind, bool)>,
     #[rust]
     account_checks: Vec<(RuntimeKind, mpsc::Receiver<ProviderProbe>)>,
     #[rust]
@@ -356,9 +531,15 @@ struct App {
     #[rust]
     last_stop_counter: u64,
     #[rust]
+    nexus_gravity_z: f32,
+    #[rust]
+    nexus_friction: f32,
+    #[rust]
     last_nav_page: String,
     #[rust]
     chat_model: ChatModel,
+    #[rust]
+    pending_task_ready_notify: Option<(Option<std::path::PathBuf>, String)>,
 }
 
 impl App {
@@ -458,13 +639,34 @@ impl App {
             "aisle_run.ready_scene",
             "aisle_run.ready_task",
             "aisle_run.detail",
+            "aisle_run.camera_label",
+            "aisle_run.live_off_hint",
+            "aisle_run.live_cadence_basis",
+            "aisle_run.live_cadence_rate",
+            "aisle_run.run_record_video",
+            "aisle_run.run_record_fps",
+            "aisle_run.sneak_btn",
             "aisle_task.binding_status",
             "aisle_task.detail",
+            "aisle_task.task_record_toggle",
+            "aisle_task.task_video_fps_btn",
+            "aisle_task.codex",
+            "aisle_task.reference",
+            "aisle_task.revise_codex",
+            "aisle_task.project_task.scene_label",
+            "aisle_task.project_task.selection",
+            "aisle_task.project_task.result",
+            "aisle_task.project_task.task_name",
+            "aisle_task.project_task.bound_instruction",
+            "aisle_task.project_task.bound_criteria",
+            "aisle_task.project_task.task_record_video",
+            "aisle_task.project_task.task_video_fps",
             "aisle_task.skill_contract",
             "aisle_task.skill_status",
             "aisle_task.skill_applied",
             "aisle_task.controller_changes",
             "aisle_evidence.detail",
+            "aisle_evidence.ev_video_status",
             "aisle_evidence.scale_start",
             "aisle_evidence.scale_end",
             "aisle_evidence.run_scrubber.clock",
@@ -476,6 +678,7 @@ impl App {
             "aisle_scene.composer.viewport_context",
             "aisle_scene.composer.selected_asset_info",
             "aisle_scene.composer.room_detail",
+            "aisle_scene.composer.feedback",
             "aisle_scene.project_survey.file_label",
             "aisle_run.experiment_pane.exp_context",
             "aisle_run.experiment_pane.exp_detail",
@@ -486,6 +689,7 @@ impl App {
             "aisle_evidence.ev_catalog.ev_revision_detail",
             "aisle_evidence.ev_catalog.ev_diff",
             "aisle_evidence.ev_catalog.ev_files",
+            "aisle_evidence.qa_scope",
             "aisle_evidence.qa_identity",
             "aisle_evidence.qa_failures",
             "aisle_evidence.failure_detail",
@@ -499,12 +703,8 @@ impl App {
             .apply(cx, &self.ui, self.language, &protected);
         let static_dropdowns: &[(&[LiveId], &[&str])] = &[
             (
-                ids!(agent_onboarding.ob_runtime),
-                &[
-                    "Codex (OpenAI Codex CLI)",
-                    "Claude Code (Anthropic CLI)",
-                    "Octos (Local Octos Profiles)",
-                ],
+                ids!(agent_onboarding.ob_permissions),
+                &["Standard", "YOLO · Bypass permissions"],
             ),
             (
                 ids!(agent_onboarding.ob_policy),
@@ -512,6 +712,7 @@ impl App {
                     "Preview draft edits first · Ask operator on hardware/release (Recommended)",
                     "Auto-apply draft edits (+1-click Undo) · Ask operator on hardware/release",
                     "Read-only advisor (inspect & diagnose only)",
+                    "Full access · no confirmations, no simulation limit · Ask operator on hardware/release",
                 ],
             ),
             (
@@ -561,10 +762,6 @@ impl App {
                 ids!(aisle_scene.composer.tree_visibility),
                 &["All objects", "Visible only", "Hidden only"],
             ),
-            (
-                ids!(aisle_scene.composer.proposal_provider),
-                &["Local commands", "Codex", "DeepSeek via Octos"],
-            ),
         ];
         for (path, sources) in static_dropdowns {
             let widget = self.ui.widget(cx, path);
@@ -592,6 +789,7 @@ impl App {
         let Some(w) = self.backend.aisle() else {
             return;
         };
+        let turn_in_flight = self.agent_turn_in_flight();
         let has_custom_scene = self.bound_status.is_some();
         let has_prepared = w.prepared.is_some();
         let controller_matches = has_prepared
@@ -601,7 +799,16 @@ impl App {
         let evidence_failed = has_evidence && w.evidence["task_success"] == false;
 
         let robot_st = 1.0_f64;
-        let scene_st = if has_custom_scene { 1.0 } else { 4.0 };
+        let scene_ready = has_custom_scene
+            || self.control_bus.as_ref().is_some_and(|b| {
+                b.scene
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .scene()
+                    .revision
+                    > 0
+            });
+        let scene_st = if scene_ready { 1.0 } else { 2.0 };
         let task_st = if !has_prepared {
             2.0
         } else if !controller_matches {
@@ -635,9 +842,11 @@ impl App {
             let mut tab = self.ui.widget(cx, id);
             script_apply_eval!(cx, tab, {draw_bg +: {status: #(status)}});
         }
+        // Stop All is offered while anything it stops is running: a job, or an agent turn.
+        let stoppable = w.busy() || turn_in_flight;
         self.ui
             .widget(cx, ids!(shell_stop_all))
-            .set_visible(cx, w.busy());
+            .set_visible(cx, stoppable);
     }
 
     fn sync_shell_theme(&mut self, cx: &mut Cx) {
@@ -711,7 +920,7 @@ impl App {
     fn navigate(&mut self, page: &str) {
         self.update_bound_status();
         self.replay = false;
-        self.onboarding_open = false;
+        self.set_onboarding_open(false);
         if self.pages.selected() != Some(page) {
             self.pages.select(page).expect("Registered page");
             if let Some(w) = self.backend.aisle() {
@@ -721,13 +930,92 @@ impl App {
     }
 
     fn agent_visible(&self) -> bool {
-        if self.onboarding_open || self.replay || self.modeling_layout {
+        if self.onboarding_open || self.replay {
             return false;
+        }
+        if self.modeling_layout {
+            // Fullscreen modeling hides the panel until the operator asks for it there.
+            return self.agent_in_modeling;
         }
         match self.agent_open_override {
             Some(v) => v,
             None => self.window_width >= 1360.0,
         }
+    }
+
+    /// Shows or hides the agent panel on the operator's request, wherever they are.
+    /// `to_prompt` hands the keyboard to the prompt once the panel is on screen; closing the
+    /// panel always gives the keyboard back, so shortcuts never go to a hidden text field.
+    fn set_agent_open(&mut self, cx: &mut Cx, open: bool, to_prompt: bool) {
+        self.set_onboarding_open(false);
+        if self.modeling_layout {
+            self.agent_in_modeling = open;
+        }
+        self.agent_open_override = Some(open);
+        self.focus_agent_input = open && to_prompt;
+        if !open {
+            let input_area = self.ui.widget(cx, ids!(agent_pane.chat_input)).area();
+            if cx.has_key_focus(input_area) {
+                cx.set_key_focus(Area::Empty);
+            }
+        }
+    }
+
+    /// Hands the keyboard to the agent prompt once it has been drawn (its first frame after the
+    /// panel opens has no area to focus yet).
+    fn apply_agent_focus(&mut self, cx: &mut Cx) {
+        if !self.focus_agent_input {
+            return;
+        }
+        if !self.agent_visible() {
+            self.focus_agent_input = false;
+            return;
+        }
+        let input_area = self.ui.widget(cx, ids!(agent_pane.chat_input)).area();
+        if input_area.is_valid(cx) {
+            cx.set_key_focus(input_area);
+            self.focus_agent_input = false;
+        }
+    }
+
+    /// Opens the Agent setup page on a copy of the saved profile, or closes it and drops the copy.
+    fn set_onboarding_open(&mut self, open: bool) {
+        if open && !self.onboarding_open {
+            self.onboarding_draft = Some(self.agent_profile.clone());
+        } else if !open {
+            self.onboarding_draft = None;
+        }
+        self.onboarding_open = open;
+    }
+
+    /// The profile the Agent setup page shows and edits.
+    fn setup_profile(&self) -> &LocalAgentProfile {
+        self.onboarding_draft.as_ref().unwrap_or(&self.agent_profile)
+    }
+
+    fn setup_profile_mut(&mut self) -> &mut LocalAgentProfile {
+        self.onboarding_draft.as_mut().unwrap_or(&mut self.agent_profile)
+    }
+
+    /// Whether the setup page holds a change that Save would put in force.
+    fn setup_can_save(&self) -> bool {
+        let draft = self.setup_profile();
+        draft.connected
+            || draft.policy != self.agent_profile.policy
+            || draft.custom_workspace != self.agent_profile.custom_workspace
+            || draft.yolo_runtimes != self.agent_profile.yolo_runtimes
+    }
+
+    fn policy_label(&self, policy: AgentPolicy) -> String {
+        i18n::text(
+            self.language,
+            match policy {
+                AgentPolicy::PreviewFirst => "Safe preview",
+                AgentPolicy::AutoApplyWithUndo => "Auto + Undo",
+                AgentPolicy::ReadOnlyAdvisor => "Read-only",
+                AgentPolicy::FullAccess => "Full access",
+            },
+        )
     }
 
     fn seed_initial_agent_feed(&mut self) {
@@ -737,7 +1025,7 @@ impl App {
         self.agent_feed = vec![
             AgentFeedItem::Assistant {
                 speaker: "Studio Agent".into(),
-                text: "Ready across Robot, Scene, Task, Run, and Evidence. Ask me to inspect URDF joints, build or optimize a room layout, prepare a task controller, or diagnose a failed trial.".into(),
+                text: "Ready across Robot, Scene, Task, Run, and Evidence. Ask me to inspect URDF joints, edit a scene layout, create or bind a task, prepare a controller, or diagnose a failed trial.".into(),
             },
         ];
     }
@@ -761,6 +1049,11 @@ impl App {
 
         // Restore persisted session transcript if present (ADR 0003 D3.2).
         if let Some(saved) = bus.load_session_transcript("studio-default") {
+            let restored = feed_from_chat(&saved.chat.items);
+            if !restored.is_empty() {
+                self.agent_feed = restored;
+                self.persisted_feed = self.agent_feed.clone();
+            }
             self.chat_model = saved.chat;
         }
 
@@ -855,14 +1148,27 @@ impl App {
                 _ => None,
             })
             .unwrap_or_default();
+        // The session file holds the conversation the operator sees, not only their prompts.
+        let mut chat = self.chat_model.clone();
+        chat.items = chat_from_feed(&self.agent_feed);
         let rec = AgentSessionRecord {
             session_id: "studio-default".into(),
             runtime: self.agent_profile.runtime,
             model: self.agent_profile.model_or_profile.clone(),
             rolling_summary: summary,
-            chat: self.chat_model.clone(),
+            chat,
         };
         let _ = bus.save_session_transcript(&rec);
+    }
+
+    /// Writes the conversation when it has changed since the last write and no answer is still
+    /// streaming (a streaming answer is written once, when its turn ends).
+    fn persist_agent_session_if_changed(&mut self) {
+        if self.agent_rx.is_some() || self.agent_feed == self.persisted_feed {
+            return;
+        }
+        self.persist_agent_session();
+        self.persisted_feed = self.agent_feed.clone();
     }
 
     fn pending_view_from_gate(
@@ -963,12 +1269,7 @@ impl App {
                     .as_ref()
                     .is_none_or(|p| p.request_id != first.id);
                 if needs_open {
-                    self.approval_started = Some(first.created_at);
-                    self.pending_approval = Some(self.pending_view_from_gate(first, spec.as_ref()));
-                    self.agent_feed.push(AgentFeedItem::Approval {
-                        title: first.tool.clone(),
-                        status: i18n::text(self.language, "Waiting for operator"),
-                    });
+                    self.open_approval(first, spec.as_ref());
                     changed = true;
                 }
             }
@@ -985,12 +1286,7 @@ impl App {
                 .stop_counter;
             if stop_n != self.last_stop_counter {
                 self.last_stop_counter = stop_n;
-                self.agent_rx = None;
-                self.pending_approval = None;
-                self.approval_started = None;
-                if let Some(disp) = &self.security_dispatcher {
-                    disp.stop_all();
-                }
+                self.stop_agent_work();
                 self.backend.dispatch(Intent::Aisle(AisleAction::Stop));
             }
 
@@ -1091,20 +1387,23 @@ impl App {
                 bus.robot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .sync_from_ui(rname, "standard");
+                    .sync_from_ui(rname, if w.compliant { "compliant" } else { "standard" });
             }
             if let Some((scene, pinned, catalog, selected)) = self
                 .ui
                 .scene_editor_pane(cx, ids!(aisle_scene.composer))
                 .snapshot_for_store()
             {
-                if let Some(rev) = bus
+                let synced_rev = bus
                     .scene
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .sync_from_ui(Some(self.last_synced_scene_rev), scene, pinned, catalog, selected)
-                {
-                    self.last_synced_scene_rev = rev;
+                    .sync_from_ui(Some(self.last_synced_scene_rev), scene, pinned, catalog, selected);
+                if let Some(rev) = synced_rev {
+                    if rev != self.last_synced_scene_rev {
+                        self.last_synced_scene_rev = rev;
+                        self.persist_nexus_environment();
+                    }
                 }
             }
         }
@@ -1132,6 +1431,176 @@ impl App {
         changed
     }
 
+    /// Shows the sheet for a request the host is holding, and lists it in the conversation once.
+    fn open_approval(
+        &mut self,
+        pending: &dorobot_agent_bridge::PendingApproval,
+        spec: Option<&dorobot_agent_bridge::ToolSpec>,
+    ) {
+        self.approval_started = Some(pending.created_at);
+        self.pending_approval = Some(self.pending_view_from_gate(pending, spec));
+        let listed = self.agent_feed.iter().any(|item| {
+            matches!(item, AgentFeedItem::Approval { request_id, .. } if request_id == &pending.id)
+        });
+        if !listed {
+            self.agent_feed.push(AgentFeedItem::Approval {
+                request_id: pending.id.clone(),
+                title: pending.tool.clone(),
+                status: "Waiting for operator".into(),
+            });
+        }
+    }
+
+    /// `status` is the English source text: the panel translates it when it draws the row.
+    fn set_approval_status(&mut self, request_id: &str, status: &str) {
+        for item in self.agent_feed.iter_mut().rev() {
+            if let AgentFeedItem::Approval { request_id: id, status: shown, .. } = item {
+                if id == request_id {
+                    *shown = status.to_owned();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Ends the agent turn in flight, if there is one: its runtime process is killed, what it
+    /// had queued is dropped, and nothing more of it is shown, run or logged.
+    fn stop_agent_turn(&mut self, reason: &str) {
+        let Some((stop, finished)) = self.turn_live.take() else {
+            return;
+        };
+        if finished.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        stop.stop();
+        self.agent_rx = None;
+        self.agent_streaming_active = false;
+        self.pending_native_actions.clear();
+        self.audit_turn_event("turn", &format!("stopped: {reason}"));
+        // English source text: the panel translates it when it draws the row.
+        self.agent_feed.push(AgentFeedItem::Tool {
+            name: "Agent turn stopped".into(),
+            detail: reason.to_owned(),
+            warn: true,
+        });
+    }
+
+    /// Whether an agent turn is still running (its runtime process is alive).
+    fn agent_turn_in_flight(&self) -> bool {
+        self.turn_live
+            .as_ref()
+            .is_some_and(|(_, finished)| !finished.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Writes what the runtime of the current turn did to the audit log, under the policy the
+    /// turn was started with.
+    fn audit_turn_event(&self, name: &str, outcome: &str) -> bool {
+        let (policy, runtime, _) = self.turn_started_under.unwrap_or((
+            self.agent_profile.policy,
+            self.agent_profile.runtime,
+            self.agent_profile
+                .yolo_runtimes
+                .contains(&self.agent_profile.runtime),
+        ));
+        self.security_dispatcher.as_ref().is_some_and(|disp| {
+            disp.audit_runtime_event(&format!("{}.{name}", runtime.default_binary()), outcome, policy)
+        })
+    }
+
+    /// Stop All: the turn in flight ends, and every request still waiting for the operator is
+    /// withdrawn (the host logs each one) and says so in its row.
+    fn stop_agent_work(&mut self) {
+        self.stop_agent_turn("Stop All");
+        self.agent_rx = None;
+        self.pending_native_actions.clear();
+        self.pending_approval = None;
+        self.approval_started = None;
+        if let Some(disp) = self.security_dispatcher.clone() {
+            for id in disp.stop_all() {
+                self.set_approval_status(&id, "Withdrawn by Stop All");
+            }
+        }
+    }
+
+    /// Stores the agent profile; a failure is told to the operator, because the file is what
+    /// the next launch enforces.
+    fn store_agent_profile(&mut self) {
+        if save_agent_profile(&self.agent_profile).is_err() {
+            self.agent_feed.push(AgentFeedItem::Tool {
+                name: "Agent setup".into(),
+                detail: "The agent profile could not be saved. This change holds only until you quit.".into(),
+                warn: true,
+            });
+        }
+    }
+
+    /// Why the host did not run a tool, in the operator's words.
+    fn refusal_text(&self, err: &AgentError) -> String {
+        match err {
+            // English source text: the panel translates it when it draws the row.
+            AgentError::ReadOnlyPolicyBlocked(_) => {
+                "Not run: the Read-only policy does not let the agent change or start anything. Change it in Agent setup."
+                    .to_owned()
+            }
+            other => format!("{}: {other}", i18n::text(self.language, "Not run")),
+        }
+    }
+
+    /// Asks the host for a tool that only the operator can authorize. The sheet opens when the
+    /// host holds the request; when the host refuses it outright (the Read-only policy, an
+    /// unknown tool) the conversation says so and nothing else happens.
+    fn request_approval(&mut self, tool: &str, args: serde_json::Value) {
+        let Some(disp) = self.security_dispatcher.clone() else {
+            self.agent_feed.push(AgentFeedItem::Tool {
+                name: format!("{tool}()"),
+                detail: "Control bus not initialized".into(),
+                warn: true,
+            });
+            return;
+        };
+        match disp.dispatch_tool(tool, &args, None, None) {
+            Err(AgentError::ApprovalRequired { approval_id, .. }) => {
+                let pending = disp
+                    .approval_gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&approval_id);
+                if let Some(pending) = pending {
+                    self.agent_feed.push(AgentFeedItem::Tool {
+                        name: format!("{tool}()"),
+                        detail: "approval required".into(),
+                        warn: true,
+                    });
+                    let spec = disp.registry.get(&pending.tool).cloned();
+                    self.open_approval(&pending, spec.as_ref());
+                }
+            }
+            Err(err) => {
+                let detail = self.refusal_text(&err);
+                self.agent_feed.push(AgentFeedItem::Tool {
+                    name: format!("{tool}()"),
+                    detail,
+                    warn: true,
+                });
+            }
+            Ok(_) => {
+                self.agent_feed.push(AgentFeedItem::Tool {
+                    name: format!("{tool}()"),
+                    detail: "host verified".into(),
+                    warn: false,
+                });
+                self.run_authorized_effect(tool);
+            }
+        }
+    }
+
+    /// What the app itself does once the host has let a gated tool through.
+    fn run_authorized_effect(&mut self, tool: &str) {
+        if tool == "robot.run_hardware_preflight" {
+            self.backend.dispatch(Intent::Aisle(AisleAction::DevicePreflight(None)));
+        }
+    }
+
     fn trigger_hardware_approval(&mut self) {
         let robot = self
             .backend
@@ -1141,213 +1610,1062 @@ impl App {
                 Robot::G1 => "Unitree G1",
             })
             .unwrap_or("Adora Nano");
-        if let Some(disp) = &self.security_dispatcher {
-            let err = disp.dispatch_tool(
-                "robot.run_hardware_preflight",
-                &serde_json::json!({ "robot": robot, "endpoint": "en0@0" }),
-                None,
-                None,
-            );
-            if let Err(AgentError::ApprovalRequired { approval_id, .. }) = err {
-                if let Some(pending) = disp
-                    .approval_gate
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&approval_id)
-                {
-                    let spec = disp.registry.get(&pending.tool).cloned();
-                    self.approval_started = Some(pending.created_at);
-                    self.pending_approval =
-                        Some(self.pending_view_from_gate(&pending, spec.as_ref()));
-                    self.agent_feed.push(AgentFeedItem::Approval {
-                        title: pending.tool,
-                        status: i18n::text(self.language, "Waiting for operator"),
-                    });
-                    return;
-                }
-            }
-        }
-        self.approval_started = Some(std::time::Instant::now());
-        self.pending_approval = Some(PendingApprovalView {
-            request_id: "apr-dds-01".into(),
-            action: i18n::text(self.language, "Run read-only hardware preflight over DDS"),
-            target: format!("{robot} · en0@0"),
-            risk_scope: i18n::text(
-                self.language,
-                "Connects to live robot network (read-only telemetry; no motor commands)",
-            ),
-            reversible: i18n::text(self.language, "Yes — stops cleanly on disconnect"),
-            origin_label: format!(
-                "{} · {}",
-                self.agent_profile.runtime.display_name(),
-                self.agent_profile.model_or_profile
-            ),
-            payload_json: format!(
-                "{{\n  \"tool\": \"robot.run_hardware_preflight\",\n  \"safety_tier\": \"RequiresHumanApproval (host-enforced)\",\n  \"args\": {{ \"robot\": \"{robot}\", \"endpoint\": \"en0@0\" }}\n}}"
-            ),
-            remaining_secs: dorobot_agent_bridge::APPROVAL_DEFAULT_DENY_SECS,
-        });
-        self.agent_feed.push(AgentFeedItem::Approval {
-            title: i18n::text(self.language, "robot.run_hardware_preflight"),
-            status: i18n::text(self.language, "Waiting for operator"),
-        });
+        self.request_approval(
+            "robot.run_hardware_preflight",
+            serde_json::json!({ "robot": robot, "endpoint": "en0@0" }),
+        );
     }
 
-    fn run_closed_loop_living_room(&mut self, cx: &mut Cx) -> Result<String, String> {
-        let disp = self
-            .security_dispatcher
-            .clone()
-            .ok_or_else(|| "Control bus not initialized".to_string())?;
-        let bus = self
-            .control_bus
-            .clone()
-            .ok_or_else(|| "Control bus not initialized".to_string())?;
-
-        // 1. Inspect live scene state.
-        let (state, mut rev) = disp
-            .dispatch_tool("scene.get_state", &serde_json::json!({}), None, None)
-            .map_err(|e| e.to_string())?;
-        self.agent_feed.push(AgentFeedItem::Tool {
-            name: "scene.get_state()".into(),
-            detail: format!("{} objects · rev {rev}", state["instance_count"]),
-            warn: false,
+    /// The operator said no (button or Esc): the host records it and the request cannot run.
+    fn deny_pending_approval(&mut self) {
+        let Some(pending) = self.pending_approval.take() else {
+            return;
+        };
+        self.approval_started = None;
+        if let Some(disp) = &self.security_dispatcher {
+            disp.decide_approval(&pending.request_id, false);
+        }
+        self.set_approval_status(&pending.request_id, "Denied by operator");
+        self.agent_feed.push(AgentFeedItem::Assistant {
+            speaker: "Studio Agent".into(),
+            text: "Denied by operator (host security boundary enforced & logged).".into(),
         });
+        self.persist_agent_session();
+    }
 
-        // 2. Ensure Coffee table, Chair, Red/Blue/Green cube assets exist in the catalog.
-        let existing_names: Vec<String> = state["catalog"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|a| a["name"].as_str().map(str::to_owned))
-            .collect();
-        let specs = [
-            (
-                "Coffee table",
-                serde_json::json!({
-                    "name": "Coffee table",
-                    "shape": "four_leg_table",
-                    "dimensions_m": [1.0, 0.6, 0.45],
-                    "appearance": "wood",
-                    "surface_name": "tabletop",
-                    "physics": { "movable": false, "friction": 0.65 },
-                }),
-            ),
-            (
-                "Chair",
-                serde_json::json!({
-                    "name": "Chair",
-                    "shape": "box",
-                    "dimensions_m": [0.5, 0.5, 0.8],
-                    "appearance": "gray",
-                    "physics": { "movable": false, "friction": 0.6 },
-                }),
-            ),
-            (
-                "Red cube",
-                serde_json::json!({
-                    "name": "Red cube",
-                    "shape": "box",
-                    "dimensions_m": [0.06, 0.06, 0.06],
-                    "appearance": "red",
-                    "physics": { "movable": true, "graspable": true, "mass_kg": 0.12 },
-                }),
-            ),
-            (
-                "Blue cube",
-                serde_json::json!({
-                    "name": "Blue cube",
-                    "shape": "box",
-                    "dimensions_m": [0.06, 0.06, 0.06],
-                    "appearance": "blue",
-                    "physics": { "movable": true, "graspable": true, "mass_kg": 0.12 },
-                }),
-            ),
-            (
-                "Green cube",
-                serde_json::json!({
-                    "name": "Green cube",
-                    "shape": "box",
-                    "dimensions_m": [0.06, 0.06, 0.06],
-                    "appearance": "green",
-                    "physics": { "movable": true, "graspable": true, "mass_kg": 0.12 },
-                }),
-            ),
-        ];
-        for (name, mut args) in specs {
-            if !existing_names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
-                args["expected_state_rev"] = serde_json::json!(rev);
-                let (_, next_rev) = disp
-                    .dispatch_tool("scene.create_asset", &args, Some(rev), None)
-                    .map_err(|e| e.to_string())?;
-                rev = next_rev;
+    /// The operator approved: the host records it, then decides again whether the tool may run.
+    fn approve_pending_approval(&mut self) {
+        let Some(pending) = self.pending_approval.take() else {
+            return;
+        };
+        self.approval_started = None;
+        let Some(disp) = self.security_dispatcher.clone() else {
+            return;
+        };
+        let Some(entry) = disp.decide_approval(&pending.request_id, true) else {
+            self.set_approval_status(&pending.request_id, "Timed out (denied)");
+            self.agent_feed.push(AgentFeedItem::Assistant {
+                speaker: "Studio Agent".into(),
+                text: "Approval timed out (default deny enforced by AISLE Studio host).".into(),
+            });
+            return;
+        };
+        match disp.dispatch_tool(&entry.tool, &entry.args, None, Some(&pending.request_id)) {
+            Ok(_) => {
+                self.set_approval_status(&pending.request_id, "Approved once");
+                self.agent_feed.push(AgentFeedItem::Tool {
+                    name: format!("{}()", entry.tool),
+                    detail: "approved once · host verified".into(),
+                    warn: false,
+                });
+                self.run_authorized_effect(&entry.tool);
+            }
+            Err(err) => {
+                self.set_approval_status(&pending.request_id, "Approved, not run");
+                let detail = self.refusal_text(&err);
+                self.agent_feed.push(AgentFeedItem::Tool {
+                    name: format!("{}()", entry.tool),
+                    detail,
+                    warn: true,
+                });
             }
         }
-        self.agent_feed.push(AgentFeedItem::Tool {
-            name: "scene.create_asset()".into(),
-            detail: i18n::text(self.language, "Coffee table, Chair, 3 cubes"),
-            warn: false,
-        });
+        self.persist_agent_session();
+    }
 
-        // 3. Place living room instances faithfully matching the prompt (1 table, 2 chairs, 3 cubes)
-        // with clean tabletop clearance so scene.validate() reports 0 issues.
-        let (patch_res, _next_rev) = disp
-            .dispatch_tool(
-                "scene.patch",
-                &serde_json::json!({
-                    "instruction": "Build living room layout with Coffee table, 2 Chairs, and 3 graspable cubes",
-                    "ops": [
-                        { "op": "add", "asset": "Coffee table", "name": "Coffee table", "position_m": [0.85, 0.0, 0.0], "yaw_deg": 0.0 },
-                        { "op": "add", "asset": "Chair", "name": "Chair 1", "position_m": [1.75, 0.65, 0.0], "yaw_deg": -20.0 },
-                        { "op": "add", "asset": "Chair", "name": "Chair 2", "position_m": [1.75, -0.65, 0.0], "yaw_deg": 20.0 },
-                        { "op": "add", "asset": "Red cube", "name": "Red cube", "position_m": [0.65, -0.14, 0.451], "yaw_deg": 0.0 },
-                        { "op": "add", "asset": "Blue cube", "name": "Blue cube", "position_m": [0.78, 0.02, 0.451], "yaw_deg": 0.0 },
-                        { "op": "add", "asset": "Green cube", "name": "Green cube", "position_m": [0.65, 0.14, 0.451], "yaw_deg": 0.0 }
-                    ],
-                    "expected_state_rev": rev,
-                }),
-                Some(rev),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        let issue_count = patch_res["issue_count"].as_u64().unwrap_or(0);
-        let issue_detail = if self.language == Language::Chinese {
-            format!("{issue_count} 处冲突 · 可达性正常")
-        } else if issue_count == 1 {
-            "1 issue · reach OK".to_owned()
-        } else {
-            format!("{issue_count} issues · reach OK")
+    /// Review on an approval row: show that request again. A request that is still waiting is
+    /// shown as it is; one that was denied, approved or timed out is asked for anew.
+    fn review_approval(&mut self, feed_index: usize) {
+        if self.pending_approval.is_some() {
+            return;
+        }
+        let Some(AgentFeedItem::Approval { request_id, .. }) = self.agent_feed.get(feed_index) else {
+            return;
         };
-        self.agent_feed.push(AgentFeedItem::Tool {
-            name: "scene.validate()".into(),
-            detail: issue_detail,
-            warn: issue_count > 0,
-        });
+        let request_id = request_id.clone();
+        let Some(disp) = self.security_dispatcher.clone() else {
+            return;
+        };
+        let entry = disp
+            .approval_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&request_id);
+        match entry {
+            Some(p) if p.decision.is_none() && p.created_at.elapsed() < p.deadline => {
+                let spec = disp.registry.get(&p.tool).cloned();
+                self.open_approval(&p, spec.as_ref());
+            }
+            Some(p) => self.request_approval(&p.tool, p.args.clone()),
+            None => self.agent_feed.push(AgentFeedItem::Assistant {
+                speaker: "Studio Agent".into(),
+                text: "That request is from an earlier session and can no longer be reviewed. Ask for it again.".into(),
+            }),
+        }
+    }
 
-        // 4. Sync immediately into live Makepad 3D SceneEditorPane.
+    fn build_nexus_env_json(&self) -> serde_json::Value {
+        let friction_default = if self.nexus_friction > 0.01 {
+            self.nexus_friction
+        } else {
+            0.65
+        };
+        let mut objects = Vec::new();
+        if let Some(bus) = &self.control_bus {
+            let export = bus
+                .scene
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .export_for_ui();
+            for inst in &export.scene.instances {
+                let asset = export.pinned.get(&inst.asset);
+                let dims = asset
+                    .and_then(|a| {
+                        if let Some(mesh) = &a.mesh {
+                            let mut lo = [f64::INFINITY; 3];
+                            let mut hi = [f64::NEG_INFINITY; 3];
+                            for v in &mesh.vertices {
+                                for k in 0..3 {
+                                    lo[k] = lo[k].min(v[k]);
+                                    hi[k] = hi[k].max(v[k]);
+                                }
+                            }
+                            if lo.iter().all(|v| v.is_finite()) && hi.iter().all(|v| v.is_finite())
+                            {
+                                return Some([
+                                    (hi[0] - lo[0]).max(0.02),
+                                    (hi[1] - lo[1]).max(0.02),
+                                    (hi[2] - lo[2]).max(0.02),
+                                ]);
+                            }
+                        }
+                        let mut d = [0.25f64; 3];
+                        let mut any = false;
+                        for k in 0..3 {
+                            if let Some(dim) = &a.dimensions[k] {
+                                d[k] = dim.metres().max(0.02);
+                                any = true;
+                            }
+                        }
+                        any.then_some(d)
+                    })
+                    .unwrap_or([0.25, 0.25, 0.25]);
+                let friction = asset
+                    .map(|a| a.physics.friction.value as f32)
+                    .unwrap_or(friction_default);
+                let movable = asset.is_some_and(|a| a.physics.movable.value);
+                let color = asset.and_then(|a| {
+                    let app = a.physics.appearance.value.trim().to_lowercase();
+                    if !app.is_empty() && app != "neutral" {
+                        return Some(app);
+                    }
+                    let n = a.name.to_lowercase();
+                    if n.contains("red") || n.contains("pillar") || n.contains("obstacle") || n.contains("barrier") {
+                        Some("red".to_owned())
+                    } else if n.contains("blue") {
+                        Some("blue".to_owned())
+                    } else if n.contains("green") {
+                        Some("green".to_owned())
+                    } else if n.contains("table") || n.contains("wood") {
+                        Some("wood".to_owned())
+                    } else {
+                        None
+                    }
+                });
+                objects.push(serde_json::json!({
+                    "id": inst.id,
+                    "name": inst.name,
+                    "position_m": inst.position_m,
+                    "dimensions_m": dims,
+                    "yaw_deg": inst.yaw_deg,
+                    "movable": movable,
+                    "friction": friction,
+                    "color": color,
+                }));
+            }
+        }
+        serde_json::json!({
+            "gravity_z": self.nexus_gravity_z,
+            "friction": friction_default,
+            "objects": objects,
+        })
+    }
+
+    fn persist_nexus_environment(&self) {
+        let env = self.build_nexus_env_json();
+        let path = dorobot_studio_core::runtime::user_data()
+            .join("aisle")
+            .join("nexus-env.json");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if let Ok(bytes) = serde_json::to_vec_pretty(&env) {
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    fn sync_scene_export_to_ui(&mut self, cx: &mut Cx) -> usize {
+        let Some(bus) = self.control_bus.clone() else {
+            return 0;
+        };
         let export = bus
             .scene
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .export_for_ui();
         self.last_synced_scene_rev = export.state_rev;
+        let count = export.scene.instances.len();
         self.ui
             .scene_editor_pane(cx, ids!(aisle_scene.composer))
             .apply_store_export(cx, &export);
-        let obj_count = export.scene.instances.len();
-        let done_text = if self.language == Language::Chinese {
-            format!("已搭建客厅场景（咖啡桌、2 把椅子与 3 个可抓取方块，共 {obj_count} 个对象，{issue_count} 处冲突）。可点击上方撤销回退。")
+        self.persist_nexus_environment();
+        count
+    }
+
+    fn agent_add_object(&mut self, cx: &mut Cx, act: &serde_json::Value) -> Result<String, String> {
+        let disp = self
+            .security_dispatcher
+            .clone()
+            .ok_or_else(|| "Control bus not initialized".to_string())?;
+        let name = act["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Obstacle")
+            .trim()
+            .to_owned();
+        let dims = act["dimensions_m"]
+            .as_array()
+            .map(|a| {
+                [
+                    a.first().and_then(serde_json::Value::as_f64).unwrap_or(0.22).clamp(0.02, 4.0),
+                    a.get(1).and_then(serde_json::Value::as_f64).unwrap_or(0.22).clamp(0.02, 4.0),
+                    a.get(2).and_then(serde_json::Value::as_f64).unwrap_or(0.65).clamp(0.02, 3.0),
+                ]
+            })
+            .unwrap_or([0.22, 0.22, 0.65]);
+        let pos = act["position_m"]
+            .as_array()
+            .map(|a| {
+                [
+                    a.first().and_then(serde_json::Value::as_f64).unwrap_or(0.5),
+                    a.get(1).and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+                    a.get(2).and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+                ]
+            })
+            .unwrap_or([0.5, 0.0, 0.0]);
+        let yaw_deg = act["yaw_deg"].as_f64().unwrap_or(0.0);
+        let appearance = act["appearance"]
+            .as_str()
+            .or_else(|| act["color"].as_str())
+            .unwrap_or("red");
+        let name_lower = name.to_lowercase();
+        let is_table_like = name_lower.contains("table")
+            || name_lower.contains("desk")
+            || name_lower.contains("bench")
+            || name_lower.contains("island")
+            || name_lower.contains("counter");
+        let shape = act["shape"].as_str().unwrap_or(if is_table_like {
+            "four_leg_table"
         } else {
-            format!("Built living room with Coffee table, 2 Chairs, and 3 graspable cubes ({obj_count} objects, {issue_count} collisions) within reach. Use Undo to revert.")
+            "box"
+        });
+        let movable = act["movable"]
+            .as_bool()
+            .unwrap_or(!is_table_like && dims.iter().all(|&d| d <= 0.25));
+        let graspable = act["graspable"]
+            .as_bool()
+            .unwrap_or(movable && dims.iter().all(|&d| d <= 0.25));
+        let surface_name = act["surface_name"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| (shape == "four_leg_table" || is_table_like).then(|| "tabletop".to_owned()));
+        let friction = act["friction"].as_f64().unwrap_or(0.65).clamp(0.05, 2.0);
+
+        let (state, mut rev) = disp
+            .dispatch_tool("scene.get_state", &serde_json::json!({}), None, None)
+            .map_err(|e| e.to_string())?;
+        let existing_names: Vec<String> = state["catalog"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a["name"].as_str().map(str::to_owned))
+            .collect();
+        let asset_name = if existing_names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            format!("{name} ({:.0}x{:.0}x{:.0}cm)", dims[0] * 100.0, dims[1] * 100.0, dims[2] * 100.0)
+        } else {
+            name.clone()
         };
-        if let Some(AgentFeedItem::Assistant { text, .. }) = self
-            .agent_feed
-            .iter_mut()
-            .rev()
-            .find(|i| matches!(i, AgentFeedItem::Assistant { text, .. } if text.contains("Running requested") || text.contains("正在执行")))
-        {
-            *text = done_text.clone();
+        if !existing_names.iter().any(|n| n.eq_ignore_ascii_case(&asset_name)) {
+            let mut create_args = serde_json::json!({
+                "name": asset_name,
+                "shape": shape,
+                "dimensions_m": dims,
+                "appearance": appearance,
+                "physics": { "movable": movable, "graspable": graspable, "friction": friction },
+                "expected_state_rev": rev,
+            });
+            if let Some(sname) = &surface_name {
+                create_args["surface_name"] = serde_json::json!(sname);
+            }
+            let (_, next_rev) = disp
+                .dispatch_tool("scene.create_asset", &create_args, Some(rev), None)
+                .map_err(|e| e.to_string())?;
+            rev = next_rev;
         }
-        Ok(done_text)
+        let _ = disp
+            .dispatch_tool(
+                "scene.patch",
+                &serde_json::json!({
+                    "instruction": format!("Add {name} at [{:.2}, {:.2}, {:.2}]", pos[0], pos[1], pos[2]),
+                    "ops": [{
+                        "op": "add",
+                        "asset": asset_name,
+                        "name": name,
+                        "position_m": pos,
+                        "yaw_deg": yaw_deg,
+                    }],
+                    "expected_state_rev": rev,
+                }),
+                Some(rev),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        let count = self.sync_scene_export_to_ui(cx);
+        self.agent_feed.push(AgentFeedItem::Tool {
+            name: "nexus.add_object()".into(),
+            detail: format!("{name} @ ({:.2}, {:.2}, {:.2})m · {count} obj", pos[0], pos[1], pos[2]),
+            warn: false,
+        });
+        Ok(format!("Added {name} ({:.2}×{:.2}×{:.2} m) at ({:.2}, {:.2}, {:.2}) m into Nexus 3D.", dims[0], dims[1], dims[2], pos[0], pos[1], pos[2]))
+    }
+
+    fn agent_move_object(&mut self, cx: &mut Cx, act: &serde_json::Value) -> Result<String, String> {
+        let disp = self
+            .security_dispatcher
+            .clone()
+            .ok_or_else(|| "Control bus not initialized".to_string())?;
+        let target = act["target"]
+            .as_str()
+            .or_else(|| act["name"].as_str())
+            .ok_or_else(|| "move_object requires `target`".to_string())?;
+        let pos = act["position_m"]
+            .as_array()
+            .ok_or_else(|| "move_object requires `position_m`".to_string())?;
+        let p = [
+            pos.first().and_then(serde_json::Value::as_f64).unwrap_or(1.4),
+            pos.get(1).and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+            pos.get(2).and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+        ];
+        let (_, rev) = disp
+            .dispatch_tool("scene.get_state", &serde_json::json!({}), None, None)
+            .map_err(|e| e.to_string())?;
+        let mut op = serde_json::json!({
+            "op": "pose",
+            "target": target,
+            "position_m": p,
+        });
+        if let Some(yaw) = act["yaw_deg"].as_f64() {
+            op["yaw_deg"] = serde_json::json!(yaw);
+        }
+        let _ = disp
+            .dispatch_tool(
+                "scene.patch",
+                &serde_json::json!({
+                    "instruction": format!("Move {target} to [{:.2}, {:.2}, {:.2}]", p[0], p[1], p[2]),
+                    "ops": [op],
+                    "expected_state_rev": rev,
+                }),
+                Some(rev),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = self.sync_scene_export_to_ui(cx);
+        self.agent_feed.push(AgentFeedItem::Tool {
+            name: "nexus.move_object()".into(),
+            detail: format!("{target} → ({:.2}, {:.2}, {:.2})m", p[0], p[1], p[2]),
+            warn: false,
+        });
+        Ok(format!("Moved {target} to ({:.2}, {:.2}, {:.2}) m in Nexus 3D.", p[0], p[1], p[2]))
+    }
+
+    fn agent_remove_object(&mut self, cx: &mut Cx, act: &serde_json::Value) -> Result<String, String> {
+        let disp = self
+            .security_dispatcher
+            .clone()
+            .ok_or_else(|| "Control bus not initialized".to_string())?;
+        let target = act["target"]
+            .as_str()
+            .or_else(|| act["name"].as_str())
+            .ok_or_else(|| "remove_object requires `target`".to_string())?;
+        let (_, rev) = disp
+            .dispatch_tool("scene.get_state", &serde_json::json!({}), None, None)
+            .map_err(|e| e.to_string())?;
+        let _ = disp
+            .dispatch_tool(
+                "scene.patch",
+                &serde_json::json!({
+                    "instruction": format!("Remove {target}"),
+                    "ops": [{ "op": "remove", "target": target }],
+                    "expected_state_rev": rev,
+                }),
+                Some(rev),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        let count = self.sync_scene_export_to_ui(cx);
+        self.agent_feed.push(AgentFeedItem::Tool {
+            name: "nexus.remove_object()".into(),
+            detail: format!("removed {target} · {count} left"),
+            warn: false,
+        });
+        Ok(format!("Removed {target} from Nexus 3D ({count} objects left)."))
+    }
+
+    fn agent_clear_scene(&mut self, cx: &mut Cx) -> Result<String, String> {
+        let disp = self
+            .security_dispatcher
+            .clone()
+            .ok_or_else(|| "Control bus not initialized".to_string())?;
+        let (state, rev) = disp
+            .dispatch_tool("scene.get_state", &serde_json::json!({}), None, None)
+            .map_err(|e| e.to_string())?;
+        let ops: Vec<serde_json::Value> = state["instances"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i["id"].as_str())
+            .map(|id| serde_json::json!({ "op": "remove", "target": id }))
+            .collect();
+        if !ops.is_empty() {
+            let _ = disp
+                .dispatch_tool(
+                    "scene.patch",
+                    &serde_json::json!({
+                        "instruction": "Clear scene",
+                        "ops": ops,
+                        "expected_state_rev": rev,
+                    }),
+                    Some(rev),
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let _ = self.sync_scene_export_to_ui(cx);
+        self.agent_feed.push(AgentFeedItem::Tool {
+            name: "nexus.clear_scene()".into(),
+            detail: "0 objects".into(),
+            warn: false,
+        });
+        Ok("Cleared Nexus 3D scene.".into())
+    }
+
+    fn agent_set_environment(&mut self, act: &serde_json::Value) -> String {
+        if let Some(g) = act["gravity_z"].as_f64() {
+            self.nexus_gravity_z = (g as f32).clamp(-25.0, 25.0);
+        }
+        if let Some(f) = act["friction"].as_f64() {
+            self.nexus_friction = (f as f32).clamp(0.05, 2.0);
+        }
+        if let Some(fx) = act["fixture"].as_str() {
+            let compliant = fx.eq_ignore_ascii_case("compliant");
+            self.backend
+                .dispatch(Intent::Aisle(AisleAction::Fixture(compliant)));
+        }
+        self.persist_nexus_environment();
+        let summary = format!(
+            "g={:.2} m/s² · μ={:.2}",
+            self.nexus_gravity_z,
+            if self.nexus_friction > 0.01 { self.nexus_friction } else { 0.65 }
+        );
+        self.agent_feed.push(AgentFeedItem::Tool {
+            name: "nexus.set_environment()".into(),
+            detail: summary.clone(),
+            warn: false,
+        });
+        summary
+    }
+
+    fn agent_save_scene(
+        &mut self,
+        cx: &mut Cx,
+        name: Option<&str>,
+    ) -> Result<dorobot_studio_core::survey::scene::Revision, String> {
+        let disp = self
+            .security_dispatcher
+            .clone()
+            .ok_or_else(|| "Control bus not initialized".to_string())?;
+        let (_, rev) = disp
+            .dispatch_tool("scene.get_state", &serde_json::json!({}), None, None)
+            .map_err(|e| e.to_string())?;
+        let mut args = serde_json::json!({ "expected_state_rev": rev });
+        if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            args["name"] = serde_json::json!(n);
+        }
+        let (res, _) = disp
+            .dispatch_tool("scene.save_revision", &args, Some(rev), None)
+            .map_err(|e| e.to_string())?;
+        let _ = self.sync_scene_export_to_ui(cx);
+        let pin = dorobot_studio_core::survey::scene::Revision {
+            id: res["scene_id"].as_str().unwrap_or("").to_owned(),
+            revision: res["revision"].as_u64().unwrap_or(1),
+        };
+        let robot = self.backend.aisle().map_or(Robot::Nano, |w| w.robot);
+        self.ui
+            .task_binding(cx, ids!(aisle_task.project_task))
+            .browse(cx, Some(pin.clone()), robot);
+        self.agent_feed.push(AgentFeedItem::Tool {
+            name: "scene.save_revision()".into(),
+            detail: format!("{} · rev {}", res["name"].as_str().unwrap_or("Scene"), pin.revision),
+            warn: false,
+        });
+        Ok(pin)
+    }
+
+    fn agent_bind_task(&mut self, cx: &mut Cx, act: &serde_json::Value) -> Result<String, String> {
+        let instruction = act["instruction"]
+            .as_str()
+            .or_else(|| act["task"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Task instruction cannot be empty".to_owned())?
+            .to_owned();
+        let task_name = act["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let pickup_hint = act["pickup"]
+            .as_str()
+            .or_else(|| act["object"].as_str())
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let surface_hint = act["surface"]
+            .as_str()
+            .or_else(|| act["placement"].as_str())
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let criteria: Vec<String> = act["criteria"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let survey = dorobot_studio_core::survey::Survey::new(
+            dorobot_studio_core::runtime::user_data().join("aisle/survey"),
+        );
+        let _ = survey.ensure_default_scenes();
+
+        // Resolve target scene: explicit scene_name, current live SceneStore (saving revision if edited), or first saved scene.
+        let mut candidate_pin: Option<dorobot_studio_core::survey::scene::Revision> = None;
+        if let Some(sname) = act["scene_name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(saved) = survey.scenes() {
+                if let Some(found) = saved.iter().find(|s| s.name.eq_ignore_ascii_case(sname)) {
+                    candidate_pin = found.reference();
+                }
+            }
+        }
+        if candidate_pin.is_none() {
+            if let Some(bus) = self.control_bus.clone() {
+                let (has_instances, needs_save, current_pin) = {
+                    let store = bus.scene.lock().unwrap_or_else(|e| e.into_inner());
+                    let exp = store.export_for_ui();
+                    let insts = !exp.scene.instances.is_empty();
+                    let unsaved = exp.scene.revision == 0 || exp.scene.id.is_empty();
+                    let pin = exp.scene.reference();
+                    (insts, unsaved, pin)
+                };
+                if has_instances {
+                    if needs_save {
+                        let sname = act["scene_name"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| survey.unique_scene_name("Workspace scene"));
+                        candidate_pin = Some(self.agent_save_scene(cx, Some(&sname))?);
+                    } else {
+                        candidate_pin = self
+                            .agent_save_scene(cx, act["scene_name"].as_str())
+                            .ok()
+                            .or(current_pin);
+                    }
+                }
+            }
+        }
+
+        let pin = if let Some(p) = candidate_pin {
+            p
+        } else {
+            let saved = survey.scenes().map_err(|e| e.to_string())?;
+            saved
+                .first()
+                .and_then(|s| s.reference())
+                .ok_or_else(|| {
+                    if self.language == Language::Chinese {
+                        "当前还没有已保存的场景。请先在「场景」页打开或保存一个场景。".to_owned()
+                    } else {
+                        "No saved scene available yet. Open or save a scene in Scene first.".to_owned()
+                    }
+                })?
+        };
+
+        let scene = survey.scene_revision(&pin).map_err(|e| e.to_string())?;
+        let assets = survey.pinned_assets(&scene).map_err(|e| e.to_string())?;
+        let robot = self.backend.aisle().map_or(Robot::Nano, |w| w.robot);
+
+        let mut target_objects: Vec<String> = Vec::new();
+        if let Some(arr) = act["target_objects"].as_array() {
+            for v in arr {
+                if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    target_objects.push(s.to_owned());
+                }
+            }
+        } else if let Some(kw) = pickup_hint.as_deref() {
+            if let Some(inst) = scene
+                .instances
+                .iter()
+                .find(|i| i.name.to_lowercase().contains(kw))
+                .or_else(|| {
+                    scene.instances.iter().find(|i| {
+                        kw.split_whitespace()
+                            .any(|w| w.len() >= 3 && i.name.to_lowercase().contains(w))
+                    })
+                })
+            {
+                target_objects.push(inst.name.clone());
+            }
+        }
+
+        let mut target_surfaces: Vec<String> = Vec::new();
+        if let Some(arr) = act["target_surfaces"].as_array() {
+            for v in arr {
+                if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    target_surfaces.push(s.to_owned());
+                }
+            }
+        } else if let Some(kw) = surface_hint.as_deref() {
+            for inst in &scene.instances {
+                if let Some(asset) = assets.get(&inst.asset) {
+                    for surf in &asset.geometry.surfaces {
+                        let label = format!("{} / {}", inst.name, surf.name);
+                        if label.to_lowercase().contains(kw)
+                            || kw
+                                .split_whitespace()
+                                .any(|w| w.len() >= 3 && label.to_lowercase().contains(w))
+                        {
+                            target_surfaces.push(label);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Save or update a first-class SavedTask document in the Task Library.
+        let existing_tasks = survey.saved_tasks().unwrap_or_default();
+        let desired_name = task_name.unwrap_or_else(|| {
+            let trimmed: String = instruction.chars().take(36).collect();
+            let base = trimmed.trim().trim_end_matches('.');
+            if base.is_empty() {
+                survey.unique_task_name("Task")
+            } else {
+                base.to_owned()
+            }
+        });
+        let existing = existing_tasks
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(&desired_name));
+        let task_doc = dorobot_studio_core::survey::task::SavedTask {
+            id: existing.map(|t| t.id.clone()).unwrap_or_default(),
+            revision: existing.map(|t| t.revision).unwrap_or(0),
+            parent: existing.and_then(|t| t.parent.clone()),
+            name: desired_name.clone(),
+            robot: robot.name().to_owned(),
+            scene: Some(pin.clone()),
+            instruction: instruction.clone(),
+            target_objects: target_objects.clone(),
+            target_surfaces: target_surfaces.clone(),
+            success_criteria: criteria.clone(),
+            record_video: existing.map(|t| t.record_video).unwrap_or(true),
+            video_fps: existing.map(|t| t.video_fps).unwrap_or(20),
+        };
+        let saved_doc = survey.save_task_doc(&task_doc, false).map_err(|e| e.to_string())?;
+
+        let bound = survey
+            .bind_general_task(
+                &pin,
+                robot.name(),
+                &instruction,
+                target_objects.clone(),
+                target_surfaces.clone(),
+                criteria,
+            )
+            .map_err(|e| e.to_string())?;
+        // Bound from the task just saved: deleting that task later also removes this binding.
+        let sha = survey.activate_task_from(&bound, &saved_doc.id).map_err(|e| e.to_string())?;
+        self.update_bound_status();
+        self.ui
+            .text_input(cx, ids!(aisle_task.instruction))
+            .set_text(cx, &instruction);
+        let tb = self.ui.task_binding(cx, ids!(aisle_task.project_task));
+        tb.browse(cx, Some(pin.clone()), robot);
+        tb.set_instruction(cx, &instruction);
+        self.agent_feed.push(AgentFeedItem::Tool {
+            name: "task.bind_scene()".into(),
+            detail: format!("{} · {} v{}", saved_doc.name, scene.name, pin.revision),
+            warn: false,
+        });
+        Ok(if self.language == Language::Chinese {
+            format!(
+                "已保存并绑定任务「{}」v{}（场景：{} v{} · {}）。",
+                saved_doc.name,
+                saved_doc.revision,
+                scene.name,
+                pin.revision,
+                &sha[..8]
+            )
+        } else {
+            format!(
+                "Saved & bound task '{}' v{} (scene {} v{} · {}).",
+                saved_doc.name,
+                saved_doc.revision,
+                scene.name,
+                pin.revision,
+                &sha[..8]
+            )
+        })
+    }
+
+    fn agent_save_task(&mut self, cx: &mut Cx, act: &serde_json::Value) -> Result<String, String> {
+        let survey = dorobot_studio_core::survey::Survey::new(
+            dorobot_studio_core::runtime::user_data().join("aisle/survey"),
+        );
+        let robot = self.backend.aisle().map_or(Robot::Nano, |w| w.robot);
+        let name = act["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| survey.unique_task_name("New task"));
+        let instruction = act["instruction"]
+            .as_str()
+            .or_else(|| act["task"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Task instruction cannot be empty".to_owned())?
+            .to_owned();
+        let criteria: Vec<String> = act["criteria"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let target_objects: Vec<String> = act["target_objects"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let target_surfaces: Vec<String> = act["target_surfaces"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let scene_pin = act["scene_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|sname| {
+                survey
+                    .scenes()
+                    .ok()?
+                    .into_iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(sname))
+                    .and_then(|s| s.reference())
+            })
+            .or_else(|| survey.scenes().ok()?.first().and_then(|s| s.reference()));
+        let existing_tasks = survey.saved_tasks().unwrap_or_default();
+        let existing = existing_tasks
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(&name));
+        let doc = dorobot_studio_core::survey::task::SavedTask {
+            id: existing.map(|t| t.id.clone()).unwrap_or_default(),
+            revision: existing.map(|t| t.revision).unwrap_or(0),
+            parent: existing.and_then(|t| t.parent.clone()),
+            name: name.clone(),
+            robot: robot.name().to_owned(),
+            scene: scene_pin.clone(),
+            instruction: instruction.clone(),
+            target_objects,
+            target_surfaces,
+            success_criteria: criteria,
+            record_video: existing.map(|t| t.record_video).unwrap_or(true),
+            video_fps: existing.map(|t| t.video_fps).unwrap_or(20),
+        };
+        let saved = survey.save_task_doc(&doc, false).map_err(|e| e.to_string())?;
+        self.ui
+            .task_binding(cx, ids!(aisle_task.project_task))
+            .browse(cx, scene_pin, robot);
+        self.agent_feed.push(AgentFeedItem::Tool {
+            name: "task.save()".into(),
+            detail: format!("{} · v{}", saved.name, saved.revision),
+            warn: false,
+        });
+        Ok(if self.language == Language::Chinese {
+            format!("已保存任务「{}」v{}。", saved.name, saved.revision)
+        } else {
+            format!("Saved task '{}' v{}.", saved.name, saved.revision)
+        })
+    }
+
+    fn agent_delete_task(&mut self, cx: &mut Cx, act: &serde_json::Value) -> Result<String, String> {
+        let query = act["name"]
+            .as_str()
+            .or_else(|| act["id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Specify a task name or id to delete".to_owned())?;
+        let survey = dorobot_studio_core::survey::Survey::new(
+            dorobot_studio_core::runtime::user_data().join("aisle/survey"),
+        );
+        let tasks = survey.saved_tasks().map_err(|e| e.to_string())?;
+        let target = tasks
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(query) || t.id.eq_ignore_ascii_case(query))
+            .ok_or_else(|| format!("Saved task '{query}' not found"))?;
+        survey.delete_task_doc(&target.id).map_err(|e| e.to_string())?;
+        let robot = self.backend.aisle().map_or(Robot::Nano, |w| w.robot);
+        self.ui
+            .task_binding(cx, ids!(aisle_task.project_task))
+            .browse(cx, None, robot);
+        self.agent_feed.push(AgentFeedItem::Tool {
+            name: "task.delete()".into(),
+            detail: target.name.clone(),
+            warn: false,
+        });
+        Ok(if self.language == Language::Chinese {
+            format!("已删除任务「{}」。", target.name)
+        } else {
+            format!("Deleted task '{}'.", target.name)
+        })
+    }
+
+    fn agent_select_task(&mut self, cx: &mut Cx, act: &serde_json::Value) -> Result<String, String> {
+        let query = act["name"]
+            .as_str()
+            .or_else(|| act["id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Specify a task name or id to select".to_owned())?;
+        let survey = dorobot_studio_core::survey::Survey::new(
+            dorobot_studio_core::runtime::user_data().join("aisle/survey"),
+        );
+        let tasks = survey.saved_tasks().map_err(|e| e.to_string())?;
+        let target = tasks
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(query) || t.id.eq_ignore_ascii_case(query))
+            .ok_or_else(|| format!("Saved task '{query}' not found"))?;
+        let pin = target
+            .scene
+            .clone()
+            .or_else(|| survey.scenes().ok()?.first().and_then(|s| s.reference()))
+            .ok_or_else(|| "No saved scene available for this task".to_owned())?;
+        let robot = self.backend.aisle().map_or(Robot::Nano, |w| w.robot);
+        let bound = survey
+            .bind_general_task(
+                &pin,
+                robot.name(),
+                &target.instruction,
+                target.target_objects.clone(),
+                target.target_surfaces.clone(),
+                target.success_criteria.clone(),
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = survey.activate_task_from(&bound, &target.id).map_err(|e| e.to_string())?;
+        self.update_bound_status();
+        self.ui
+            .text_input(cx, ids!(aisle_task.instruction))
+            .set_text(cx, &target.instruction);
+        let tb = self.ui.task_binding(cx, ids!(aisle_task.project_task));
+        tb.browse(cx, Some(pin), robot);
+        tb.set_instruction(cx, &target.instruction);
+        self.agent_feed.push(AgentFeedItem::Tool {
+            name: "task.select()".into(),
+            detail: target.name.clone(),
+            warn: false,
+        });
+        Ok(if self.language == Language::Chinese {
+            format!("已切换到任务「{}」。", target.name)
+        } else {
+            format!("Selected task '{}'.", target.name)
+        })
+    }
+
+    fn agent_delete_scene(&mut self, cx: &mut Cx, act: &serde_json::Value) -> Result<String, String> {
+        let query = act["name"]
+            .as_str()
+            .or_else(|| act["id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Specify a scene name or id to delete".to_owned())?;
+        let survey = dorobot_studio_core::survey::Survey::new(
+            dorobot_studio_core::runtime::user_data().join("aisle/survey"),
+        );
+        let scenes = survey.scenes().map_err(|e| e.to_string())?;
+        let target = scenes
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(query) || s.id.eq_ignore_ascii_case(query))
+            .ok_or_else(|| format!("Saved scene '{query}' not found"))?;
+        survey.delete_scene(&target.id).map_err(|e| e.to_string())?;
+        let robot = self.backend.aisle().map_or(Robot::Nano, |w| w.robot);
+        self.ui
+            .task_binding(cx, ids!(aisle_task.project_task))
+            .browse(cx, None, robot);
+        self.agent_feed.push(AgentFeedItem::Tool {
+            name: "scene.delete()".into(),
+            detail: target.name.clone(),
+            warn: false,
+        });
+        Ok(if self.language == Language::Chinese {
+            format!("已删除场景「{}」。", target.name)
+        } else {
+            format!("Deleted scene '{}'.", target.name)
+        })
+    }
+
+    fn agent_prepare_task(&mut self, cx: &mut Cx, act: &serde_json::Value) {
+        let task = act["task"]
+            .as_str()
+            .or_else(|| act["instruction"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.bound_status
+                    .as_ref()
+                    .map(|(_, instr)| instr.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| AISLE_REFERENCE.to_owned());
+        self.update_bound_status();
+        self.navigate("aisle_task");
+        self.task_view = TaskView::Controller;
+        self.ui
+            .text_input(cx, ids!(aisle_task.instruction))
+            .set_text(cx, &task);
+        let planner = if !self.agent_profile.connected {
+            AislePlanner::Reference
+        } else if self.agent_profile.runtime == dorobot_agent_bridge::RuntimeKind::Octos {
+            AislePlanner::OctosDeepSeek
+        } else {
+            AislePlanner::Codex
+        };
+        let prev_prepared = self.backend.aisle().and_then(|w| w.prepared.clone());
+        self.pending_task_ready_notify = Some((prev_prepared, task.clone()));
+        self.agent_feed.push(AgentFeedItem::Tool {
+            name: "task.prepare_controller()".into(),
+            detail: task.chars().take(64).collect(),
+            warn: false,
+        });
+        self.backend.dispatch(Intent::Aisle(AisleAction::Prepare {
+            task,
+            planner,
+            revise: false,
+        }));
+    }
+
+    /// The page the operator is on and what is selected there. A request carries it to the agent
+    /// and the panel shows it, so both read "this" the same way.
+    fn agent_focus(&self, cx: &mut Cx) -> agent_context::Focus {
+        let page = self.pages.selected().unwrap_or("aisle_robot").to_owned();
+        let mut focus = agent_context::Focus::new(&page);
+        match page.as_str() {
+            "aisle_robot" => {
+                // The joint labels keep their last text after the Joints view is left.
+                if self.ui.widget(cx, ids!(aisle_robot.joint_card)).visible() {
+                    let joint = self.ui.label(cx, ids!(aisle_robot.joint_name)).text();
+                    let limits = self.ui.label(cx, ids!(aisle_robot.joint_detail)).text();
+                    focus = focus.subject("joint", &joint);
+                    if focus.subject.is_some() {
+                        focus = focus.fact("joint_limits", &limits);
+                    }
+                }
+            }
+            "aisle_scene" => {
+                if let Some(bus) = &self.control_bus {
+                    // Read on every frame for the context line: no copy of the scene or its assets.
+                    let brief = bus.scene.lock().unwrap_or_else(|e| e.into_inner()).selection_brief();
+                    focus = focus
+                        .fact("scene", &brief.scene_name)
+                        .fact("object_count", &brief.object_count.to_string());
+                    if let Some(object) = brief.selected {
+                        let [x, y, z] = object.position_m;
+                        focus = focus
+                            .subject("object", &object.name)
+                            .fact("position_m", &format!("[{x:.3}, {y:.3}, {z:.3}]"))
+                            .fact("yaw_deg", &format!("{:.1}", object.yaw_deg))
+                            .fact("asset", object.asset_name.as_deref().unwrap_or_default());
+                    }
+                }
+            }
+            "aisle_task" => {
+                focus = focus.fact(
+                    "view",
+                    match self.task_view {
+                        TaskView::Scene => "scene binding",
+                        TaskView::Controller => "controller",
+                        TaskView::Skills => "skills",
+                    },
+                );
+                // A failed lookup leaves its message where the scene name goes, and no instruction.
+                if let Some((scene, instruction)) = self.bound_status.as_ref().filter(|(_, task)| !task.trim().is_empty()) {
+                    focus = focus.subject("task", instruction).fact("bound_to_scene", scene);
+                }
+                if let Some(w) = self.backend.aisle() {
+                    focus = focus.fact("controller_ready", if w.prepared.is_some() { "yes" } else { "no" });
+                }
+            }
+            "aisle_run" => {
+                if let Some(w) = self.backend.aisle() {
+                    focus = focus
+                        .fact("controller_ready", if w.prepared.is_some() { "yes" } else { "no" })
+                        .fact("simulation_running", if w.running_local_trial() { "yes" } else { "no" });
+                }
+            }
+            _ => {
+                // Evidence shows either the trial catalog or the last run.
+                let catalog = self.ui.widget(cx, ids!(aisle_evidence.ev_catalog)).visible();
+                let trial = catalog
+                    .then(|| self.ui.trial_evidence(cx, ids!(aisle_evidence.ev_catalog)).selected_trial_brief())
+                    .flatten();
+                if let Some((label, facts)) = trial {
+                    focus = focus.subject("trial", &label);
+                    for (key, value) in facts {
+                        focus = focus.fact(key, &value);
+                    }
+                } else if catalog {
+                    focus = focus.fact("view", "experiment trials");
+                } else if self.backend.aisle().is_some_and(|w| w.evidence.as_object().is_some_and(|o| !o.is_empty())) {
+                    // Nothing to select here: the page shows the last run, which the request's
+                    // `last_run` state describes.
+                    focus = focus.fact("showing", "the last run");
+                }
+            }
+        }
+        focus
     }
 
     fn submit_agent_prompt(&mut self, cx: &mut Cx, prompt: String) {
@@ -1355,103 +2673,32 @@ impl App {
         self.sync_bus_profile();
         let turn_id = format!("turn-{}", self.agent_feed.len() + 1);
         self.chat_model.push_user(&turn_id, &prompt);
-        self.agent_feed.push(AgentFeedItem::User { text: prompt.clone() });
+        // Taken before anything below navigates: the page the operator asked from.
+        let focus = self.agent_focus(cx);
+        self.agent_feed.push(AgentFeedItem::User { text: prompt.clone(), context: focus.caption() });
         let lower = prompt.to_lowercase();
 
-        if lower.contains("hardware") || lower.contains("preflight") || lower.contains("dds") || prompt.contains("硬件") {
-            self.agent_feed.push(AgentFeedItem::Tool {
-                name: "robot.run_hardware_preflight()".into(),
-                detail: "approval required".into(),
-                warn: true,
-            });
-            self.trigger_hardware_approval();
-            self.persist_agent_session();
-            return;
-        }
         // Offline local fallbacks ONLY when no coding agent is connected.
         // When a local coding agent (Codex / Claude Code / Octos) IS connected, route every
         // prompt through the real live native stdio bridge so the agent reasons and emits AISLE_ACTIONs.
         if !self.agent_profile.connected {
-            if lower.contains("reference") || lower.contains("prepare") || prompt.contains("参考任务") {
-                let task = self
-                    .bound_status
-                    .as_ref()
-                    .map(|(_, instr)| instr.clone())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| AISLE_REFERENCE.to_string());
-                if let Some(disp) = &self.security_dispatcher {
-                    let _ = disp.dispatch_tool(
-                        "task.prepare_controller",
-                        &serde_json::json!({
-                            "instruction": task,
-                            "provider": "reference",
-                            "onboard_rgb": true,
-                            "revise": false,
-                        }),
-                        None,
-                        None,
-                    );
-                }
-                self.agent_feed.push(AgentFeedItem::Tool {
-                    name: "task.prepare_controller()".into(),
-                    detail: "offline fallback".into(),
-                    warn: false,
-                });
-                self.backend.dispatch(Intent::Aisle(AisleAction::Prepare {
-                    task,
-                    planner: AislePlanner::Reference,
-                    revise: false,
-                }));
-                self.agent_feed.push(AgentFeedItem::Assistant {
-                    speaker: "Studio Agent".into(),
-                    text: "Prepared the reference controller offline. Connect Codex, Claude Code, or Octos in ⚙ Agent setup for live coding-agent reasoning.".into(),
-                });
+            if lower.contains("hardware") || lower.contains("preflight") || lower.contains("dds") || prompt.contains("硬件") {
+                self.trigger_hardware_approval();
                 self.persist_agent_session();
                 return;
             }
-            if lower.contains("shoulder") || lower.contains("joint") || prompt.contains("关节") || prompt.contains("肩") {
+            if lower.contains("joint") || lower.contains("urdf") || prompt.contains("关节") {
                 self.navigate("aisle_robot");
                 self.backend.dispatch(Intent::Aisle(AisleAction::Inspect));
-                if let Some(disp) = &self.security_dispatcher {
-                    let _ = disp.dispatch_tool(
-                        "robot.highlight_joints",
-                        &serde_json::json!({ "names": ["left_shoulder_pitch"], "focus": true }),
-                        None,
-                        None,
-                    );
-                }
                 self.agent_feed.push(AgentFeedItem::Tool {
-                    name: "robot.highlight_joints()".into(),
-                    detail: "clamped to URDF limits".into(),
+                    name: "robot.inspect_urdf()".into(),
+                    detail: "loaded URDF kinematics".into(),
                     warn: false,
                 });
                 self.agent_feed.push(AgentFeedItem::Assistant {
                     speaker: "Studio Agent".into(),
                     text: "Opened Robot setup and loaded URDF joint limits. Connect a coding agent in ⚙ Agent setup for live AI assistance.".into(),
                 });
-                self.persist_agent_session();
-                return;
-            }
-            if lower.contains("living room") || lower.contains("build") || lower.contains("room") || prompt.contains("客厅") || prompt.contains("搭建") {
-                self.navigate("aisle_scene");
-                match self.run_closed_loop_living_room(cx) {
-                    Ok(summary) => {
-                        self.agent_feed.push(AgentFeedItem::Assistant {
-                            speaker: "Studio Agent".into(),
-                            text: summary,
-                        });
-                        self.agent_feed.push(AgentFeedItem::Preview {
-                            summary: "Living room applied · Coffee table, Chair 1, Red cube · 0 collisions".into(),
-                            applied: true,
-                        });
-                    }
-                    Err(err) => {
-                        self.agent_feed.push(AgentFeedItem::Assistant {
-                            speaker: "Studio Agent".into(),
-                            text: format!("Scene update blocked: {err}"),
-                        });
-                    }
-                }
                 self.persist_agent_session();
                 return;
             }
@@ -1474,7 +2721,14 @@ impl App {
             }
             if lower.contains("start simulation") || lower.contains("run sim") || prompt.contains("开始仿真") {
                 self.navigate("aisle_run");
-                if self.backend.aisle().is_some_and(|w| w.prepared.is_some() && !w.busy()) {
+                if !self.agent_profile.policy.allows(SafetyTier::ComputeJob) {
+                    let detail = self.refusal_text(&AgentError::ReadOnlyPolicyBlocked("run.start_simulation".into()));
+                    self.agent_feed.push(AgentFeedItem::Tool {
+                        name: "run.start_simulation()".into(),
+                        detail,
+                        warn: true,
+                    });
+                } else if self.backend.aisle().is_some_and(|w| w.prepared.is_some() && !w.busy()) {
                     self.backend.dispatch(Intent::Aisle(AisleAction::Run));
                     self.agent_feed.push(AgentFeedItem::Tool {
                         name: "run.start_simulation()".into(),
@@ -1484,7 +2738,7 @@ impl App {
                 } else {
                     self.agent_feed.push(AgentFeedItem::Assistant {
                         speaker: "Studio Agent".into(),
-                        text: "No prepared controller yet — prepare a reference task first or connect a coding agent.".into(),
+                        text: "No prepared controller yet — open Task to define a task and prepare a controller, or connect a coding agent.".into(),
                     });
                 }
                 self.persist_agent_session();
@@ -1497,10 +2751,30 @@ impl App {
             self.persist_agent_session();
             return;
         }
-        let profile = self.agent_profile.clone();
+        // One turn at a time: a turn still in flight ends before the next one starts.
+        self.stop_agent_turn("a new request was sent");
+        let mut profile = self.agent_profile.clone();
         let runtime = profile.runtime;
+        let yolo = profile.yolo_runtimes.contains(&runtime);
+        self.turn_started_under = Some((profile.policy, runtime, yolo));
+        let logged = self.audit_turn_event(
+            "turn",
+            &format!("started ({})", turn_sandbox_label(runtime, profile.policy, yolo)),
+        );
+        if !logged && (profile.policy.unrestricted_runtime() || yolo) {
+            // No record, no unsandboxed runtime: this turn is confined like the default policy.
+            profile.policy = AgentPolicy::default();
+            profile.yolo_runtimes.remove(&runtime);
+            self.turn_started_under = Some((profile.policy, runtime, false));
+            self.agent_feed.push(AgentFeedItem::Tool {
+                name: "Safety policy".into(),
+                detail: "The audit log could not be written, so this turn runs in the read-only sandbox.".into(),
+                warn: true,
+            });
+        }
         let model = profile.model_or_profile.clone();
-        let page = self.pages.selected().unwrap_or("aisle_robot").to_owned();
+        let page = focus.page.clone();
+        let focus_block = focus.prompt_block();
         let (robot, urdf_rel) = self.backend.aisle().map_or(
             ("Adora Nano", "data/adora_nano/adora_nano.urdf"),
             |w| match w.robot {
@@ -1535,22 +2809,52 @@ impl App {
                 let kp = w.plan["kp"].as_f64().unwrap_or(14.0);
                 let kd = w.plan["kd"].as_f64().unwrap_or(0.45);
                 let tol = ev["tolerance_rad"].as_f64().unwrap_or(0.015);
+                let contacts = ev["environment_contacts"]
+                    .as_object()
+                    .filter(|m| !m.is_empty())
+                    .map(|m| serde_json::Value::Object(m.clone()).to_string())
+                    .unwrap_or_else(|| "none".into());
+                let err_msg = ev["error"].as_str().unwrap_or("none");
                 format!(
-                    "last_run={{verdict:{verdict}, joint:{joint}, fixture:{fixture}, kp:{kp:.2}, kd:{kd:.2}, requested:{req:+.4}rad, measured:{meas:+.5}rad, error:{:+.5}rad, tolerance:{tol:.3}rad, steps:{}}}",
+                    "last_run={{verdict:{verdict}, joint:{joint}, fixture:{fixture}, kp:{kp:.2}, kd:{kd:.2}, requested:{req:+.4}rad, measured:{meas:+.5}rad, error:{:+.5}rad, tolerance:{tol:.3}rad, steps:{}, contacts:{contacts}, err:{err_msg}}}",
                     meas - req,
                     ev["steps"].as_u64().unwrap_or(0),
                 )
             })
             .unwrap_or_else(|| "last_run=none".into());
-        let scene_summary = self
-            .control_bus
+        let env_json = self.build_nexus_env_json();
+        let scene_summary = format!("nexus_env={env_json}");
+        let task_view_name = match self.task_view {
+            TaskView::Scene => "scene_binding",
+            TaskView::Controller => "controller",
+            TaskView::Skills => "skills",
+        };
+        let bound_summary = self
+            .bound_status
             .as_ref()
-            .map(|b| {
-                let s = b.scene.lock().unwrap().snapshot();
-                let count = s["instances"].as_array().map_or(0, |a| a.len());
-                format!("scene_objects={count}")
-            })
-            .unwrap_or_else(|| "scene_objects=0".into());
+            .map(|(lbl, instr)| format!("bound_task={{scene:{lbl:?}, instruction:{instr:?}}}"))
+            .unwrap_or_else(|| "bound_task=none".into());
+        let (graspable_summary, surface_summary) = if let Some(bus) = &self.control_bus {
+            let store = bus.scene.lock().unwrap_or_else(|e| e.into_inner());
+            let exp = store.export_for_ui();
+            let mut g_names = Vec::new();
+            let mut s_names = Vec::new();
+            for inst in &exp.scene.instances {
+                if let Some(a) = exp.pinned.get(&inst.asset) {
+                    if a.physics.graspable.value && a.physics.movable.value {
+                        g_names.push(inst.name.clone());
+                    }
+                    if !a.physics.movable.value {
+                        for s in &a.geometry.surfaces {
+                            s_names.push(format!("{} / {}", inst.name, s.name));
+                        }
+                    }
+                }
+            }
+            (format!("{g_names:?}"), format!("{s_names:?}"))
+        } else {
+            ("[]".to_owned(), "[]".to_owned())
+        };
 
         let cwd = profile
             .custom_workspace
@@ -1559,42 +2863,88 @@ impl App {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(dorobot_studio_core::runtime::root);
 
+        let survey_ctx = dorobot_studio_core::survey::Survey::new(
+            dorobot_studio_core::runtime::user_data().join("aisle/survey"),
+        );
+        let saved_scene_names: Vec<String> = survey_ctx
+            .scenes()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| format!("{} (v{})", s.name, s.revision))
+            .collect();
+        let saved_task_names: Vec<String> = survey_ctx
+            .saved_tasks()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| format!("{} (v{})", t.name, t.revision))
+            .collect();
+
+        let access_note = policy_prompt_note(&profile, &cwd);
         let full_prompt = format!(
             "You are the embedded robotics coding assistant inside AISLE Studio \
-             (AI-driven Simulation & Learning Environment — a local Rust robotics workbench with local Nexus 3D multibody physics for URDF robot arms). \
-             Current studio state: page={page}, robot={robot}, urdf={urdf_rel}, {scene_summary}, {sim_summary}. \
-             Do NOT ask unnecessary clarifying questions; respond in concise plain prose (no Markdown tables, no **asterisks**, no code fences).\n\
-             When the user asks to perform a Studio action, emit one or more action directives on their own lines using this exact syntax:\n\
-             AISLE_ACTION: {{\"op\":\"run_aisle_loop\"}} (prepares robot joint controller, runs local Nexus 3D physics simulation, opens Evidence tab)\n\
-             AISLE_ACTION: {{\"op\":\"repair_and_rerun\"}} (diagnoses a failed trial, revises controller gains/parameters via active coding agent, re-runs Nexus 3D simulation, opens Evidence)\n\
-             AISLE_ACTION: {{\"op\":\"prepare_reference\"}}\n\
+             (AI-driven Simulation & Learning Environment — a local Rust robotics workbench with local Nexus 3D multibody physics for URDF robots). \
+             Current studio state: page={page}, task_view={task_view_name}, robot={robot}, urdf={urdf_rel}, {bound_summary}, \
+             saved_scenes={saved_scene_names:?}, saved_tasks={saved_task_names:?}, \
+             graspable_objects={graspable_summary}, placement_surfaces={surface_summary}, {scene_summary}, {sim_summary}. \
+             Do NOT ask unnecessary clarifying questions; respond in concise plain prose (no Markdown tables, no **asterisks**, no code fences).{access_note}\n\
+             CRITICAL DISTINCTION — ROBOT TASK DEFINITION vs SCENE LAYOUT EDITING:\n\
+             - When the user describes a ROBOT BEHAVIOR / GOAL (especially on page=aisle_task), \
+               NEVER use move_object to teleport objects to the goal destination! Teleporting objects defeats the robot task.\n\
+             - Instead, to define a robot task so it becomes Ready to run:\n\
+               1) If the scene is missing objects or surfaces needed for the task, add them at their STARTING positions using add_object.\n\
+               2) Emit bind_task to save & bind the task to the active scene (target_objects, target_surfaces, and criteria are all optional), AND emit prepare_task to synthesize the robot controller so the UI reports 'Ready to run'.\n\
+               3) Only emit start_simulation if the user explicitly asked to run/start the simulation now; otherwise stop after prepare_task.\n\
+             - Use move_object ONLY when the user explicitly asks to edit/reposition props or obstacles in the scene layout.\n\
+             - Tasks and Scenes both support full CRUD (create, edit/save revision, select, delete) with unique names.\n\
+             Action directives (emit on their own lines using exact JSON syntax):\n\
+             AISLE_ACTION: {{\"op\":\"select_robot\",\"robot\":\"Nano\"}}\n\
+             AISLE_ACTION: {{\"op\":\"bind_task\",\"name\":\"Task title\",\"instruction\":\"Describe the robot goal\",\"target_objects\":[\"Object A\"],\"target_surfaces\":[\"Surface B\"],\"criteria\":[\"Success check\"]}}\n\
+             AISLE_ACTION: {{\"op\":\"save_task\",\"name\":\"Task title\",\"instruction\":\"Describe the robot goal\",\"criteria\":[\"Optional criterion\"]}}\n\
+             AISLE_ACTION: {{\"op\":\"select_task\",\"name\":\"Task title\"}}\n\
+             AISLE_ACTION: {{\"op\":\"delete_task\",\"name\":\"Task title\"}}\n\
+             AISLE_ACTION: {{\"op\":\"prepare_task\",\"task\":\"Describe the robot goal\"}}\n\
+             AISLE_ACTION: {{\"op\":\"save_scene\",\"name\":\"Unique scene name\"}}\n\
+             AISLE_ACTION: {{\"op\":\"delete_scene\",\"name\":\"Scene name\"}}\n\
+             AISLE_ACTION: {{\"op\":\"add_object\",\"name\":\"Object name\",\"dimensions_m\":[0.1,0.1,0.1],\"position_m\":[0.5,0.0,0.0],\"yaw_deg\":0,\"appearance\":\"blue\",\"shape\":\"box\",\"movable\":true,\"graspable\":true,\"friction\":0.7}}\n\
+             AISLE_ACTION: {{\"op\":\"move_object\",\"target\":\"Object name\",\"position_m\":[1.2,0.0,0.0],\"yaw_deg\":0}}\n\
+             AISLE_ACTION: {{\"op\":\"remove_object\",\"target\":\"Object name\"}}\n\
+             AISLE_ACTION: {{\"op\":\"clear_scene\"}}\n\
+             AISLE_ACTION: {{\"op\":\"set_environment\",\"gravity_z\":-9.81,\"friction\":0.75,\"fixture\":\"standard\"}}\n\
              AISLE_ACTION: {{\"op\":\"start_simulation\"}}\n\
-             AISLE_ACTION: {{\"op\":\"build_living_room\"}}\n\
+             AISLE_ACTION: {{\"op\":\"repair_and_rerun\"}}\n\
              AISLE_ACTION: {{\"op\":\"highlight_joint\",\"joint\":\"left_j2_pitch\"}}\n\
-             AISLE_ACTION: {{\"op\":\"diagnose_evidence\"}}\n\n\
+             AISLE_ACTION: {{\"op\":\"diagnose_evidence\"}}\n\
+             AISLE_ACTION: {{\"op\":\"hardware_preflight\",\"endpoint\":\"en0@0\"}}\n\n\
+             {focus_block}\n\n\
              User request: {prompt}"
         );
 
         let (tx, rx) = mpsc::channel::<BridgeEvent>();
         self.agent_rx = Some(rx);
+        let stop = dorobot_agent_bridge::TurnStop::default();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.turn_live = Some((stop.clone(), finished.clone()));
         self.agent_streaming_active = false;
         self.turn_dispatched_actions.clear();
         self.agent_feed.push(AgentFeedItem::Tool {
             name: format!("{} (native bridge)", runtime.display_name()),
-            detail: format!("{model} · {page} · no MCP"),
+            detail: format!("{model} · {} · no MCP", focus.caption()),
             warn: false,
         });
         std::thread::Builder::new()
             .name("aisle-native-agent-turn".into())
             .spawn(move || {
-                match dorobot_agent_bridge::run_native_turn(
+                match dorobot_agent_bridge::run_native_turn_stoppable(
                     &profile,
                     &full_prompt,
                     &cwd,
                     &turn_id,
                     &tx,
                     || SignalToUI::set_ui_signal(),
+                    &stop,
                 ) {
+                    // Stopped by its owner, who has said so in the conversation already.
+                    Err(AgentError::Cancelled { .. }) => {}
                     Ok(reply) => {
                         if reply.trim().is_empty() {
                             let _ = tx.send(BridgeEvent::Notice(format!(
@@ -1610,6 +2960,7 @@ impl App {
                         )));
                     }
                 }
+                finished.store(true, std::sync::atomic::Ordering::Release);
                 SignalToUI::set_ui_signal();
             })
             .ok();
@@ -1651,6 +3002,7 @@ impl App {
     }
 
     fn reuse_verified_account(&mut self) {
+        let was_first = self.account_preference == AccountPreference::FirstVerified;
         let target = self
             .account_preference
             .verified_runtime(self.agent_profile.runtime, &self.provider_probes);
@@ -1673,15 +3025,45 @@ impl App {
             }
             self.agent_profile.runtime = rt;
             self.account_preference = AccountPreference::Selected;
+            if let Some(draft) = self.onboarding_draft.as_mut() {
+                if was_first || draft.runtime == rt {
+                    draft.runtime = rt;
+                    draft.connected = true;
+                    if live_catalog
+                        && !models
+                            .iter()
+                            .any(|(id, _)| id == &draft.model_or_profile)
+                    {
+                        if let Some((id, _)) = models.first() {
+                            draft.model_or_profile = id.clone();
+                        }
+                    }
+                }
+            }
         }
         self.sync_bus_profile();
     }
 
     fn execute_native_agent_actions(&mut self, cx: &mut Cx) {
-        let is_busy = self.backend.aisle().is_some_and(|w| w.busy());
-        if !is_busy && self.aisle_loop_stage == 0 && !self.pending_native_actions.is_empty() {
+        while !self.backend.aisle().is_some_and(|w| w.busy())
+            && self.aisle_loop_stage == 0
+            && !self.pending_native_actions.is_empty()
+        {
             let act = self.pending_native_actions.remove(0);
             let op = act.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            let tier = native_action_tier(op);
+            if tier != SafetyTier::RequiresHumanApproval && !self.agent_profile.policy.allows(tier) {
+                let detail = self.refusal_text(&AgentError::ReadOnlyPolicyBlocked(op.to_owned()));
+                self.agent_feed.push(AgentFeedItem::Tool {
+                    name: format!("{op}()"),
+                    detail,
+                    warn: true,
+                });
+                if let Some(disp) = &self.security_dispatcher {
+                    disp.audit_agent_event(&format!("agent.{op}"), tier, "rejected:read_only_policy");
+                }
+                continue;
+            }
             match op {
                 "run_aisle_loop" => {
                     self.agent_feed.push(AgentFeedItem::Tool {
@@ -1700,26 +3082,269 @@ impl App {
                         planner: AislePlanner::Reference,
                         revise: false,
                     }));
+                    return;
                 }
-                "prepare_reference" => {
+                "select_robot" => {
+                    let req_robot = act["robot"].as_str().unwrap_or("Nano");
+                    let target_robot = if req_robot.to_lowercase().contains("g1") {
+                        Robot::G1
+                    } else {
+                        Robot::Nano
+                    };
+                    self.backend
+                        .dispatch(Intent::Aisle(AisleAction::Select(target_robot)));
+                    self.update_bound_status();
+                    self.navigate("aisle_robot");
+                    self.ui
+                        .task_binding(cx, ids!(aisle_task.project_task))
+                        .browse(cx, None, target_robot);
+                    self.agent_feed.push(AgentFeedItem::Tool {
+                        name: "robot.select()".into(),
+                        detail: target_robot.name().into(),
+                        warn: false,
+                    });
+                }
+                "save_scene" => {
+                    match self.agent_save_scene(cx, act["name"].as_str()) {
+                        Ok(pin) => {
+                            self.agent_feed.push(AgentFeedItem::Assistant {
+                                speaker: "Studio Agent".into(),
+                                text: if self.language == Language::Chinese {
+                                    format!("已保存场景修订版 v{}。", pin.revision)
+                                } else {
+                                    format!("Saved scene revision v{}.", pin.revision)
+                                },
+                            });
+                        }
+                        Err(err) => {
+                            self.agent_feed.push(AgentFeedItem::Tool {
+                                name: "scene.save_revision()".into(),
+                                detail: err,
+                                warn: true,
+                            });
+                        }
+                    }
+                }
+                "delete_scene" => {
+                    match self.agent_delete_scene(cx, &act) {
+                        Ok(summary) => {
+                            self.agent_feed.push(AgentFeedItem::Assistant {
+                                speaker: "Studio Agent".into(),
+                                text: summary,
+                            });
+                        }
+                        Err(err) => {
+                            self.agent_feed.push(AgentFeedItem::Tool {
+                                name: "scene.delete()".into(),
+                                detail: err,
+                                warn: true,
+                            });
+                        }
+                    }
+                }
+                "create_task" | "save_task" => {
                     self.navigate("aisle_task");
-                    self.backend.dispatch(Intent::Aisle(AisleAction::Prepare {
-                        task: AISLE_REFERENCE.into(),
-                        planner: AislePlanner::Reference,
-                        revise: false,
-                    }));
+                    self.task_view = TaskView::Scene;
+                    match self.agent_save_task(cx, &act) {
+                        Ok(summary) => {
+                            self.agent_feed.push(AgentFeedItem::Assistant {
+                                speaker: "Studio Agent".into(),
+                                text: summary,
+                            });
+                        }
+                        Err(err) => {
+                            self.agent_feed.push(AgentFeedItem::Tool {
+                                name: "task.save()".into(),
+                                detail: err,
+                                warn: true,
+                            });
+                        }
+                    }
+                }
+                "select_task" => {
+                    self.navigate("aisle_task");
+                    self.task_view = TaskView::Scene;
+                    match self.agent_select_task(cx, &act) {
+                        Ok(summary) => {
+                            self.agent_feed.push(AgentFeedItem::Assistant {
+                                speaker: "Studio Agent".into(),
+                                text: summary,
+                            });
+                        }
+                        Err(err) => {
+                            self.agent_feed.push(AgentFeedItem::Tool {
+                                name: "task.select()".into(),
+                                detail: err,
+                                warn: true,
+                            });
+                        }
+                    }
+                }
+                "delete_task" => {
+                    self.navigate("aisle_task");
+                    self.task_view = TaskView::Scene;
+                    match self.agent_delete_task(cx, &act) {
+                        Ok(summary) => {
+                            self.agent_feed.push(AgentFeedItem::Assistant {
+                                speaker: "Studio Agent".into(),
+                                text: summary,
+                            });
+                        }
+                        Err(err) => {
+                            self.agent_feed.push(AgentFeedItem::Tool {
+                                name: "task.delete()".into(),
+                                detail: err,
+                                warn: true,
+                            });
+                        }
+                    }
+                }
+                "bind_task" => {
+                    self.navigate("aisle_task");
+                    self.task_view = TaskView::Scene;
+                    match self.agent_bind_task(cx, &act) {
+                        Ok(summary) => {
+                            self.agent_feed.push(AgentFeedItem::Assistant {
+                                speaker: "Studio Agent".into(),
+                                text: summary,
+                            });
+                        }
+                        Err(err) => {
+                            self.agent_feed.push(AgentFeedItem::Tool {
+                                name: "task.bind_scene()".into(),
+                                detail: err,
+                                warn: true,
+                            });
+                        }
+                    }
+                }
+                "prepare_task" => {
+                    self.agent_prepare_task(cx, &act);
+                    return;
+                }
+                "hardware_preflight" => {
+                    self.trigger_hardware_approval();
+                    return;
                 }
                 "start_simulation" => {
-                    self.navigate("aisle_run");
-                    self.backend.dispatch(Intent::Aisle(AisleAction::Run));
+                    self.persist_nexus_environment();
+                    self.update_bound_status();
+                    let controller_ready = self.backend.aisle().is_some_and(|w| {
+                        w.prepared.is_some()
+                            && w.plan["bound_task_sha256"].as_str() == self.bound_digest.as_deref()
+                    });
+                    if controller_ready {
+                        self.navigate("aisle_run");
+                        self.backend.dispatch(Intent::Aisle(AisleAction::Run));
+                    } else {
+                        // Auto-prepare a matching controller first, then run Nexus 3D automatically!
+                        let task = self
+                            .bound_status
+                            .as_ref()
+                            .map(|(_, instr)| instr.clone())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| AISLE_REFERENCE.to_owned());
+                        let planner = if !self.agent_profile.connected {
+                            AislePlanner::Reference
+                        } else if self.agent_profile.runtime == dorobot_agent_bridge::RuntimeKind::Octos {
+                            AislePlanner::OctosDeepSeek
+                        } else {
+                            AislePlanner::Codex
+                        };
+                        self.aisle_loop_prev_prepared =
+                            self.backend.aisle().and_then(|w| w.prepared.clone());
+                        self.aisle_loop_prev_selected =
+                            self.backend.aisle().and_then(|w| w.selected.clone());
+                        self.aisle_loop_stage = 1;
+                        self.navigate("aisle_task");
+                        self.task_view = TaskView::Controller;
+                        self.backend.dispatch(Intent::Aisle(AisleAction::Prepare {
+                            task,
+                            planner,
+                            revise: false,
+                        }));
+                    }
+                    return;
                 }
-                "build_living_room" => {
+                "add_object" => {
                     self.navigate("aisle_scene");
-                    let _ = self.run_closed_loop_living_room(cx);
+                    match self.agent_add_object(cx, &act) {
+                        Ok(summary) => {
+                            self.agent_feed.push(AgentFeedItem::Preview {
+                                summary,
+                                applied: true,
+                            });
+                        }
+                        Err(err) => {
+                            self.agent_feed.push(AgentFeedItem::Tool {
+                                name: "nexus.add_object()".into(),
+                                detail: err,
+                                warn: true,
+                            });
+                        }
+                    }
+                }
+                "move_object" => {
+                    self.navigate("aisle_scene");
+                    match self.agent_move_object(cx, &act) {
+                        Ok(summary) => {
+                            self.agent_feed.push(AgentFeedItem::Preview {
+                                summary,
+                                applied: true,
+                            });
+                        }
+                        Err(err) => {
+                            self.agent_feed.push(AgentFeedItem::Tool {
+                                name: "nexus.move_object()".into(),
+                                detail: err,
+                                warn: true,
+                            });
+                        }
+                    }
+                }
+                "remove_object" => {
+                    self.navigate("aisle_scene");
+                    match self.agent_remove_object(cx, &act) {
+                        Ok(summary) => {
+                            self.agent_feed.push(AgentFeedItem::Preview {
+                                summary,
+                                applied: true,
+                            });
+                        }
+                        Err(err) => {
+                            self.agent_feed.push(AgentFeedItem::Tool {
+                                name: "nexus.remove_object()".into(),
+                                detail: err,
+                                warn: true,
+                            });
+                        }
+                    }
+                }
+                "clear_scene" => {
+                    self.navigate("aisle_scene");
+                    match self.agent_clear_scene(cx) {
+                        Ok(summary) => {
+                            self.agent_feed.push(AgentFeedItem::Preview {
+                                summary,
+                                applied: true,
+                            });
+                        }
+                        Err(err) => {
+                            self.agent_feed.push(AgentFeedItem::Tool {
+                                name: "nexus.clear_scene()".into(),
+                                detail: err,
+                                warn: true,
+                            });
+                        }
+                    }
+                }
+                "set_environment" => {
+                    let _ = self.agent_set_environment(&act);
                 }
                 "highlight_joint" => {
                     self.navigate("aisle_robot");
                     self.backend.dispatch(Intent::Aisle(AisleAction::Inspect));
+                    return;
                 }
                 "repair_and_rerun" => {
                     let repair_task = self
@@ -1756,13 +3381,14 @@ impl App {
                         planner: AislePlanner::Codex,
                         revise: true,
                     }));
+                    return;
                 }
                 "diagnose_evidence" => {
                     let failed = self
                         .backend
                         .aisle()
                         .is_some_and(|w| w.evidence["task_success"].as_bool() == Some(false));
-                    if failed {
+                    if failed && self.agent_profile.policy.allows(SafetyTier::ComputeJob) {
                         let repair_task = self
                             .backend
                             .aisle()
@@ -1797,13 +3423,53 @@ impl App {
                             planner: AislePlanner::Codex,
                             revise: true,
                         }));
+                        return;
                     } else {
                         self.navigate("aisle_evidence");
                     }
                 }
                 _ => {}
             }
-            return;
+        }
+        // Notify user clearly in Studio Agent once a requested task controller finishes preparing -> Ready to run!
+        if let Some((prev_prepared, task_text)) = self.pending_task_ready_notify.clone() {
+            if let Some(w) = self.backend.aisle() {
+                if !w.busy() && w.prepared.is_some() && w.prepared != prev_prepared {
+                    self.pending_task_ready_notify = None;
+                    let joint = w.plan["joint"].as_str().unwrap_or("left_j2_pitch");
+                    let delta = w.plan["delta_rad"].as_f64().unwrap_or(0.0);
+                    let kp = w.plan["kp"].as_f64().unwrap_or(14.0);
+                    let kd = w.plan["kd"].as_f64().unwrap_or(0.45);
+                    let bound_note = self
+                        .bound_status
+                        .as_ref()
+                        .map(|(lbl, _)| lbl.clone())
+                        .unwrap_or_else(|| i18n::text(self.language, "Active workspace"));
+                    let ready_msg = if self.language == Language::Chinese {
+                        format!(
+                            "✓ 任务已就绪，可运行仿真（Ready to run）· 场景：{bound_note} · 控制器：{joint} ({delta:+.3} rad, Kp {kp:.1}, Kd {kd:.2})。点击「打开运行」或让我「启动仿真」即可开始。"
+                        )
+                    } else {
+                        format!(
+                            "✓ Ready to run · Scene: {bound_note} · Controller: {joint} ({delta:+.3} rad, Kp {kp:.1}, Kd {kd:.2}) for '{task_text}'. Click Open Run or ask me to start simulation."
+                        )
+                    };
+                    if let Some(AgentFeedItem::Assistant { text, .. }) = self
+                        .agent_feed
+                        .iter_mut()
+                        .rev()
+                        .find(|i| matches!(i, AgentFeedItem::Assistant { text, .. } if text.contains("Running requested") || text.contains("正在执行")))
+                    {
+                        *text = ready_msg.clone();
+                    } else {
+                        self.agent_feed.push(AgentFeedItem::Assistant {
+                            speaker: "Studio Agent".into(),
+                            text: ready_msg,
+                        });
+                    }
+                    self.persist_agent_session();
+                }
+            }
         }
         // Advance staged native AISLE loop deterministically ONLY after the new Prepare revision
         // and new Run directory are published (eliminating stale-state races).
@@ -1852,26 +3518,35 @@ impl App {
                     .find(|i| matches!(i, AgentFeedItem::Assistant { text, .. } if text.contains("Running requested") || text.contains("正在执行")))
                 {
                     *text = summary.clone();
+                } else {
+                    self.agent_feed.push(AgentFeedItem::Assistant {
+                        speaker: "Studio Agent".into(),
+                        text: summary,
+                    });
                 }
-                self.agent_feed.push(AgentFeedItem::Preview {
-                    summary,
-                    applied: passed,
-                });
             }
         }
     }
 
     fn poll_agent_bridge(&mut self) -> bool {
         let mut changed = false;
+        let mut completed_probes = Vec::new();
         self.account_checks.retain(|(rt, rx)| {
             let result = rx.try_recv();
             if matches!(result, Err(mpsc::TryRecvError::Empty)) {
                 return true;
             }
-            if let Some(slot) = self.provider_probes.iter_mut().find(|p| p.runtime == *rt) {
-                match result {
-                    Ok(probe) => *slot = probe,
-                    Err(_) => {
+            match result {
+                Ok(probe) => {
+                    if let Some(slot) = self.provider_probes.iter_mut().find(|p| p.runtime == *rt) {
+                        *slot = probe.clone();
+                    } else {
+                        self.provider_probes.push(probe.clone());
+                    }
+                    completed_probes.push(probe);
+                }
+                Err(_) => {
+                    if let Some(slot) = self.provider_probes.iter_mut().find(|p| p.runtime == *rt) {
                         slot.auth_verified = false;
                         slot.auth_detail = Some("Local account check did not finish.".into());
                     }
@@ -1882,6 +3557,21 @@ impl App {
         });
         if changed {
             self.reuse_verified_account();
+            let saved = (self.agent_profile.runtime, self.agent_profile.connected);
+            for probe in &completed_probes {
+                if let Some(draft) = self.onboarding_draft.as_mut() {
+                    if probe.runtime == draft.runtime {
+                        if !probe.live_models.is_empty()
+                            && !probe.live_models.iter().any(|(id, _)| id == &draft.model_or_profile)
+                        {
+                            draft.model_or_profile = probe.live_models[0].0.clone();
+                        }
+                        if draft.runtime == saved.0 {
+                            draft.connected = saved.1;
+                        }
+                    }
+                }
+            }
         }
         if let Some(rx) = &self.agent_rx {
             while let Ok(ev) = rx.try_recv() {
@@ -1980,14 +3670,43 @@ impl App {
                             }
                         }
                         self.agent_streaming_active = false;
+                        // The turn is over for its owner: a request sent from now on does not
+                        // "stop" it, even while its thread is still putting the process away.
+                        self.turn_live = None;
                         self.persist_agent_session();
                     }
                     BridgeEvent::ToolStarted { name, detail, .. } => {
+                        // What the runtime set out to do on this computer, outside the Studio
+                        // tools: a command, a file change, a tool of its own. Whether it went
+                        // through is in the entries that follow (a host decision, the end).
+                        let (policy, runtime, yolo) = self.turn_started_under.unwrap_or((
+                            self.agent_profile.policy,
+                            self.agent_profile.runtime,
+                            self.agent_profile
+                                .yolo_runtimes
+                                .contains(&self.agent_profile.runtime),
+                        ));
+                        self.audit_turn_event(
+                            &name,
+                            &format!("requested ({}): {detail}", turn_sandbox_label(runtime, policy, yolo)),
+                        );
                         self.agent_feed.push(AgentFeedItem::Tool {
                             name,
                             detail,
                             warn: false,
                         });
+                    }
+                    BridgeEvent::ToolCompleted { name, detail, .. } => {
+                        self.audit_turn_event(&name, &format!("ended: {detail}"));
+                    }
+                    BridgeEvent::ApprovalRequested { tool, title, args_summary, .. } => {
+                        // The runtime asked the host for leave; the host answered by policy.
+                        let answer = if title.contains("(accept)") {
+                            "accepted by host"
+                        } else {
+                            "declined by host"
+                        };
+                        self.audit_turn_event("approval", &format!("{answer}: {tool} {args_summary}"));
                     }
                     BridgeEvent::Notice(text) => {
                         self.agent_streaming_active = false;
@@ -2008,8 +3727,13 @@ impl App {
             }
             pending.remaining_secs = rem;
             if rem == 0 {
+                let timed_out = pending.request_id.clone();
                 self.pending_approval = None;
                 self.approval_started = None;
+                if let Some(disp) = &self.security_dispatcher {
+                    disp.decide_approval(&timed_out, false);
+                }
+                self.set_approval_status(&timed_out, "Timed out (denied)");
                 self.agent_feed.push(AgentFeedItem::Assistant {
                     speaker: "Studio Agent".into(),
                     text: "Approval timed out (default deny enforced by AISLE Studio host).".into(),
@@ -2017,6 +3741,71 @@ impl App {
             }
         }
         changed
+    }
+
+    /// Keeps every header button on screen. The workflow tabs sit in the middle of the window
+    /// while both sides have room for what they hold. When they do not (a narrow window, or one
+    /// more button such as Stop All during a run) the centring goes first, then the brand
+    /// shortens, then it leaves; the buttons stay. Works from the sizes of the last frame drawn,
+    /// so a button that has just appeared is taken into account one frame later.
+    fn sync_header_fit(&mut self, cx: &mut Cx) {
+        let left = self.ui.widget(cx, ids!(header_left)).area().rect(cx);
+        let tabs_w = self.ui.widget(cx, ids!(tabs)).area().rect(cx).size.x;
+        if tabs_w <= 0.0 || left.size.x <= 0.0 {
+            return; // nothing drawn yet
+        }
+        let brand = self.ui.widget(cx, ids!(brand)).area().rect(cx);
+        if self.header_fit <= 1 && brand.size.x > 0.0 {
+            self.brand_full_w = self.brand_full_w.max(brand.size.x);
+            self.header_lead = (brand.pos.x - left.pos.x).max(0.0);
+        }
+        let busy = self.backend.aisle().is_some_and(|w| w.busy()) || self.agent_turn_in_flight();
+        let shown = [
+            (ids!(shell_stop_all), busy),
+            (ids!(agent_setup_btn), !self.replay),
+            (ids!(agent_toggle_btn), !self.replay && self.window_width >= 940.0),
+            (ids!(back), self.replay),
+            (ids!(lang_toggle), true),
+            (ids!(theme_toggle), true),
+        ];
+        let mut right_w = 0.0;
+        let mut count = 0.0;
+        for (id, visible) in shown {
+            if visible {
+                right_w += self.ui.widget(cx, id).area().rect(cx).size.x;
+                count += 1.0;
+            }
+        }
+        right_w += 6.0 * (count - 1.0_f64).max(0.0);
+        // Window width less the header's own padding (14 + 14 from where the left group starts),
+        // the two 4 px gaps around the tabs, and the tabs.
+        let room = self.window_width - left.pos.x - 14.0 - 8.0 - tabs_w;
+        let full = self.header_lead + self.brand_full_w;
+        let short = self.header_lead + self.brand_full_w * 0.5;
+        let fit = if room >= 2.0 * full.max(right_w) {
+            0
+        } else if room >= full + right_w {
+            1
+        } else if room >= short + right_w {
+            2
+        } else {
+            3
+        };
+        if fit == self.header_fit {
+            return;
+        }
+        self.header_fit = fit;
+        let mut group = self.ui.widget(cx, ids!(header_left));
+        if fit == 0 {
+            script_apply_eval!(cx, group, {width: mod.turtle.Fill});
+        } else {
+            script_apply_eval!(cx, group, {width: mod.turtle.Fit});
+        }
+        self.ui
+            .label(cx, ids!(brand))
+            .set_text(cx, if fit >= 2 { "AISLE" } else { "AISLE Studio" });
+        self.ui.widget(cx, ids!(brand)).set_visible(cx, fit < 3);
+        self.ui.redraw(cx);
     }
 
     fn sync_agent_and_overlays(&mut self, cx: &mut Cx) {
@@ -2029,10 +3818,14 @@ impl App {
         self.ui
             .widget(cx, ids!(agent_setup_btn))
             .set_visible(cx, !self.replay);
-        let setup_label = if wide_header {
-            i18n::text(self.language, "⚙ Agent setup")
-        } else {
-            "⚙".to_owned()
+        // Under Full access the button that leads to the policy says so: unlike the status
+        // bar it is on every page (the Scene editor hides the status bar).
+        let full_access = self.agent_profile.policy == AgentPolicy::FullAccess;
+        let setup_label = match (full_access, wide_header) {
+            (true, true) => format!("⚠ {}", i18n::text(self.language, "Full access")),
+            (true, false) => "⚠".to_owned(),
+            (false, true) => i18n::text(self.language, "⚙ Agent setup"),
+            (false, false) => "⚙".to_owned(),
         };
         self.ui.button(cx, ids!(agent_setup_btn)).set_text(cx, &setup_label);
         frame::sync_nav_button(cx, &self.ui.widget(cx, ids!(agent_setup_btn)), self.onboarding_open, light);
@@ -2046,6 +3839,7 @@ impl App {
         self.ui
             .widget(cx, ids!(agent_toggle_btn))
             .set_visible(cx, !self.replay && self.window_width >= 940.0);
+        self.sync_header_fit(cx);
         let mut toggle_w = self.ui.widget(cx, ids!(agent_toggle_btn));
         let on_f = if open { 1.0 } else { 0.0 };
         script_apply_eval!(cx, toggle_w, {
@@ -2057,15 +3851,14 @@ impl App {
             .widget(cx, ids!(agent_onboarding_slot))
             .set_visible(cx, self.onboarding_open && !self.replay);
         if self.onboarding_open && !self.replay {
+            let can_save = self.setup_can_save();
             self.ui.agent_onboarding_pane(cx, ids!(agent_onboarding)).sync_profile(
                 cx,
-                &self.agent_profile,
+                self.onboarding_draft.as_ref().unwrap_or(&self.agent_profile),
                 &self.provider_probes,
                 self.onboarding_advanced,
-                self.pending_yolo.as_ref(),
+                can_save,
             );
-        } else {
-            self.pending_yolo = None;
         }
 
         // Responsive layout: on narrow windows (< 1180px), automatically dock the Studio Agent
@@ -2110,37 +3903,37 @@ impl App {
             } else {
                 i18n::text(self.language, "Offline · Setup")
             };
+            // The same selection a message sent now would carry to the agent. It comes right after
+            // the page: the side dock cuts this line off after some thirty characters.
+            let subject = self.agent_focus(cx).subject.map(|s| format!(" · {s}")).unwrap_or_default();
             let context_text = format!(
-                "{}: {} · {}",
+                "{}: {}{} · {}",
                 i18n::text(self.language, "Context"),
                 stage_name,
+                subject,
                 robot_name
             );
-            let policy_text = match self.agent_profile.policy {
-                AgentPolicy::PreviewFirst => i18n::text(self.language, "Safe preview"),
-                AgentPolicy::AutoApplyWithUndo => i18n::text(self.language, "Auto + Undo"),
-                AgentPolicy::ReadOnlyAdvisor => i18n::text(self.language, "Read-only"),
-            };
+            let policy_text = self.policy_label(self.agent_profile.policy);
             let (q1, q2) = match page_id {
                 "aisle_robot" => (
-                    i18n::text(self.language, "Highlight shoulder"),
-                    i18n::text(self.language, "Reference task"),
+                    i18n::text(self.language, "Inspect URDF joints"),
+                    i18n::text(self.language, "Check robot setup"),
                 ),
                 "aisle_scene" => (
-                    i18n::text(self.language, "Build living room"),
-                    i18n::text(self.language, "Reference task"),
+                    i18n::text(self.language, "Describe a workspace"),
+                    i18n::text(self.language, "Validate layout"),
                 ),
                 "aisle_task" => (
-                    i18n::text(self.language, "Reference task"),
-                    i18n::text(self.language, "Start simulation"),
+                    i18n::text(self.language, "Define a task"),
+                    i18n::text(self.language, "Prepare controller"),
                 ),
                 "aisle_run" => (
                     i18n::text(self.language, "Start simulation"),
-                    i18n::text(self.language, "Reference task"),
+                    i18n::text(self.language, "Check readiness"),
                 ),
                 _ => (
-                    i18n::text(self.language, "Diagnose trial"),
-                    i18n::text(self.language, "Hardware preflight"),
+                    i18n::text(self.language, "Diagnose last trial"),
+                    i18n::text(self.language, "Summarize results"),
                 ),
             };
             self.ui.agent_pane(cx, ids!(agent_pane)).sync_state(
@@ -2170,6 +3963,13 @@ impl App {
                 i18n::text(self.language, "External MCP active")
             ));
         }
+        if self.agent_profile.policy == AgentPolicy::FullAccess {
+            // Always on screen while the agent may act without asking.
+            agent_status.push_str(&format!(
+                "  ·  ⚠ {}",
+                i18n::text(self.language, "Agent has full access")
+            ));
+        }
         self.ui.label(cx, ids!(shell_agent_dot)).set_text(cx, &agent_status);
 
         self.ui
@@ -2181,6 +3981,18 @@ impl App {
     }
 
     fn sync(&mut self, cx: &mut Cx) {
+        // The task form queues its video-trace setting for the workbench. Hand it over on every
+        // sync, so it cannot wait behind input that never reaches the Task page's own action
+        // handler (Save, Delete, Use this task, Cmd+S, the Cmd+1…5 tab shortcuts) and then undo
+        // a newer choice made on the Run inspector.
+        if let Some((on, fps)) = self
+            .ui
+            .task_binding(cx, ids!(aisle_task.project_task))
+            .take_video_sync()
+        {
+            self.backend.dispatch(Intent::Aisle(AisleAction::SetRecordVideo(on)));
+            self.backend.dispatch(Intent::Aisle(AisleAction::SetRecordVideoFps(fps)));
+        }
         self.ui
             .widget(cx, ids!(pages))
             .set_visible(cx, !self.replay && !self.onboarding_open);
@@ -2227,7 +4039,13 @@ impl App {
                     .as_ref()
                     .and_then(|(s, _)| s.split(" · ").next())
                     .map(str::to_owned)
-                    .unwrap_or_else(|| i18n::text(self.language, "Default room"));
+                    .or_else(|| {
+                        self.control_bus.as_ref().and_then(|b| {
+                            let name = b.scene.lock().unwrap_or_else(|e| e.into_inner()).scene().name.clone();
+                            (!name.trim().is_empty() && name != "Untitled room").then_some(name)
+                        })
+                    })
+                    .unwrap_or_else(|| i18n::text(self.language, "Active workspace"));
                 let ctrl_ctx = if w.prepared.is_some() {
                     i18n::text(self.language, "Controller ready")
                 } else {
@@ -2250,6 +4068,9 @@ impl App {
         }
         if self.modeling_layout != modeling {
             self.modeling_layout = modeling;
+            if !modeling {
+                self.agent_in_modeling = false;
+            }
             // On macOS real traffic lights occupy the upper left of the client
             // surface when the modeling header is promoted to fullscreen.
             if matches!(cx.os_type(), OsType::Macos) && !cx.in_makepad_studio() {
@@ -2314,17 +4135,13 @@ impl App {
                     cx,
                     &format!(
                         "○ {}",
-                        i18n::text(self.language, "Built-in reference scene · ready for quick trial")
+                        i18n::text(self.language, "No scene task bound yet — select or create a task in Scene binding")
                     ),
                 );
             }
             self.ui.button(cx, ids!(aisle_task.reference)).set_text(
                 cx,
-                if active.is_some() {
-                    "Use reference"
-                } else {
-                    "Use reference task"
-                },
+                &i18n::text(self.language, "Generate baseline"),
             );
             // Dynamically bind the Stage 3 primary synthesis CTA to the user's connected local
             // coding agent (Codex / Claude Code / Octos) with crisp non-clipping labels!
@@ -2341,16 +4158,16 @@ impl App {
             };
             self.ui.button(cx, ids!(aisle_task.codex)).set_text(cx, &primary_agent_lbl);
             let p_codex: f64 = if codex_primary { 1.0 } else { 0.0 };
-            let p_octos: f64 = if codex_primary { 0.0 } else { 1.0 };
+            let p_ref: f64 = if codex_primary { 0.0 } else { 1.0 };
             let mut codex_btn = self.ui.widget(cx, ids!(aisle_task.codex));
             script_apply_eval!(cx, codex_btn, {
                 draw_bg +: { light: #(light), promote: #(p_codex) }
                 draw_text +: { light: #(light), promote: #(p_codex) }
             });
-            let mut octos_btn = self.ui.widget(cx, ids!(aisle_task.octos));
-            script_apply_eval!(cx, octos_btn, {
-                draw_bg +: { light: #(light), promote: #(p_octos) }
-                draw_text +: { light: #(light), promote: #(p_octos) }
+            let mut ref_btn = self.ui.widget(cx, ids!(aisle_task.reference));
+            script_apply_eval!(cx, ref_btn, {
+                draw_bg +: { light: #(light), promote: #(p_ref) }
+                draw_text +: { light: #(light), promote: #(p_ref) }
             });
             let revise_lbl = if self.agent_profile.connected {
                 match self.agent_profile.runtime {
@@ -2364,9 +4181,6 @@ impl App {
             self.ui
                 .button(cx, ids!(aisle_task.revise_codex))
                 .set_text(cx, &revise_lbl);
-            self.ui
-                .button(cx, ids!(aisle_task.revise_octos))
-                .set_text(cx, &i18n::text(self.language, "Revise · DeepSeek"));
         }
         if self.pages.selected() == Some("aisle_run") {
             if let Some(w) = self.backend.aisle() {
@@ -2383,23 +4197,55 @@ impl App {
                     let scene_name = summary.split(" · ").next().unwrap_or(summary);
                     format!("✓  {} · {}", i18n::text(self.language, "Scene"), scene_name)
                 } else {
+                    let fallback_scene = self
+                        .control_bus
+                        .as_ref()
+                        .and_then(|b| {
+                            let name = b.scene.lock().unwrap_or_else(|e| e.into_inner()).scene().name.clone();
+                            (!name.trim().is_empty() && name != "Untitled room").then_some(name)
+                        })
+                        .unwrap_or_else(|| i18n::text(self.language, "Active workspace"));
                     format!(
                         "○  {} · {}",
                         i18n::text(self.language, "Scene"),
-                        i18n::text(self.language, "Default room (optional)")
+                        fallback_scene
                     )
                 };
-                let task_line = format!(
-                    "→  {} · {}",
-                    i18n::text(self.language, "Task"),
-                    i18n::text(
-                        self.language,
-                        "No controller prepared yet — open Task or run the quick reference task."
+                let controller_matches = w.prepared.is_some()
+                    && w.plan["bound_task_sha256"].as_str() == self.bound_digest.as_deref();
+                let task_line = if controller_matches {
+                    let joint = w.plan["joint"].as_str().unwrap_or("left_j2_pitch");
+                    let delta = w.plan["delta_rad"].as_f64().unwrap_or(0.0);
+                    format!(
+                        "✓  {} · {} ({joint} {delta:+.3} rad)",
+                        i18n::text(self.language, "Task"),
+                        i18n::text(self.language, "Ready to run"),
                     )
-                );
+                } else if w.prepared.is_some() {
+                    format!(
+                        "⚠  {} · {}",
+                        i18n::text(self.language, "Task"),
+                        i18n::text(
+                            self.language,
+                            "Scene binding changed — prepare a matching controller before opening Run."
+                        ),
+                    )
+                } else {
+                    format!(
+                        "→  {} · {}",
+                        i18n::text(self.language, "Task"),
+                        i18n::text(
+                            self.language,
+                            "No controller prepared yet — open Task to define and prepare a controller."
+                        )
+                    )
+                };
                 self.ui.label(cx, ids!(aisle_run.ready_robot)).set_text(cx, &robot_line);
                 self.ui.label(cx, ids!(aisle_run.ready_scene)).set_text(cx, &scene_line);
                 self.ui.label(cx, ids!(aisle_run.ready_task)).set_text(cx, &task_line);
+                if w.prepared.is_some() && !controller_matches {
+                    frame::set_button_enabled(cx, &self.ui.widget(cx, ids!(aisle_run.start_run)), false);
+                }
             }
         }
         self.sync_agent_and_overlays(cx);
@@ -2428,7 +4274,8 @@ impl App {
                         "agent_model":self.agent_profile.model_or_profile,
                         "agent_feed_len":self.agent_feed.len(),
                         "agent_last":last_agent,
-                        "aisle_loop_stage":self.aisle_loop_stage}),
+                        "aisle_loop_stage":self.aisle_loop_stage,
+                        "nexus_env":self.build_nexus_env_json()}),
                     &[
                         "tabs.plugin_tab_aisle_robot",
                         "aisle_robot.next_scene",
@@ -2451,7 +4298,6 @@ impl App {
                         "aisle_robot.device_endpoint",
                         "aisle_robot.inspector",
                         "aisle_scene.conditions_mode",
-                        "aisle_scene.room_mode",
                         "aisle_scene.next_task",
                         "aisle_run.check_robot",
                         "aisle_run.check_scene",
@@ -2476,18 +4322,20 @@ impl App {
                         "aisle_task.skill_contract",
                         "aisle_task.skill_status",
                         "aisle_task.skill_applied",
+                        "aisle_task.project_task.task_library",
+                        "aisle_task.project_task.new_task",
+                        "aisle_task.project_task.save_task",
+                        "aisle_task.project_task.save_task_as",
+                        "aisle_task.project_task.delete_task",
                         "aisle_task.project_task.library",
                         "aisle_task.project_task.reload_library",
                         "aisle_task.project_task.earlier_scene",
                         "aisle_task.project_task.later_scene",
                         "aisle_task.project_task.scene_label",
+                        "aisle_task.project_task.task_name",
                         "aisle_task.project_task.bound_instruction",
+                        "aisle_task.project_task.bound_criteria",
                         "aisle_task.project_task.binding_inspector",
-                        "aisle_task.project_task.g1_joint",
-                        "aisle_task.project_task.g1_delta",
-                        "aisle_task.project_task.g1_mass",
-                        "aisle_task.project_task.g1_speed",
-                        "aisle_task.project_task.g1_offset",
                         "aisle_task.project_task.pickup",
                         "aisle_task.project_task.placement",
                         "aisle_task.project_task.selection",
@@ -2496,18 +4344,15 @@ impl App {
                         "aisle_task.project_task.open_scene_btn",
                         "aisle_task.project_task.activate",
                         "aisle_task.project_task.continue_controller",
-                        "aisle_task.project_task.clear",
                         "aisle_task.instruction",
                         "aisle_task.onboard",
                         "aisle_task.codex",
-                        "aisle_task.octos",
                         "aisle_task.reference",
-                        "aisle_task.revise",
-                        "aisle_task.turned_stance",
                         "aisle_task.revise_codex",
                         "aisle_task.detail",
                         "aisle_run.start_run",
                         "aisle_run.stop_run",
+                        "aisle_run.open_evidence",
                         "aisle_run.experiment_mode",
                         "aisle_run.experiment_pane.exp_configs",
                         "aisle_run.experiment_pane.exp_load",
@@ -2563,8 +4408,6 @@ impl App {
                         "aisle_run.experiment_pane.exp_rule_info",
                         "aisle_run.experiment_pane.exp_rule_toggle",
                         "aisle_robot.inspect",
-                        "aisle_robot.standard",
-                        "aisle_robot.compliant",
                         "aisle_scene.asset_mode",
                         "aisle_scene.composer_mode",
                         "aisle_scene.composer.library",
@@ -2572,6 +4415,7 @@ impl App {
                         "aisle_scene.composer.new_scene",
                         "aisle_scene.composer.scene_name",
                         "aisle_scene.composer.save",
+                        "aisle_scene.composer.save_scene_btn",
                         "aisle_scene.composer.save_as",
                         "aisle_scene.composer.header",
                         "aisle_scene.composer.doc_name",
@@ -2821,6 +4665,7 @@ impl App {
                         "aisle_scene.project_survey.apply_length",
                         "aisle_scene.project_survey.clear_marks",
                         "aisle_scene.project_survey.save_asset",
+                        "aisle_scene.project_survey.save_asset_as",
                         "aisle_scene.project_survey.asset_version",
                         "aisle_scene.project_survey.mark_hint",
                         "aisle_scene.project_survey.measured_values",
@@ -2830,7 +4675,6 @@ impl App {
                         "aisle_scene.project_survey.suggest_scale",
                         "aisle_scene.project_survey.suggest_axis",
                         "aisle_scene.project_survey.suggest_codex",
-                        "aisle_scene.project_survey.suggest_octos",
                         "aisle_scene.project_survey.suggest_groups",
                         "aisle_scene.project_survey.suggest_source",
                         "aisle_scene.project_survey.suggest_photo",
@@ -2985,15 +4829,13 @@ impl App {
                         "aisle_run.ready_robot",
                         "aisle_run.ready_scene",
                         "aisle_run.ready_task",
-                        "aisle_run.quick_ref_run",
                         "aisle_run.review_robot_empty",
                         "aisle_run.review_scene_empty",
-                        "aisle_evidence.quick_ref_ev",
                         "aisle_robot.robot_choice",
-                        "aisle_robot.skip_to_task",
                         "aisle_robot.joint_slider",
                         "aisle_robot.joint_pose_val",
                         "aisle_robot.joint_reset",
+                        "aisle_scene.composer.delete_scene",
                         "aisle_scene.composer.empty_starter",
                         "aisle_scene.composer.starter_agent",
                         "aisle_scene.composer.starter_cube",
@@ -3069,6 +4911,11 @@ impl MatchEvent for App {
         i18n::set_language(self.language);
         frame::set_light_mode(if self.dark { 0.0 } else { 1.0 });
         dorobot_studio_core::sync_appearance(cx, !self.dark);
+        let startup_survey = dorobot_studio_core::survey::Survey::new(
+            dorobot_studio_core::runtime::user_data().join("aisle/survey"),
+        );
+        let _ = startup_survey.ensure_default_scenes();
+        let _ = startup_survey.ensure_default_tasks();
         if let Some(page) = self.backend.aisle().and_then(|w| w.last_page()) {
             let _ = self.pages.select(&page);
         }
@@ -3086,7 +4933,8 @@ impl MatchEvent for App {
         if self.account_preference == AccountPreference::FirstVerified
             && std::env::var_os("DOROBOT_UX_REPORT").is_none()
         {
-            self.onboarding_open = true;
+            self.agent_profile.connected = false;
+            self.set_onboarding_open(true);
         }
         self.spawn_native_qualification(RuntimeKind::ALL.to_vec());
         self.init_control_bus();
@@ -3101,8 +4949,10 @@ impl MatchEvent for App {
             return;
         }
         self.backend.poll();
+        self.apply_agent_focus(cx);
         let agent_changed = self.poll_agent_bridge();
         self.execute_native_agent_actions(cx);
+        self.persist_agent_session_if_changed();
         let bus_changed = self.drain_control_bus(cx) || agent_changed;
         let now = std::time::Instant::now();
         if let Some(previous) = self.last_tick.replace(now) {
@@ -3133,12 +4983,7 @@ impl MatchEvent for App {
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         if self.ui.button(cx, ids!(shell_stop_all)).clicked(actions) {
-            self.agent_rx = None;
-            self.pending_approval = None;
-            self.approval_started = None;
-            if let Some(disp) = &self.security_dispatcher {
-                disp.stop_all();
-            }
+            self.stop_agent_work();
             if let Some(bus) = &self.control_bus {
                 bus.run.lock().unwrap_or_else(|e| e.into_inner()).stop_all_runs();
                 self.last_stop_counter = bus
@@ -3152,13 +4997,13 @@ impl MatchEvent for App {
             return;
         }
         if self.ui.button(cx, ids!(agent_setup_btn)).clicked(actions) {
-            self.onboarding_open = !self.onboarding_open;
+            self.set_onboarding_open(!self.onboarding_open);
             if self.onboarding_open {
                 let any_verified = self.provider_probes.iter().any(|p| p.auth_verified);
                 if !any_verified {
                     self.spawn_native_qualification(RuntimeKind::ALL.to_vec());
                 } else {
-                    let rt = self.agent_profile.runtime;
+                    let rt = self.setup_profile().runtime;
                     if !self.provider_probes.iter().any(|p| p.runtime == rt && p.auth_verified) {
                         self.spawn_native_qualification(vec![rt]);
                     }
@@ -3169,75 +5014,18 @@ impl MatchEvent for App {
         }
         if self.ui.button(cx, ids!(agent_toggle_btn)).clicked(actions) {
             let currently_open = self.agent_visible();
-            self.onboarding_open = false;
-            self.agent_open_override = Some(!currently_open);
+            self.set_agent_open(cx, !currently_open, false);
             self.sync(cx);
             return;
         }
         match self.ui.approval_modal(cx, ids!(approval_modal)).action(actions) {
             ApprovalModalAction::Deny => {
-                if let Some(pending) = self.pending_approval.take() {
-                    if let Some(disp) = &self.security_dispatcher {
-                        disp.approval_gate
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .decide(&pending.request_id, false);
-                    }
-                }
-                self.approval_started = None;
-                let denied_txt = i18n::text(self.language, "Denied by operator");
-                for item in self.agent_feed.iter_mut().rev() {
-                    if let AgentFeedItem::Approval { status, .. } = item {
-                        *status = denied_txt.clone();
-                        break;
-                    }
-                }
-                self.agent_feed.push(AgentFeedItem::Assistant {
-                    speaker: "Studio Agent".into(),
-                    text: "Denied by operator (host security boundary enforced & logged).".into(),
-                });
-                self.persist_agent_session();
+                self.deny_pending_approval();
                 self.sync(cx);
                 return;
             }
             ApprovalModalAction::ApproveOnce => {
-                let approved = self.pending_approval.take();
-                self.approval_started = None;
-                let approved_txt = i18n::text(self.language, "Approved once");
-                for item in self.agent_feed.iter_mut().rev() {
-                    if let AgentFeedItem::Approval { status, .. } = item {
-                        *status = approved_txt.clone();
-                        break;
-                    }
-                }
-                let mut tool_name = "robot.run_hardware_preflight".to_string();
-                if let Some(pending) = approved {
-                    if let Some(disp) = self.security_dispatcher.clone() {
-                        let gate_entry = {
-                            let mut gate = disp.approval_gate.lock().unwrap_or_else(|e| e.into_inner());
-                            gate.decide(&pending.request_id, true);
-                            gate.get(&pending.request_id)
-                        };
-                        if let Some(entry) = gate_entry {
-                            tool_name = entry.tool.clone();
-                            let _ = disp.dispatch_tool(
-                                &entry.tool,
-                                &entry.args,
-                                None,
-                                Some(&pending.request_id),
-                            );
-                        }
-                    }
-                }
-                self.agent_feed.push(AgentFeedItem::Tool {
-                    name: format!("{tool_name}()"),
-                    detail: "approved once · host verified".into(),
-                    warn: false,
-                });
-                if tool_name == "robot.run_hardware_preflight" {
-                    self.backend.dispatch(Intent::Aisle(AisleAction::DevicePreflight(None)));
-                }
-                self.persist_agent_session();
+                self.approve_pending_approval();
                 self.sync(cx);
                 return;
             }
@@ -3245,59 +5033,92 @@ impl MatchEvent for App {
         }
         match self.ui.agent_onboarding_pane(cx, ids!(agent_onboarding)).action(actions) {
             OnboardingAction::Back | OnboardingAction::Cancel => {
-                self.onboarding_open = false;
+                // Leaving without Save drops every edit made on the page.
+                self.set_onboarding_open(false);
                 self.sync(cx);
                 return;
             }
             OnboardingAction::SelectRuntime(rt) => {
-                self.account_preference = AccountPreference::Selected;
-                self.agent_profile.runtime = rt;
                 let models = agent_onboarding::runtime_models(rt, &self.provider_probes);
+                // The page shows the runtime chosen: it is connected only if that is the one the
+                // operator connected. Another runtime has to be connected with its own button.
+                let connected = rt == self.agent_profile.runtime && self.agent_profile.connected;
+                let draft = self.setup_profile_mut();
+                draft.runtime = rt;
+                draft.connected = connected;
                 if let Some((first_id, _)) = models.first() {
-                    self.agent_profile.model_or_profile = first_id.clone();
+                    draft.model_or_profile = first_id.clone();
                 }
-                self.agent_profile.reasoning_effort = "medium".into();
-                self.reuse_verified_account();
+                draft.reasoning_effort = "medium".into();
                 self.sync(cx);
                 return;
             }
             OnboardingAction::SelectModel(model) => {
-                self.agent_profile.model_or_profile = model;
+                self.setup_profile_mut().model_or_profile = model;
                 self.sync(cx);
                 return;
             }
             OnboardingAction::SelectEffort(effort) => {
-                self.agent_profile.reasoning_effort = effort;
+                self.setup_profile_mut().reasoning_effort = effort;
                 self.sync(cx);
                 return;
             }
             OnboardingAction::SelectPolicy(policy) => {
-                self.agent_profile.policy = policy;
+                // A choice only: it is enforced, shown in the agent panel and stored on Save.
+                self.setup_profile_mut().policy = policy;
                 self.sync(cx);
                 return;
             }
             OnboardingAction::SelectYolo(enabled) => {
-                let selected = self.pending_yolo
-                    .get_or_insert_with(|| self.agent_profile.yolo_runtimes.clone());
+                let draft = self.setup_profile_mut();
+                let rt = draft.runtime;
                 if enabled {
-                    selected.insert(self.agent_profile.runtime);
+                    draft.yolo_runtimes.insert(rt);
                 } else {
-                    selected.remove(&self.agent_profile.runtime);
+                    draft.yolo_runtimes.remove(&rt);
                 }
                 self.sync(cx);
                 return;
             }
             OnboardingAction::ConnectLocal => {
-                let rt = self.agent_profile.runtime;
+                let rt = self.setup_profile().runtime;
                 self.account_preference = AccountPreference::Selected;
-                if self.account_checks.iter().any(|(pending, _)| *pending == rt) { return; }
+                if self.account_checks.iter().any(|(pending, _)| *pending == rt) {
+                    return;
+                }
                 let verified = self
                     .provider_probes
                     .iter()
                     .any(|p| p.runtime == rt && p.auth_verified);
                 if verified {
+                    // Connecting is an action on the account shown, not an edit: it takes the
+                    // runtime, model and effort on the page; the policy still waits for Save.
+                    let shown = self.setup_profile().clone();
+                    self.setup_profile_mut().connected = true;
+                    if self.agent_profile.runtime != shown.runtime {
+                        self.stop_agent_turn("the safety policy or the agent changed");
+                        if self.agent_profile.policy == AgentPolicy::FullAccess {
+                            // Full access was saved for the other agent. For this one it has to
+                            // be chosen and saved again: Connect never puts it in force.
+                            self.agent_profile.policy = AgentPolicy::default();
+                            if let Some(disp) = &self.security_dispatcher {
+                                disp.audit_operator_event(
+                                    "operator.set_policy",
+                                    "policy_changed:FullAccess->PreviewFirst (another agent was connected)",
+                                );
+                            }
+                            self.agent_feed.push(AgentFeedItem::Tool {
+                                name: "Safety policy".into(),
+                                detail: "Full access was switched off because another agent was connected. Choose it again and save to use it with this agent.".into(),
+                                warn: true,
+                            });
+                        }
+                    }
+                    self.agent_profile.runtime = shown.runtime;
+                    self.agent_profile.model_or_profile = shown.model_or_profile;
+                    self.agent_profile.reasoning_effort = shown.reasoning_effort;
                     self.agent_profile.connected = true;
-                    save_agent_profile(&self.agent_profile);
+                    self.store_agent_profile();
                     self.sync_bus_profile();
                 } else {
                     let cwd = dorobot_studio_core::runtime::root();
@@ -3323,7 +5144,7 @@ impl MatchEvent for App {
                 return;
             }
             OnboardingAction::CheckLocal | OnboardingAction::RefreshModels => {
-                let rt = self.agent_profile.runtime;
+                let rt = self.setup_profile().runtime;
                 self.spawn_native_qualification(vec![rt]);
                 self.sync(cx);
                 return;
@@ -3335,22 +5156,69 @@ impl MatchEvent for App {
             }
             OnboardingAction::DisconnectLocal => {
                 self.account_preference = AccountPreference::Disconnected;
+                self.setup_profile_mut().connected = false;
                 self.agent_profile.connected = false;
-                save_agent_profile(&self.agent_profile);
+                self.stop_agent_turn("the agent was disconnected");
+                self.store_agent_profile();
                 self.sync(cx);
                 return;
             }
             OnboardingAction::WorkspaceChanged(ws) => {
-                self.agent_profile.custom_workspace = (!ws.trim().is_empty()).then_some(ws);
+                self.setup_profile_mut().custom_workspace = (!ws.trim().is_empty()).then_some(ws);
+                self.sync(cx);
                 return;
             }
             OnboardingAction::Save => {
-                if let Some(selected) = self.pending_yolo.take() {
-                    self.agent_profile.yolo_runtimes = selected;
+                if !self.setup_can_save() {
+                    return;
                 }
-                save_agent_profile(&self.agent_profile);
+                let before = self.agent_profile.policy;
+                let runtime_before = self.agent_profile.runtime;
+                let yolo_before = self.agent_profile.yolo_runtimes.clone();
+                if let Some(draft) = self.onboarding_draft.take() {
+                    self.agent_profile = draft;
+                }
+                if self.agent_profile.connected {
+                    self.account_preference = AccountPreference::Selected;
+                }
+                let after = self.agent_profile.policy;
+                let yolo_changed = self.agent_profile.yolo_runtimes != yolo_before;
+                if after != before || self.agent_profile.runtime != runtime_before || yolo_changed {
+                    // A turn keeps the sandbox it was started with, so it does not outlive the
+                    // policy, permissions, or agent it was started under.
+                    self.stop_agent_turn("the safety policy or the agent changed");
+                }
+                self.store_agent_profile();
+                // In force at once, for the in-app agent and for tool clients alike.
                 self.sync_bus_profile();
-                self.onboarding_open = false;
+                if yolo_changed {
+                    let rt = self.agent_profile.runtime;
+                    let enabled = self.agent_profile.yolo_runtimes.contains(&rt);
+                    if let Some(disp) = &self.security_dispatcher {
+                        disp.audit_operator_event(
+                            "operator.set_runtime_permissions",
+                            &format!(
+                                "{}:{}",
+                                rt.default_binary(),
+                                if enabled { "yolo" } else { "standard" }
+                            ),
+                        );
+                    }
+                }
+                if after != before {
+                    if let Some(disp) = &self.security_dispatcher {
+                        disp.audit_operator_event(
+                            "operator.set_policy",
+                            &format!("policy_changed:{before:?}->{after:?}"),
+                        );
+                    }
+                    self.agent_feed.push(AgentFeedItem::Tool {
+                        name: i18n::text(self.language, "Safety policy"),
+                        detail: self.policy_label(after),
+                        warn: after == AgentPolicy::FullAccess,
+                    });
+                }
+                self.set_onboarding_open(false);
                 self.agent_open_override = Some(true);
                 self.sync(cx);
                 return;
@@ -3370,7 +5238,7 @@ impl MatchEvent for App {
                 return;
             }
             AgentPaneAction::OpenSetup => {
-                self.onboarding_open = true;
+                self.set_onboarding_open(true);
                 let rt = self.agent_profile.runtime;
                 if !self.provider_probes.iter().any(|p| p.runtime == rt && p.auth_verified) {
                     self.spawn_native_qualification(vec![rt]);
@@ -3379,7 +5247,7 @@ impl MatchEvent for App {
                 return;
             }
             AgentPaneAction::Close => {
-                self.agent_open_override = Some(false);
+                self.set_agent_open(cx, false, false);
                 self.sync(cx);
                 return;
             }
@@ -3414,29 +5282,52 @@ impl MatchEvent for App {
                 self.sync(cx);
                 return;
             }
-            AgentPaneAction::ReviewApproval => {
-                if self.pending_approval.is_none() {
-                    self.trigger_hardware_approval();
-                }
+            AgentPaneAction::ReviewApproval(feed_index) => {
+                self.review_approval(feed_index);
                 self.sync(cx);
                 return;
             }
             AgentPaneAction::None => {}
         }
-        if self.ui.button(cx, ids!(aisle_scene.composer.starter_agent)).clicked(actions) {
-            self.submit_agent_prompt(
-                cx,
-                "Build a living room with a coffee table in front of Nano, two chairs beside it, and 3 graspable cubes within reach.".into(),
-            );
+        if self.ui.button(cx, ids!(aisle_scene.composer.starter_agent)).clicked(actions)
+            || self.ui.button(cx, ids!(aisle_scene.composer.ai_drawer_btn)).clicked(actions)
+        {
+            // Also in fullscreen modeling, where the panel is otherwise kept out of the way.
+            self.set_agent_open(cx, true, true);
             self.sync(cx);
+            self.apply_agent_focus(cx);
             return;
         }
         if self.ui.button(cx, ids!(aisle_evidence.diagnose_ev)).clicked(actions) {
+            let has_trial = self
+                .backend
+                .aisle()
+                .is_some_and(|w| w.evidence["task_success"].is_boolean());
+            if !has_trial {
+                self.agent_open_override = Some(true);
+                self.agent_feed.push(AgentFeedItem::Assistant {
+                    speaker: "Studio Agent".into(),
+                    text: if self.language == Language::Chinese {
+                        "当前还没有已完成的仿真记录，无法诊断。请先在「任务」页准备控制器并在「运行」页执行仿真（或直接让我启动仿真）。".into()
+                    } else {
+                        "No completed simulation trial to diagnose yet. Prepare a controller in Task and run Nexus 3D first (or ask me to start simulation).".into()
+                    },
+                });
+                self.sync(cx);
+                return;
+            }
             let failed = self
                 .backend
                 .aisle()
                 .is_some_and(|w| w.evidence["task_success"].as_bool() == Some(false));
-            let prompt = if failed {
+            let has_obstacle_contact = self.backend.aisle().is_some_and(|w| {
+                w.evidence["environment_contacts"]
+                    .as_object()
+                    .is_some_and(|m| !m.is_empty())
+            });
+            let prompt = if failed && has_obstacle_contact {
+                "Diagnose the obstacle contact failure from last_run contacts and nexus_env, reposition the colliding obstacle safely out of the robot's path using move_object, and re-run using start_simulation."
+            } else if failed {
                 "Diagnose why the last trial failed from its telemetry (check kp, kd, fixture, tracking error) and repair & re-run the controller using repair_and_rerun so it passes."
             } else {
                 "Diagnose the last trial telemetry and suggest any controller or scene improvements."
@@ -3487,25 +5378,8 @@ impl MatchEvent for App {
         } else if self.ui.button(cx, ids!(aisle_run.check_robot)).clicked(actions)
             || self.ui.button(cx, ids!(aisle_run.review_robot_empty)).clicked(actions) {
             self.navigate("aisle_robot");
-        } else if self.ui.button(cx, ids!(aisle_run.quick_ref_run)).clicked(actions)
-            || self.ui.button(cx, ids!(aisle_evidence.quick_ref_ev)).clicked(actions) {
-            let task = self
-                .bound_status
-                .as_ref()
-                .map(|(_, instr)| instr.clone())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| AISLE_REFERENCE.to_string());
-            self.backend.dispatch(Intent::Aisle(AisleAction::Prepare {
-                task,
-                planner: AislePlanner::Reference,
-                revise: false,
-            }));
-            self.select_task_view(cx, TaskView::Controller);
-            self.navigate("aisle_run");
         } else if self.ui.button(cx, ids!(aisle_run.prepare_run)).clicked(actions)
-            || self.ui.button(cx, ids!(aisle_scene.next_task)).clicked(actions)
-            || self.ui.button(cx, ids!(aisle_robot.skip_to_task)).clicked(actions)
-            || self.ui.button(cx, ids!(aisle_scene.composer.starter_skip)).clicked(actions) {
+            || self.ui.button(cx, ids!(aisle_scene.next_task)).clicked(actions) {
             self.select_task_view(cx, TaskView::Controller);
             self.navigate("aisle_task");
         } else if self.ui.button(cx, ids!(aisle_task.project_task.continue_controller)).clicked(actions) {
@@ -3544,8 +5418,20 @@ impl MatchEvent for App {
             self.select_task_view(cx, TaskView::Controller);
         } else if self.ui.button(cx, ids!(aisle_task.skill_mode)).clicked(actions) {
             self.select_task_view(cx, TaskView::Skills);
+        } else if self.ui.button(cx, ids!(aisle_task.project_task.activate)).clicked(actions)
+            || self.ui.button(cx, ids!(aisle_task.project_task.save_task)).clicked(actions)
+            || self.ui.button(cx, ids!(aisle_task.project_task.save_task_as)).clicked(actions)
+            || self.ui.button(cx, ids!(aisle_task.project_task.delete_task)).clicked(actions)
+        {
+            self.update_bound_status();
+            self.persist_nexus_environment();
         } else if let Some(page) = self.pages.tab_selection(actions) {
             self.navigate(page.id);
+            if page.id == "aisle_task" && self.task_view == TaskView::Scene {
+                self.ui
+                    .task_binding(cx, ids!(aisle_task.project_task))
+                    .browse(cx, None, self.bound_robot.unwrap_or(Robot::Nano));
+            }
         } else if self.ui.button(cx, ids!(back)).clicked(actions) {
             self.replay = false;
             self.navigate("aisle_evidence");
@@ -3573,10 +5459,15 @@ impl MatchEvent for App {
             if let Some(ep) = play.clicked_episode(cx, actions) {
                 self.backend.dispatch(Intent::SelectEpisode(ep));
             }
-            if let Some(current_ep) = self.backend.playback().selected {
-                if let Some(intent) = play.curation_intent(cx, actions, current_ep) {
-                    self.backend.dispatch(intent);
-                }
+            let current_ep = self.backend.playback().selected;
+            if let Some(intent) = play.curation_intent(cx, actions, current_ep) {
+                self.backend.dispatch(intent);
+            }
+            if let Some(intent) = play.speed_intent(cx, actions, self.backend.playback()) {
+                self.backend.dispatch(intent);
+            }
+            if play.view_mode_clicked(cx, actions) {
+                play.toggle_room_view(cx, self.backend.playback());
             }
         } else {
             let open = ["replay", "previous_change", "current_change"]
@@ -3586,10 +5477,20 @@ impl MatchEvent for App {
                         .button(cx, &[live_id!(aisle_evidence), LiveId::from_str(name)])
                         .clicked(actions)
                 });
+            if open {
+                // Only a click that opens a dataset switches to Replay. The backend stays on
+                // its Play screen after an earlier open, so leave that screen before asking:
+                // the same buttons also start an export, which keeps the operator on Evidence.
+                self.backend.dispatch(Intent::Navigate(Screen::Library));
+            }
             self.pages.handle_actions(cx, actions, &mut self.backend);
             self.replay = open
                 && self.backend.screen() == Screen::Play
                 && self.backend.dataset_id().is_some();
+            if self.replay {
+                // This shell has no second replay window, so the button for one is not offered.
+                self.ui.widget(cx, ids!(page_play.new_window)).set_visible(cx, false);
+            }
         }
         self.sync(cx);
     }
@@ -3639,9 +5540,25 @@ impl AppMain for App {
         }
         if matches!(event, Event::Signal) && self.started {
             let agent_changed = self.poll_agent_bridge();
-            if self.drain_control_bus(cx) || agent_changed {
+            let pending_ready = !self.pending_native_actions.is_empty()
+                && !self.backend.aisle().is_some_and(|w| w.busy())
+                && self.aisle_loop_stage == 0;
+            if self.drain_control_bus(cx) || agent_changed || pending_ready {
                 self.sync(cx);
             }
+        }
+        if self.started && self.pending_approval.is_some() && approval_sheet_owns(event) {
+            // The approval sheet is modal: while it is up, pointer and keyboard input reach the
+            // sheet and nothing behind or around it. Esc is the same as Deny.
+            if matches!(event, Event::KeyDown(key) if key.key_code == KeyCode::Escape) {
+                self.deny_pending_approval();
+                self.sync(cx);
+                return;
+            }
+            self.ui
+                .widget(cx, ids!(approval_modal_slot))
+                .handle_event(cx, event, &mut Scope::empty());
+            return;
         }
         if let Event::KeyDown(key) = event {
             let primary = if cfg!(target_os = "macos") {
@@ -3649,37 +5566,28 @@ impl AppMain for App {
             } else {
                 (key.modifiers.control || key.modifiers.logo) && !(key.modifiers.control && key.modifiers.logo)
             };
-            if key.key_code == KeyCode::Escape && self.pending_approval.is_some() {
-                if let Some(pending) = self.pending_approval.take() {
-                    if let Some(disp) = &self.security_dispatcher {
-                        disp.approval_gate
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .decide(&pending.request_id, false);
-                    }
-                }
-                let denied_txt = i18n::text(self.language, "Denied by operator");
-                for item in self.agent_feed.iter_mut().rev() {
-                    if let AgentFeedItem::Approval { status, .. } = item {
-                        *status = denied_txt.clone();
-                        break;
-                    }
-                }
-                self.approval_started = None;
-                self.sync(cx);
-                return;
-            }
             if (primary && !key.modifiers.shift && !key.modifiers.alt && key.key_code == KeyCode::KeyJ)
                 || key.key_code == KeyCode::F8
             {
                 let open = self.agent_visible();
-                self.onboarding_open = false;
-                self.agent_open_override = Some(!open);
+                self.set_agent_open(cx, !open, false);
                 self.sync(cx);
                 return;
             }
             if primary && key.modifiers.shift && !key.modifiers.alt && key.key_code == KeyCode::KeyL {
                 self.toggle_theme(cx);
+                return;
+            }
+            if self.replay
+                && key.key_code == KeyCode::KeyZ
+                && (key.modifiers.logo || key.modifiers.control)
+                && !key.modifiers.shift
+                && !key.modifiers.alt
+                && !cx.text_input_has_focus()
+            {
+                // Replay tells the operator that Ctrl/Cmd+Z brings an excluded episode back.
+                self.backend.dispatch(Intent::UndoExclude);
+                self.sync(cx);
                 return;
             }
             if primary && !key.modifiers.shift && !key.modifiers.alt {

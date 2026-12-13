@@ -83,6 +83,14 @@ def sensor_settings(sheet, source, model_sha):
             path = source.parent / spec
             spec = json.loads(path.read_text())
             calibration_dir = path.parent
+        if (
+            not isinstance(spec, dict)
+            or "model_sha256" not in spec
+            or not isinstance(spec.get("cameras"), dict)
+        ):
+            raise ValueError(
+                "This is not a camera survey. A camera survey lists model_sha256, source and cameras."
+            )
         if not model_sha or spec["model_sha256"] != model_sha or not spec.get("source"):
             raise ValueError(
                 "Camera calibration needs the matching Nano model hash and source"

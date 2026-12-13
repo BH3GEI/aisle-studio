@@ -268,7 +268,7 @@ script_mod! {
             project_group := SolidView{width:Fit height:Fit flow:Right spacing:4 align:Align{y:0.5} draw_bg.color:#(theme_rgb(0x202227, 0xF6F7F9))
             focus_editor := Tool{text:"Fullscreen" a11y_name:"Toggle fullscreen modeling workspace" draw_bg.color:#(theme_rgb(0x202227, 0xF6F7F9)) draw_text +:{color:#(theme_rgb(0xF5F5F7, 0x1C1C1E)) text_style:mod.widgets.ux.FONT_MEDIUM{font_size:11}}}
             SolidView{width:1 height:18 draw_bg.color:#(theme_rgb(0x363942, 0xD1D1D6))}
-            file_menu := Menu{width:44 labels:["File" "Scene library…" "Save scene" "Save As…" "Import 3D model…" "Room from photo…"]}
+            file_menu := Menu{width:44 labels:["File" "Scene library…" "Open scene file…" "Save scene" "Save As…" "Import 3D model…" "Room from photo…"]}
             Icon{width:16 height:16 icon_walk:Walk{width:14 height:14} draw_icon +:{svg:crate_resource("self:resources/modeling/collection.svg") color:#(theme_rgb(0xD4C19E, 0x9E7E46))}}
             doc_name := Choice{width:220 height:26 padding:Inset{left:8 right:20} draw_text +:{text_style:mod.widgets.ux.FONT_MEDIUM{font_size:10.5} color:#(theme_rgb(0xF5F5F7, 0x1C1C1E))}}
             save := Glyph{width:28 height:26 a11y_name:"Save scene" draw_bg.color:#(theme_rgb(0x202227, 0xF6F7F9)) draw_icon.svg:crate_resource("self:resources/modeling/save.svg")}
@@ -331,9 +331,9 @@ script_mod! {
             draw_label +:{color:#(theme_rgb(0xE5E7EC, 0x1C1C1E)) color_active:#(theme_rgb(0xFFFFFF, 0x0055B8)) color_match:#(theme_rgb(0x64B5FF, 0x007AFF))}
             draw_row +:{color_active:#(theme_rgb(0x19334D, 0xE5F0FF)) color_hover:#(theme_rgb(0x2D313A, 0xF0F4FA))}
             draw_heading.color:#(theme_rgb(0xA8B2C1, 0x5B6270)) draw_meta.color:#(theme_rgb(0x98A0AD, 0x6E7480))}
-        library_bar := Row{padding:Inset{left:8 right:8 top:4 bottom:4} library := Choice{width:210} open_scene := Tool{text:"Open"}
-            new_scene := Tool{text:"New"} scene_name := Field{empty_text:"Scene name"}
-             save_as := Tool{text:"Save As"}}
+        library_bar := Row{padding:Inset{left:8 right:8 top:4 bottom:4} library := Choice{width:185} open_scene := Tool{text:"Open"}
+            open_scene_file := Tool{text:"Open file…"} new_scene := Tool{text:"New"} scene_name := Field{empty_text:"Scene name"}
+            save_scene_btn := Tool{text:"Save"} save_as := Tool{text:"Save As…"} delete_scene := Tool{text:"Delete"}}
 
         room_photo_panel := Panel{visible:false width:Fill height:Fill flow:Down spacing:1 draw_bg.color:#(theme_rgb(0x18191D, 0xF2F2F7))
             Strip{height:40 padding:Inset{left:14 right:14} draw_bg.color:#(theme_rgb(0x202227, 0xF6F7F9))
@@ -415,15 +415,15 @@ script_mod! {
                                 }
                             }
                             Heading{text:"How would you like to start this scene?" draw_text.text_style:mod.widgets.ux.FONT_BOLD{font_size:13.5}}
-                            starter_hint := Caption{max_lines:2 text:"A custom scene is optional for reference tasks, or ask the Studio Agent to build and optimize a room live."}
-                            starter_agent := Primary{width:Fill height:36 text:"✦ Ask Agent to Build & Optimize Room"}
+                            starter_hint := Caption{max_lines:2 text:"Open a default scene from the library, build from photos, or describe a workspace in Studio Agent."}
+                            starter_agent := Primary{width:Fill height:36 text:"✦ Describe Workspace in Agent"}
                             Row{spacing:8
                                 starter_cube := Command{width:Fill height:34 text:"Load Starter Cube"}
                                 starter_photo := Command{width:Fill height:34 text:"Build from Photos"}
                             }
                             Row{spacing:8
                                 starter_dismiss := Command{width:Fill height:34 text:"Start Blank 3D Grid"}
-                                starter_skip := Command{width:Fill height:34 text:"Skip → Built-in Room"}
+                                starter_skip := Command{width:Fill height:34 text:"Open Default Scene"}
                             }
                         }
                     }
@@ -438,7 +438,7 @@ script_mod! {
                             a := AssetSlot{} b := AssetSlot{} c := AssetSlot{} d := AssetSlot{}}}
                 }
                 viewpoint := Caption{visible:false}
-                agent_bar := Row{padding:Inset{left:6 right:6 top:4 bottom:4} proposal_provider := Choice{width:162 labels:["Local commands" "Codex" "DeepSeek via Octos"]} instruction := Field{empty_text:"Describe a room edit"} propose := Tool{text:"Preview"}}
+                agent_bar := Row{visible:false padding:Inset{left:6 right:6 top:4 bottom:4} proposal_provider := Choice{width:162 labels:["Studio Agent"]} instruction := Field{empty_text:"Describe a scene edit"} propose := Tool{text:"Preview"}}
                 reference_row := Row{padding:Inset{left:6 right:6} reference_prompt := Caption{} reference_choices := Choice{width:156} confirm_reference := Tool{text:"Use selection"}}
                 source_label := Caption{padding:Inset{left:6 right:6}}
                 proposal_row := Row{padding:Inset{left:6 right:6 bottom:4} summary := Caption{} apply := Primary{text:"Apply proposal"} cancel := Tool{text:"Discard proposal"}}
@@ -756,6 +756,8 @@ pub struct SceneEditorPane {
     #[rust]
     library_open: bool,
     #[rust]
+    scene_file_path: Option<std::path::PathBuf>,
+    #[rust]
     agent_open: bool,
     #[rust]
     starter_dismissed: bool,
@@ -784,6 +786,12 @@ pub struct SceneEditorPane {
     asset_placement: Option<AssetPlacement>,
     #[rust]
     applied_lang_rev: u64,
+    /// The issue "Inspect issue" showed last, with its place in the issue list.
+    #[rust]
+    inspected_issue: Option<(usize, dorobot_studio_core::survey::scene::validation::Issue)>,
+    /// The status bar shows a refusal (see `reject`).
+    #[rust]
+    feedback_rejected: std::cell::Cell<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -825,26 +833,234 @@ fn project() -> Survey {
 }
 
 impl SceneEditorPane {
-    fn save_scene(&mut self, cx: &mut Cx, save_as: bool) -> Result<(), String> {
+    pub(super) fn sanitize_filename(raw: &str, fallback: &str) -> String {
+        let cleaned: String = raw
+            .trim()
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+                c if c.is_control() => ' ',
+                c => c,
+            })
+            .collect();
+        let trimmed = cleaned.trim().trim_matches('.');
+        if trimmed.is_empty() {
+            fallback.to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
+    pub(super) fn open_save_scene_dialog(&mut self, cx: &mut Cx) {
+        let typed = self.text(cx, ids!(scene_name));
+        let base_name = if !typed.trim().is_empty() {
+            typed
+        } else {
+            self.editor.scene.name.clone()
+        };
+        let stem = Self::sanitize_filename(&base_name, "Untitled room");
+        let filename = if stem.ends_with(".scene.json") || stem.ends_with(".json") {
+            stem
+        } else {
+            format!("{stem}.scene.json")
+        };
+        cx.open_save_file_dialog(
+            dorobot_studio_plugin::makepad_platform::file_dialogs::FileDialog::new()
+                .set_id(modeling::SCENE_SAVE_AS)
+                .set_title("Save scene as".into())
+                .set_filename(filename)
+                .add_filter("AISLE Scene".into(), vec!["json".into()]),
+        );
+    }
+
+    pub(super) fn open_scene_file_dialog(&mut self, cx: &mut Cx) {
+        cx.open_select_file_dialog(
+            dorobot_studio_plugin::makepad_platform::file_dialogs::FileDialog::new()
+                .set_id(modeling::SCENE_OPEN_FILE)
+                .set_title("Open scene file".into())
+                .add_filter("AISLE Scene".into(), vec!["json".into()]),
+        );
+    }
+
+    pub(super) fn save_scene_to_file(
+        &mut self,
+        cx: &mut Cx,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        let store = project();
         let mut scene = self.editor.scene.clone();
-        scene.name = self.text(cx, ids!(scene_name));
-        let snapshot = project()
+        let derived = dorobot_studio_core::survey::scene::scene_name_from_path(path);
+        scene.name = derived.clone();
+
+        // Save into the Survey library as well so Scenes, Tasks, and Run always see it.
+        let same_doc = !scene.id.is_empty()
+            && self
+                .saved
+                .iter()
+                .any(|s| s.id == scene.id && s.name.eq_ignore_ascii_case(&scene.name));
+        let save_as = !same_doc && scene.revision > 0;
+        let existing_id = if save_as { "" } else { scene.id.as_str() };
+        let existing = store.scenes().unwrap_or_default();
+        let name_taken = existing
+            .iter()
+            .any(|s| s.id != existing_id && s.name.eq_ignore_ascii_case(&scene.name));
+        if name_taken {
+            scene.name = store.unique_scene_name(&scene.name);
+        }
+        let snapshot = store
             .save_scene(&scene, save_as)
             .map_err(|e| e.to_string())?;
+        store
+            .export_scene_file(&snapshot, path)
+            .map_err(|e| e.to_string())?;
+        self.scene_file_path = Some(path.to_path_buf());
         self.editor.change(scene);
         self.editor.scene = snapshot.clone();
-        self.baseline = snapshot;
+        self.baseline = snapshot.clone();
         self.refresh(cx)?;
         self.sync(cx);
-        self.note(cx, "Scene revision saved");
+        let msg = if i18n::language() == i18n::Language::Chinese {
+            format!("已保存场景「{}」至 {}", snapshot.name, path.display())
+        } else {
+            format!("Saved scene '{}' to {}", snapshot.name, path.display())
+        };
+        self.note(cx, &msg);
+        Ok(())
+    }
+
+    pub(super) fn open_scene_from_file(
+        &mut self,
+        cx: &mut Cx,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        let store = project();
+        let imported = store
+            .import_scene_file(path)
+            .map_err(|e| e.to_string())?;
+        self.refresh(cx)?;
+        self.open(cx, imported.clone());
+        self.scene_file_path = Some(path.to_path_buf());
+        let msg = if i18n::language() == i18n::Language::Chinese {
+            format!("已打开场景「{}」（{}）", imported.name, path.display())
+        } else {
+            format!("Opened scene '{}' from {}", imported.name, path.display())
+        };
+        self.note(cx, &msg);
+        Ok(())
+    }
+
+    fn save_scene_or_dialog(&mut self, cx: &mut Cx, save_as: bool) -> Result<(), String> {
+        let interactive = std::env::var_os("DOROBOT_UX_REPORT").is_none();
+        if save_as {
+            if interactive {
+                self.open_save_scene_dialog(cx);
+                return Ok(());
+            }
+            return self.save_scene(cx, true);
+        }
+        let typed = self.text(cx, ids!(scene_name));
+        let current_name = if typed.trim().is_empty() {
+            self.editor.scene.name.trim().to_owned()
+        } else {
+            typed.trim().to_owned()
+        };
+        let is_untitled_new = self.editor.scene.revision == 0
+            && self.scene_file_path.is_none()
+            && (current_name.is_empty()
+                || current_name.starts_with("Untitled room")
+                || current_name.starts_with("Workspace room"));
+        if interactive && is_untitled_new {
+            self.open_save_scene_dialog(cx);
+            return Ok(());
+        }
+        self.save_scene(cx, false)
+    }
+
+    fn save_scene(&mut self, cx: &mut Cx, save_as: bool) -> Result<(), String> {
+        let store = project();
+        let mut scene = self.editor.scene.clone();
+        let typed = self.text(cx, ids!(scene_name));
+        let desired = if typed.is_empty() {
+            scene.name.trim().to_owned()
+        } else {
+            typed
+        };
+        let mut auto_numbered = false;
+        scene.name = if save_as {
+            let unique = store.unique_scene_name(&desired);
+            if unique != desired {
+                auto_numbered = true;
+            }
+            unique
+        } else {
+            desired
+        };
+        let snapshot = match store.save_scene(&scene, save_as) {
+            Ok(s) => s,
+            Err(e) => {
+                let raw = e.to_string();
+                if raw.contains("already exists") {
+                    self.library_open = true;
+                    self.sync(cx);
+                    let msg = if i18n::language() == i18n::Language::Chinese {
+                        format!(
+                            "已存在同名场景「{}」，禁止重名。请修改名称后再保存，或点「另存为」自动编号。",
+                            scene.name
+                        )
+                    } else {
+                        format!(
+                            "A scene named '{}' already exists. Rename it before saving, or click Save As for an auto-numbered copy.",
+                            scene.name
+                        )
+                    };
+                    return Err(msg);
+                }
+                return Err(raw);
+            }
+        };
+        if save_as {
+            self.scene_file_path = None;
+        } else if let Some(path) = self.scene_file_path.clone() {
+            let _ = store.export_scene_file(&snapshot, &path);
+        }
+        self.editor.change(scene);
+        self.editor.scene = snapshot.clone();
+        self.baseline = snapshot.clone();
+        self.refresh(cx)?;
+        self.sync(cx);
+        if auto_numbered {
+            let msg = if i18n::language() == i18n::Language::Chinese {
+                format!("已另存为「{}」（原名已存在，已自动编号）", snapshot.name)
+            } else {
+                format!(
+                    "Saved copy as '{}' (auto-numbered to avoid duplicate)",
+                    snapshot.name
+                )
+            };
+            self.note(cx, &msg);
+        } else if let Some(path) = &self.scene_file_path {
+            self.note(
+                cx,
+                &format!("Scene revision saved ({})", path.display()),
+            );
+        } else {
+            self.note(cx, "Scene revision saved");
+        }
         Ok(())
     }
     fn note(&self, cx: &mut Cx, text: &str) {
+        self.feedback_rejected.set(false);
         self.view.widget(cx, ids!(shortcuts)).set_visible(cx, false);
         self.view.widget(cx, ids!(feedback)).set_visible(cx, true);
-        self.view.label(cx, ids!(feedback)).set_text(cx, text);
+        self.view.label(cx, ids!(feedback)).set_text(cx, &i18n::tr(text));
+    }
+    /// A refusal. It is shown like any note, and the next accepted edit takes it away again.
+    fn reject(&self, cx: &mut Cx, text: &str) {
+        self.note(cx, text);
+        self.feedback_rejected.set(true);
     }
     fn show_shortcuts(&self, cx: &mut Cx) {
+        self.feedback_rejected.set(false);
         self.view.label(cx, ids!(feedback)).set_text(cx, "");
         self.view.widget(cx, ids!(feedback)).set_visible(cx, false);
         self.view.widget(cx, ids!(shortcuts)).set_visible(cx, true);
@@ -889,32 +1105,81 @@ impl SceneEditorPane {
         }
         self.filter_assets(cx);
         let library = self.view.drop_down(cx, ids!(library));
-        library.set_labels(
-            cx,
-            self.saved
-                .iter()
-                .map(|s| format!("{} · v{}", s.name, s.revision))
-                .collect(),
-        );
+        let disambiguated = crate::task_binding::disambiguated_scene_labels(&self.saved);
+        library.set_labels(cx, disambiguated);
         if let Some(i) = self.saved.iter().position(|s| s.id == self.editor.scene.id) {
             library.set_selected_item(cx, i);
         }
+        dorobot_studio_core::ui::frame::set_button_enabled(
+            cx,
+            &self.view.widget(cx, ids!(delete_scene)),
+            !self.editor.scene.id.is_empty() && self.editor.scene.revision > 0,
+        );
         Ok(())
     }
+    fn doc_menu_scene_indices(&self) -> Vec<usize> {
+        let current = self.visible_scene();
+        let dirty = self.editor.scene != self.baseline;
+        self.saved
+            .iter()
+            .enumerate()
+            .filter(|(_, scene)| {
+                dirty || scene.id != current.id || scene.revision != current.revision
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     fn sync_document_menu(&self, cx: &mut Cx) {
         let doc = self.view.drop_down(cx, ids!(doc_name));
         let mut labels = vec![self.visible_scene().name.clone()];
-        labels.extend(
-            self.saved
-                .iter()
-                .map(|s| format!("{}   ·   v{}", s.name, s.revision)),
-        );
+        let disambiguated = crate::task_binding::disambiguated_scene_labels(&self.saved);
+        for i in self.doc_menu_scene_indices() {
+            if let Some(label) = disambiguated.get(i) {
+                labels.push(label.clone());
+            }
+        }
         doc.set_labels(cx, labels);
         doc.set_selected_item(cx, 0);
         doc.set_disabled(
             cx,
             self.model.is_some() || self.review_active() || self.saved.is_empty(),
         );
+        dorobot_studio_core::ui::frame::set_button_enabled(
+            cx,
+            &self.view.widget(cx, ids!(delete_scene)),
+            !self.editor.scene.id.is_empty() && self.editor.scene.revision > 0,
+        );
+    }
+
+    fn open_saved_scene_index(&mut self, cx: &mut Cx, index: usize) -> Result<(), String> {
+        let target = self
+            .saved
+            .get(index)
+            .ok_or("No saved scene selected")?
+            .clone();
+        let scene = match target.reference() {
+            Some(pin) => project().scene_revision(&pin).unwrap_or(target),
+            None => target,
+        };
+        let had_unsaved = self.editor.scene != self.baseline;
+        let prev_name = self.editor.scene.name.clone();
+        let opened_name = scene.name.clone();
+        self.open(cx, scene);
+        if let Some(i) = self.saved.iter().position(|s| s.id == self.editor.scene.id) {
+            self.view.drop_down(cx, ids!(library)).set_selected_item(cx, i);
+        }
+        if had_unsaved {
+            let msg = if i18n::language() == i18n::Language::Chinese {
+                format!("已打开「{opened_name}」（已放弃「{prev_name}」的未保存修改）")
+            } else {
+                format!("Opened '{opened_name}' (unsaved edits in '{prev_name}' discarded)")
+            };
+            self.note(cx, &msg);
+        } else {
+            self.note(cx, "Layout opened");
+        }
+        Ok(())
     }
 
     fn cutaway_from_view(&mut self) {
@@ -985,6 +1250,7 @@ impl SceneEditorPane {
         }
     }
     fn open(&mut self, cx: &mut Cx, scene: Scene) {
+        self.scene_file_path = None;
         self.scene_camera = None;
         self.workspace.local_view = None;
         self.numeric_transform = None;
@@ -1014,6 +1280,9 @@ impl SceneEditorPane {
         self.candidate = None;
         self.review = Default::default();
         self.drag = None;
+        if let Some(i) = self.saved.iter().position(|s| s.id == self.editor.scene.id) {
+            self.view.drop_down(cx, ids!(library)).set_selected_item(cx, i);
+        }
         self.sync(cx);
     }
     fn visible_scene(&self) -> &Scene {
@@ -1334,8 +1603,10 @@ impl SceneEditorPane {
             .widget(cx, ids!(proposal_row))
             .set_visible(cx, pending);
         for id in [
-            ids!(new_scene) as &[LiveId],
+            ids!(open_scene_file) as &[LiveId],
+            ids!(new_scene),
             ids!(save),
+            ids!(save_scene_btn),
             ids!(save_as),
             ids!(undo),
             ids!(redo),
@@ -1417,6 +1688,45 @@ impl SceneEditorPane {
         self.candidate = None;
         self.editor.change(layout);
         self.sync(cx);
+        // The message of an earlier, refused input must not stand next to an accepted one.
+        if self.feedback_rejected.get() {
+            self.show_shortcuts(cx);
+        }
+    }
+    /// Undo or Redo. A step that gave an object a new revision of its library asset (scale, tilt,
+    /// Apply mesh) also changed what later placements use; that goes back and forth with the object.
+    fn step_history(&mut self, cx: &mut Cx, redo: bool) -> Result<(), String> {
+        let left = self.editor.scene.clone();
+        if redo {
+            self.editor.redo();
+        } else {
+            self.editor.undo();
+        }
+        let mut followed = Ok(None);
+        for now in &self.editor.scene.instances {
+            if let Some(was) = left.instances.iter().find(|i| i.id == now.id) {
+                match project().follow_asset_history(&was.asset, &now.asset) {
+                    Ok(None) => {}
+                    other => followed = other.map_err(|e| e.to_string()),
+                }
+            }
+        }
+        if matches!(followed, Ok(Some(_))) {
+            if let Err(e) = self.refresh(cx) {
+                followed = Err(e);
+            }
+        }
+        self.sync(cx);
+        if let Some(asset) = followed? {
+            self.note(
+                cx,
+                &format!(
+                    "Library asset {} put back as well · library revision {}",
+                    asset.name, asset.revision
+                ),
+            );
+        }
+        Ok(())
     }
     fn place(&mut self, cx: &mut Cx, position: [f64; 3], support: Option<Support>) -> Result<(), String> {
         let index = self.view.drop_down(cx, ids!(palette)).selected_item();
@@ -1769,7 +2079,15 @@ impl SceneEditorPane {
         let Some(drag) = &mut self.drag else { return };
         let dx = x - drag.start[0];
         let dy = y - drag.start[1];
-        if !drag.moved && dx.hypot(dy) < 3. {
+        let deadzone = if !drag.modal
+            && drag.tool == ActiveTool::Select
+            && matches!(drag.handle, gpu::GizmoPart::Plane(_))
+        {
+            8.
+        } else {
+            3.
+        };
+        if !drag.moved && dx.hypot(dy) < deadzone {
             return;
         }
         drag.moved = true;
@@ -1854,6 +2172,39 @@ impl SceneEditorPane {
             self.sync(cx);
             return Ok(());
         }
+        if self.view.button(cx, ids!(starter_skip)).clicked(a) {
+            let p = project();
+            let _ = p.ensure_default_scenes();
+            self.refresh(cx)?;
+            let preferred = self
+                .saved
+                .iter()
+                .find(|s| s.name.contains("Tabletop"))
+                .or_else(|| self.saved.first())
+                .cloned();
+            if let Some(scene) = preferred {
+                self.starter_dismissed = true;
+                self.open(cx, scene);
+            }
+            return Ok(());
+        }
+        if self.view.button(cx, ids!(delete_scene)).clicked(a) {
+            if !self.editor.scene.id.is_empty() && self.editor.scene.revision > 0 {
+                let id = self.editor.scene.id.clone();
+                let removed = self.editor.scene.name.clone();
+                project().delete_scene(&id).map_err(|e| e.to_string())?;
+                self.refresh(cx)?;
+                let next = self.saved.first().cloned().unwrap_or_default();
+                self.open(cx, next);
+                let msg = if i18n::language() == i18n::Language::Chinese {
+                    format!("已删除场景「{removed}」")
+                } else {
+                    format!("Deleted scene '{removed}'")
+                };
+                self.note(cx, &msg);
+            }
+            return Ok(());
+        }
         if self.view.button(cx, ids!(starter_cube)).clicked(a) {
             self.view.drop_down(cx, ids!(primitive)).set_selected_item(cx, 0);
             self.workspace.command = Some(id!(mesh_create));
@@ -1865,30 +2216,44 @@ impl SceneEditorPane {
                 .drop_down(cx, ids!(doc_name))
                 .set_selected_item(cx, 0);
             if index > 0 && self.model.is_none() && !self.review_active() {
-                self.view
-                    .drop_down(cx, ids!(library))
-                    .set_selected_item(cx, index - 1);
-                self.workspace.command = Some(id!(open_scene));
+                if let Some(saved_idx) = self.doc_menu_scene_indices().get(index - 1).copied() {
+                    self.view
+                        .drop_down(cx, ids!(library))
+                        .set_selected_item(cx, saved_idx);
+                    self.open_saved_scene_index(cx, saved_idx)?;
+                }
             }
+            return Ok(());
+        }
+        if let Some(index) = self.view.drop_down(cx, ids!(library)).selected(a) {
+            if self.model.is_none() && !self.review_active() {
+                self.open_saved_scene_index(cx, index)?;
+            }
+            return Ok(());
         }
         if self.workspace_actions(cx, a)? {
             return Ok(());
         }
         let library_requested = self.workspace.command == Some(id!(show_library));
         let save_as_requested = self.workspace.command == Some(id!(open_save_as));
-        let ai_requested = self.view.button(cx, ids!(ai_drawer_btn)).clicked(a)
-            || self.workspace.command == Some(id!(toggle_ai_drawer));
-        if library_requested || save_as_requested {
-            self.library_open = if save_as_requested { true } else { !self.library_open };
-            self.sync(cx);
-            if save_as_requested {
-                self.note(cx, "Edit the scene name above and choose Save As");
-            }
+        let open_file_requested = self.workspace.command == Some(id!(open_scene_file));
+        if open_file_requested {
+            self.open_scene_file_dialog(cx);
             return Ok(());
         }
-        if ai_requested {
-            self.agent_open = !self.agent_open;
+        if library_requested {
+            self.library_open = !self.library_open;
             self.sync(cx);
+            return Ok(());
+        }
+        if save_as_requested {
+            self.library_open = true;
+            self.sync(cx);
+            self.save_scene_or_dialog(cx, true)?;
+            return Ok(());
+        }
+        if self.workspace.command == Some(id!(toggle_ai_drawer)) {
+            self.note(cx, "Use Studio Agent (⌘J) to edit the scene with AI");
             return Ok(());
         }
         if self.view.button(cx, ids!(focus_editor)).clicked(a) {
@@ -1899,15 +2264,28 @@ impl SceneEditorPane {
             return Ok(());
         }
         if !self.review_active()
-            && self
+            && (self
                 .view
                 .text_input(cx, ids!(scene_name))
                 .changed(a)
                 .is_some()
+                || self
+                    .view
+                    .text_input(cx, ids!(scene_name))
+                    .returned(a)
+                    .is_some())
         {
             let mut draft = self.editor.scene.clone();
             draft.name = self.text(cx, ids!(scene_name));
             self.editor.change(draft);
+            if self
+                .view
+                .text_input(cx, ids!(scene_name))
+                .returned(a)
+                .is_some()
+            {
+                self.sync(cx);
+            }
         }
         let click = |id: &[LiveId]| {
             self.view.button(cx, id).clicked(a)
@@ -1995,6 +2373,20 @@ impl SceneEditorPane {
         if self.review_active() && self.candidate.is_none() {
             return Ok(());
         }
+        let name_field = self.view.text_input(cx, ids!(selected_name));
+        if name_field.escaped(a) {
+            // Escape abandons the rename. A later position or yaw edit reads this field, so it
+            // must show the object's real name again.
+            let name = self
+                .visible_scene()
+                .instances
+                .iter()
+                .find(|o| Some(&o.id) == self.selected.as_ref())
+                .map(|o| o.name.clone())
+                .unwrap_or_default();
+            name_field.set_text(cx, &name);
+            return Ok(());
+        }
         let pose = [ids!(x), ids!(y), ids!(z), ids!(yaw)].map(|id| self.view.value_input(cx, id));
         let pose_ended = pose.iter().any(|input| input.ended(a).is_some());
         let position = [pose[0].value(), pose[1].value(), pose[2].value()];
@@ -2062,29 +2454,43 @@ impl SceneEditorPane {
                     .command
                     .is_some_and(|c| Some(&c) == id.last())
         };
-        if click(ids!(new_scene)) || click(ids!(open_scene)) || click(ids!(discard)) {
-            if !click(ids!(discard)) && self.editor.scene != self.baseline {
-                return Err("Save changes or reopen the saved layout first".into());
-            }
+        if click(ids!(open_scene)) {
+            let index = self.view.drop_down(cx, ids!(library)).selected_item();
+            self.open_saved_scene_index(cx, index)?;
+            return Ok(());
+        }
+        if click(ids!(open_scene_file)) {
+            self.open_scene_file_dialog(cx);
+            return Ok(());
+        }
+        if click(ids!(new_scene)) || click(ids!(discard)) {
+            let had_unsaved = !click(ids!(discard)) && self.editor.scene != self.baseline;
+            let prev_name = self.editor.scene.name.clone();
             let scene = if click(ids!(new_scene)) {
-                Scene::default()
-            } else if click(ids!(discard)) {
+                let mut fresh = Scene::default();
+                fresh.name = project().unique_scene_name(&fresh.name);
+                fresh
+            } else {
                 match self.baseline.reference() {
                     Some(pin) => project().scene_revision(&pin).map_err(|e| e.to_string())?,
                     None => Scene::default(),
                 }
-            } else {
-                self.saved
-                    .get(self.view.drop_down(cx, ids!(library)).selected_item())
-                    .ok_or("No saved scene selected")?
-                    .clone()
             };
             self.open(cx, scene);
-            self.note(cx, "Layout opened");
+            if had_unsaved {
+                let msg = if i18n::language() == i18n::Language::Chinese {
+                    format!("已新建空白场景（已放弃「{prev_name}」的未保存修改）")
+                } else {
+                    format!("Opened new room (unsaved edits in '{prev_name}' discarded)")
+                };
+                self.note(cx, &msg);
+            } else {
+                self.note(cx, "Layout opened");
+            }
             return Ok(());
         }
-        if click(ids!(save)) || click(ids!(save_as)) {
-            self.save_scene(cx, click(ids!(save_as)))?;
+        if click(ids!(save)) || click(ids!(save_scene_btn)) || click(ids!(save_as)) {
+            self.save_scene_or_dialog(cx, click(ids!(save_as)))?;
             return Ok(());
         }
         if click(ids!(snap)) {
@@ -2148,25 +2554,32 @@ impl SceneEditorPane {
         }
         if click(ids!(next_issue)) {
             let issues = self.editor.scene.issues(&self.pinned);
-            let i = issues
-                .iter()
-                .position(|v| Some(&v.instance) == self.selected.as_ref())
+            // Step on from the issue shown last while its object is still selected, so that an
+            // object with two issues does not stop the round at its second one.
+            let i = self
+                .inspected_issue
+                .as_ref()
+                .filter(|(n, v)| {
+                    Some(&v.instance) == self.selected.as_ref() && issues.get(*n) == Some(v)
+                })
+                .map(|(n, _)| *n)
+                .or_else(|| {
+                    issues
+                        .iter()
+                        .position(|v| Some(&v.instance) == self.selected.as_ref())
+                })
                 .map_or(0, |n| (n + 1) % issues.len().max(1));
             if let Some(issue) = issues.get(i) {
                 self.selected = Some(issue.instance.clone());
+                self.inspected_issue = Some((i, issue.clone()));
                 self.sync(cx);
                 self.note(cx, &issue.message);
             }
             return Ok(());
         }
         if click(ids!(undo)) || click(ids!(redo)) {
-            if click(ids!(undo)) {
-                self.editor.undo()
-            } else {
-                self.editor.redo()
-            };
-            self.sync(cx);
-            return Ok(());
+            let redo = !click(ids!(undo));
+            return self.step_history(cx, redo);
         }
         if click(ids!(add)) {
             let index = self.view.drop_down(cx, ids!(palette)).selected_item();
@@ -2288,21 +2701,23 @@ impl Widget for SceneEditorPane {
         if palette.is_open() {
             let actions = cx.capture_actions(|cx| self.view.widget(cx, ids!(tool_search)).handle_event(cx, event, scope));
             if let Err(error) = self.actions(cx, &actions) {
-                self.note(cx, &error);
+                self.reject(cx, &error);
             }
             return;
         }
-        if matches!(event, Event::KeyDown(k) if k.key_code == KeyCode::KeyS && (k.modifiers.logo || k.modifiers.control)) {
-            let focus = cx.key_focus().rect(cx);
-            if focus.size.x > 0. && self.view.area().clipped_rect(cx).contains(focus.center()) {
-                if self.model.is_some() || self.numeric_transform.is_some() {
-                    self.note(cx, "Finish the current edit to save the scene");
-                } else if self.review_active() {
-                    self.note(cx, "Finish reviewing the proposed changes to save the scene");
-                } else if let Err(error) = self.save_scene(cx, false) {
-                    self.note(cx, &error);
+        if let Event::KeyDown(k) = event {
+            if k.key_code == KeyCode::KeyS && (k.modifiers.logo || k.modifiers.control) {
+                let focus = cx.key_focus().rect(cx);
+                if focus.size.x > 0. && self.view.area().clipped_rect(cx).contains(focus.center()) {
+                    if self.model.is_some() || self.numeric_transform.is_some() {
+                        self.note(cx, "Finish the current edit to save the scene");
+                    } else if self.review_active() {
+                        self.note(cx, "Finish reviewing the proposed changes to save the scene");
+                    } else if let Err(error) = self.save_scene_or_dialog(cx, k.modifiers.shift) {
+                        self.reject(cx, &error);
+                    }
+                    return;
                 }
-                return;
             }
         }
         if matches!(event, Event::KeyDown(k) if k.key_code == KeyCode::F3)
@@ -2326,7 +2741,7 @@ impl Widget for SceneEditorPane {
             }
         }
         if let Err(e) = self.model_files(cx, event) {
-            self.note(cx, &e);
+            self.reject(cx, &e);
         }
 
         let tile = self.view.widget(cx, ids!(palette_tile));
@@ -2337,8 +2752,8 @@ impl Widget for SceneEditorPane {
             return;
         }
         let a = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
-        if self.view.button(cx, ids!(starter_skip)).clicked(&a)
-            || self.view.button(cx, ids!(starter_agent)).clicked(&a)
+        if self.view.button(cx, ids!(starter_agent)).clicked(&a)
+            || self.view.button(cx, ids!(ai_drawer_btn)).clicked(&a)
         {
             if self.view.button(cx, ids!(starter_agent)).clicked(&a) {
                 self.starter_dismissed = true;
@@ -2347,10 +2762,14 @@ impl Widget for SceneEditorPane {
             cx.extend_actions(a);
             return;
         }
+        let dropdown_selected = a
+            .iter()
+            .filter_map(|action| action.as_widget_action())
+            .any(|action| matches!(action.cast::<DropDownAction>(), DropDownAction::Select(_)));
         if let Err(e) = self.actions(cx, &a) {
-            self.note(cx, &e);
+            self.reject(cx, &e);
         }
-        if self.review_active() {
+        if self.review_active() || dropdown_selected {
             return;
         }
         let frame = self.view.widget(cx, ids!(canvas)).area();
@@ -2546,16 +2965,17 @@ impl Widget for SceneEditorPane {
                     self.editor.scene = self.drag.take().unwrap().before;
                     self.sync(cx);
                 } else if k.key_code == KeyCode::KeyZ && (k.modifiers.logo || k.modifiers.control) {
-                    if k.modifiers.shift {
-                        self.editor.redo();
-                    } else {
-                        self.editor.undo();
+                    if let Err(e) = self.step_history(cx, k.modifiers.shift) {
+                        self.reject(cx, &e);
                     }
-                    self.sync(cx);
                 } else if matches!(k.key_code, KeyCode::Delete | KeyCode::Backspace) {
                     let mut next = self.editor.scene.clone();
                     next.instances
                         .retain(|i| Some(&i.id) != self.selected.as_ref());
+                    // As with the Delete button, the object's experiment ranges go with it.
+                    if let Some(id) = &self.selected {
+                        next.rules.retain(|r| r.instance.as_ref() != Some(id));
+                    }
                     self.commit(cx, next);
                 } else if matches!(k.key_code, KeyCode::ArrowLeft | KeyCode::ArrowRight) {
                     let items = &self.editor.scene.instances;
@@ -2580,6 +3000,7 @@ impl Widget for SceneEditorPane {
         if !self.loaded {
             self.loaded = true;
             self.expanded = false;
+            self.library_open = true;
             self.applied_lang_rev = i18n::language_revision();
             self.show_shortcuts(cx);
             match self.refresh(cx) {
@@ -2633,7 +3054,8 @@ impl SceneEditorPaneRef {
         let target = w
             .saved
             .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(needle) || s.id.eq_ignore_ascii_case(needle))
+            .find(|s| s.id.eq_ignore_ascii_case(needle))
+            .or_else(|| w.saved.iter().find(|s| s.name.eq_ignore_ascii_case(needle)))
             .cloned();
         if let Some(scene) = target {
             w.open(cx, scene);
@@ -2666,6 +3088,12 @@ impl SceneEditorPaneRef {
         };
         if w.model.is_some() {
             return;
+        }
+        if !w.loaded {
+            w.loaded = true;
+            w.expanded = false;
+            w.applied_lang_rev = i18n::language_revision();
+            w.show_shortcuts(cx);
         }
         w.pinned.extend(export.pinned.clone());
         w.catalog = export.catalog.clone();

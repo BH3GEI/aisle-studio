@@ -61,11 +61,9 @@ impl SurveyPane {
         );
         fields.set_selected_item(cx, e.review.field);
         let waiting = e.review.pending.is_some();
-        for id in [ids!(suggest_codex) as &[LiveId], ids!(suggest_octos)] {
-            self.view
-                .button(cx, id)
-                .set_enabled(cx, !waiting && self.photos.get(self.index).is_some());
-        }
+        self.view
+            .button(cx, ids!(suggest_codex))
+            .set_enabled(cx, !waiting && self.photos.get(self.index).is_some());
         let source = s
             .map(|s| {
                 let name = self
@@ -131,13 +129,8 @@ impl SurveyPane {
         actions: &Actions,
     ) -> Result<(), String> {
         let clicked = |id: &[LiveId]| self.view.button(cx, id).clicked(actions);
-        if clicked(ids!(suggest_codex)) || clicked(ids!(suggest_octos)) {
-            let provider = if clicked(ids!(suggest_codex)) {
-                "codex"
-            } else {
-                "octos-deepseek"
-            };
-            return self.request_suggestion(cx, provider);
+        if clicked(ids!(suggest_codex)) {
+            return self.request_suggestion(cx, "codex");
         }
         if let Some(i) = self
             .view

@@ -342,7 +342,10 @@ impl FileBackend {
             .or_else(|| b.library.datasets.first())
             .map(|d| d.id.clone());
         if let Some(id) = pick {
+            // Not something the operator asked for: its messages stay off the workbench line.
+            let status = b.aisle.status.clone();
             b.open_dataset(&id);
+            b.aisle.status = status;
         }
         b
     }
@@ -433,6 +436,12 @@ impl FileBackend {
         self.replay_model = nexus_replay_model(&ds);
         self.playback = PlaybackState {
             dataset_name: summary.name.clone(),
+            dataset_path: summary.path.clone(),
+            excluded: ds
+                .episodes
+                .iter()
+                .filter(|e| self.excluded.contains(&e.episode_index))
+                .count(),
             selected: episodes.first().map(|e| e.index),
             episodes,
             stats: EpisodeStats::default(),
@@ -471,7 +480,7 @@ impl FileBackend {
         let data = match ds.load_episode(index) {
             Ok(data) => data,
             Err(e) => {
-                self.status = format!("Episode {index}: {e}");
+                self.announce(format!("Episode {index}: {e}"));
                 self.playback.is_playing = false;
                 return;
             }
@@ -802,26 +811,52 @@ impl FileBackend {
             Err(e) => self.status = e,
         }
     }
+    /// Say what a Replay action did where the operator reads it. AISLE Studio shows one status
+    /// line, the workbench's, and no view of this backend's own: the message goes to both.
+    fn announce(&mut self, message: impl Into<String>) {
+        self.status = message.into();
+        self.aisle.status = self.status.clone();
+    }
+
     fn exclude(&mut self, index: u64, undo: bool) {
-        let Some((id, ds)) = &self.open else { return };
-        let id = id.clone();
         let mut excluded = self.excluded.clone();
         if undo {
             excluded.remove(&index);
         } else {
             excluded.insert(index);
         }
+        if self.save_excluded(&excluded) {
+            self.undo_exclude = if undo { None } else { Some(index) };
+            self.announce(if undo { "Episode restored." } else { "Episode excluded from review; original data preserved. Press Ctrl/Cmd+Z to undo." });
+        }
+    }
+
+    /// Bring back every episode the exclusion list hides, whenever it was excluded.
+    fn restore_excluded(&mut self) {
+        let hidden = self.playback.excluded;
+        if hidden > 0 && self.save_excluded(&BTreeSet::new()) {
+            self.undo_exclude = None;
+            self.announce(format!("Excluded episodes restored: {hidden}"));
+        }
+    }
+
+    /// Publish the exclusion list of the open dataset and reopen the dataset with it.
+    fn save_excluded(&mut self, excluded: &BTreeSet<u64>) -> bool {
+        let Some((id, ds)) = &self.open else { return false };
+        let id = id.clone();
         let path = ds.root_path.join("meta/dorobot_excluded.json");
         let temp = path.with_extension("json.tmp");
-        let result = fs::write(&temp, serde_json::to_vec(&excluded).unwrap())
+        let result = fs::write(&temp, serde_json::to_vec(excluded).unwrap())
             .and_then(|_| fs::rename(temp, path));
         match result {
             Ok(()) => {
-                self.undo_exclude = if undo { None } else { Some(index) };
                 self.open_dataset(&id);
-                self.status = if undo { "Episode restored." } else { "Episode excluded from review; original data preserved. Press Ctrl/Cmd+Z to undo." }.into();
+                true
             }
-            Err(e) => self.status = format!("Could not save exclusion: {e}"),
+            Err(e) => {
+                self.announce(format!("Could not save exclusion: {e}"));
+                false
+            }
         }
     }
 
@@ -884,7 +919,7 @@ impl Backend for FileBackend {
             match &intent {
                 Intent::Seek(_) | Intent::TogglePlay | Intent::StepFrames(_) | Intent::SelectEpisode(_)
                 | Intent::SetSpeed(_) | Intent::TagEpisode {..} | Intent::DeleteEpisode(_)
-                | Intent::UndoExclude => return,
+                | Intent::UndoExclude | Intent::RestoreExcluded => return,
                 _ => {},
             }
         }
@@ -1024,7 +1059,33 @@ impl Backend for FileBackend {
                     let _ = tx.send(result);
                 });
             },
-            Intent::OpenFolder(path) => { self.root = path; self.rescan(); if let Some(id) = self.library.datasets.first().map(|d| d.id.clone()) { self.open_dataset(&id); self.screen = Screen::Play; } },
+            Intent::OpenFolder(path) => {
+                // Opening a folder shows that folder's recording or says why it cannot be shown.
+                // The recording opened before must never stand in for it.
+                if self.root != path { self.undo_exclude = None; }
+                self.root = path;
+                self.open = None;
+                self.playback = PlaybackState::default();
+                let previous = std::mem::take(&mut self.status);
+                self.rescan();
+                if let Some(id) = self.library.datasets.first().map(|d| d.id.clone()) { self.open_dataset(&id); }
+                if self.open.is_some() {
+                    self.screen = Screen::Play;
+                    if self.status.is_empty() { self.status = self.playback.dataset_name.clone(); }
+                    // What this backend said last was about the recording shown before.
+                    if !previous.is_empty() && self.aisle.status == previous { self.aisle.status.clear(); }
+                } else {
+                    // The reason first and the folder short: the status line is one line wide.
+                    let reason = match discover(&self.root).first().map(LeRobotDataset::open) {
+                        Some(Err(e)) => e.to_string(),
+                        Some(Ok(_)) => self.status.clone(),
+                        None => "no dataset in this folder".into(),
+                    };
+                    let mut folder: Vec<_> = self.root.iter().rev().take(2).map(|part| part.to_string_lossy()).collect();
+                    folder.reverse();
+                    self.announce(format!("Could not open the dataset: {reason} ({})", folder.join("/")));
+                }
+            },
             Intent::NewRecordingSession => { self.screen = Screen::Hardware; },
             Intent::WizardAdvance => {
                 if self.hardware.nano.is_some() { return; }
@@ -1054,6 +1115,7 @@ impl Backend for FileBackend {
             Intent::SetSoundCues(on) => self.record.sound_cues = on,
             Intent::DeleteEpisode(index) => self.exclude(index, false),
             Intent::UndoExclude => { if let Some(i) = self.undo_exclude { self.exclude(i, true); } },
+            Intent::RestoreExcluded => self.restore_excluded(),
             Intent::Navigate(s) => {
                 if !matches!(s, Screen::Hardware | Screen::Live) { self.nano_driver.stop(); }
                 if s == Screen::Live { self.playback.is_playing = false; }
@@ -1093,8 +1155,10 @@ impl Backend for FileBackend {
                 if t.is_finite() { self.playback.current_time = t.clamp(0.0, self.playback.stats.duration_s); }
             }
             Intent::StepFrames(n) => {
+                // Step from the frame on screen, not from the clock: the episode ends one frame
+                // period after its last frame, and a step back from there must show the frame before.
                 let fps = self.playback.stats.fps.max(1e-6);
-                let t = self.playback.current_time + n as f64 / fps;
+                let t = (self.playback.frame_index() as i64 + n as i64) as f64 / fps;
                 if t.is_finite() { self.playback.current_time = t.clamp(0.0, self.playback.stats.duration_s); }
                 self.playback.is_playing = false;
             }
@@ -1108,11 +1172,11 @@ impl Backend for FileBackend {
                 }
                 if let Err(e) = self.save_tags() {
                     if let Some(row) = self.playback.episodes.iter_mut().find(|e| e.index == episode) { row.tag = previous; }
-                    self.status = e;
+                    self.announce(e);
                 }
             }
             // Transfers require a repository and destination in the native form.
-            Intent::PullFromHub | Intent::PushToHub => self.status = "Use hf download/upload for Hub transfers; then Open folder or Rescan. No transfer has been started.".into(),
+            Intent::PullFromHub | Intent::PushToHub => self.announce("Use hf download/upload for Hub transfers; then Open folder or Rescan. No transfer has been started."),
             Intent::StopRollout => { self.eval.driving = false; self.status = "No policy runner is connected.".into(); },
         }
     }
@@ -1538,6 +1602,123 @@ mod tests {
             let index = viewer_order.iter().position(|&joint| joint==name).unwrap();
             assert!((angles[index] - angle).abs() < 1e-5, "{name} angle");
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn written_dataset(root: &Path, fps: f64, episodes: usize, frames: usize) {
+        use crate::data::lerobot_writer::{DatasetSpec, DatasetWriter, FrameRecord};
+        let mut writer = DatasetWriter::create(root, DatasetSpec {
+            robot_type: "so100".into(), fps, camera_keys: vec![], joint_names: vec!["j1".into()],
+        }).unwrap();
+        for _ in 0..episodes {
+            let mut ep = writer.begin_episode("pick").unwrap();
+            for frame in 0..frames {
+                ep.push(FrameRecord { state: vec![frame as f32], action: vec![1.0] }).unwrap();
+            }
+            writer.commit(ep).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_step_back_from_the_end_shows_the_frame_before_the_last() {
+        let root = std::env::temp_dir().join(format!("dorobot-step-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        written_dataset(&root, 20.0, 1, 25);
+        let mut b = FileBackend::new(&root);
+        // Playback stops at the end of the episode, one frame period after the last frame.
+        b.dispatch(Intent::Seek(f64::MAX));
+        assert_eq!(b.playback.current_time, 1.25);
+        assert_eq!(b.playback.frame_index(), 24);
+        b.dispatch(Intent::StepFrames(-1));
+        assert_eq!(b.playback.frame_index(), 23);
+        b.dispatch(Intent::StepFrames(-1));
+        assert_eq!(b.playback.frame_index(), 22);
+        b.dispatch(Intent::StepFrames(2));
+        assert_eq!(b.playback.frame_index(), 24);
+        // A step past the last frame reaches the end, where Play starts over.
+        b.dispatch(Intent::StepFrames(1));
+        assert_eq!(b.playback.current_time, 1.25);
+        b.dispatch(Intent::TogglePlay);
+        assert_eq!(b.playback.current_time, 0.0);
+        b.dispatch(Intent::StepFrames(-1));
+        assert_eq!(b.playback.frame_index(), 0);
+        assert!(!b.playback.is_playing);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opening_a_folder_shows_that_recording_or_says_why_never_the_previous_one() {
+        let root = std::env::temp_dir().join(format!("dorobot-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // Two exports: both folders are called `dataset`, as every export is.
+        let (first, second, broken) = (root.join("a/dataset"), root.join("b/dataset"), root.join("c/dataset"));
+        written_dataset(&first, 20.0, 1, 4);
+        written_dataset(&second, 10.0, 1, 6);
+        written_dataset(&broken, 10.0, 1, 2);
+        let info = fs::read_to_string(broken.join("meta/info.json")).unwrap();
+        fs::write(broken.join("meta/info.json"), info.replace("\"total_episodes\": 1", "\"total_episodes\": 3")).unwrap();
+
+        let mut b = FileBackend::new(root.join("none"));
+        b.dispatch(Intent::OpenFolder(first.clone()));
+        assert_eq!((b.screen(), b.playback.stats.frames), (Screen::Play, 4));
+        assert_eq!(b.playback.dataset_path, first);
+        b.dispatch(Intent::DeleteEpisode(0));
+        b.dispatch(Intent::OpenFolder(second.clone()));
+        assert_eq!((b.playback.dataset_name.as_str(), b.playback.stats.frames), ("dataset", 6));
+        assert_eq!(b.playback.dataset_path, second);
+        // An undo belongs to the dataset it was made in.
+        b.dispatch(Intent::UndoExclude);
+        assert_eq!(b.playback.episodes.len(), 1);
+        assert_eq!(fs::read_to_string(first.join("meta/dorobot_excluded.json")).unwrap(), "[0]");
+        assert!(!second.join("meta/dorobot_excluded.json").exists());
+
+        for unreadable in [broken, root.join("missing")] {
+            b.dispatch(Intent::Navigate(Screen::Library));
+            b.dispatch(Intent::OpenFolder(unreadable.clone()));
+            assert_eq!(b.screen(), Screen::Library);
+            assert!(b.dataset_id().is_none());
+            assert!(b.playback.episodes.is_empty() && b.playback.stats.frames == 0);
+            assert!(b.status.starts_with("Could not open the dataset: "), "{}", b.status);
+            assert_eq!(b.aisle.status, b.status);
+            if unreadable.ends_with("c/dataset") {
+                assert!(b.status.ends_with("info.json declares 3 (c/dataset)"), "{}", b.status);
+            }
+        }
+        assert!(b.status.starts_with("Could not open the dataset: no dataset in this folder (") && b.status.ends_with("/missing)"), "{}", b.status);
+        let chinese = crate::i18n::text(crate::i18n::Language::Chinese, &b.status);
+        assert!(chinese.starts_with("无法打开数据集：此文件夹中没有数据集（") && chinese.ends_with("/missing）"), "{chinese}");
+        // The next recording that opens takes the complaint off the status line.
+        b.dispatch(Intent::OpenFolder(second));
+        assert_eq!((b.screen(), b.aisle.status.as_str()), (Screen::Play, ""));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn excluded_episodes_can_be_restored_after_a_restart() {
+        let root = std::env::temp_dir().join(format!("dorobot-restore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        written_dataset(&root, 30.0, 1, 3);
+        let sidecar = root.join("meta/dorobot_excluded.json");
+        let mut b = FileBackend::new(&root);
+        b.dispatch(Intent::DeleteEpisode(0));
+        assert!(b.playback.episodes.is_empty());
+        assert_eq!((b.playback.excluded, b.playback.selected), (1, None));
+        assert!(b.aisle.status.contains("Ctrl/Cmd+Z"), "{}", b.aisle.status);
+        b.dispatch(Intent::UndoExclude);
+        assert_eq!((b.playback.episodes.len(), b.playback.excluded), (1, 0));
+        assert_eq!(b.aisle.status, "Episode restored.");
+        b.dispatch(Intent::DeleteEpisode(0));
+        drop(b);
+        // Nothing of the session is left: the dataset opens empty and still offers its episode.
+        let mut b = FileBackend::new(&root);
+        assert_eq!((b.playback.episodes.len(), b.playback.excluded), (0, 1));
+        b.dispatch(Intent::UndoExclude);
+        assert_eq!(b.playback.excluded, 1);
+        b.dispatch(Intent::RestoreExcluded);
+        assert_eq!((b.playback.episodes.len(), b.playback.excluded), (1, 0));
+        assert_eq!(b.playback.stats.frames, 3);
+        assert_eq!(fs::read_to_string(&sidecar).unwrap(), "[]");
+        assert_eq!(b.aisle.status, "Excluded episodes restored: 1");
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -118,7 +118,11 @@ impl ReplayCursor {
             self.playing_since = None;
         } else {
             self.index = next;
-            self.playing_since = Some(now);
+            // Keep the part of a step that has already elapsed. Restarting the clock at `now`
+            // dropped it on every redraw, so playback ran slower than `interval_ms` says, by
+            // more the shorter the step is.
+            let consumed = (elapsed_steps * step_ms).min(u128::from(u64::MAX)) as u64;
+            self.playing_since = Some(since + std::time::Duration::from_millis(consumed));
         }
         true
     }
@@ -275,5 +279,27 @@ mod tests {
         assert!(c.toggle_play(t0 + Duration::from_millis(600)));
         assert_eq!(c.index, 0);
         assert!(c.is_playing());
+    }
+
+    #[test]
+    fn playback_keeps_time_when_redraws_do_not_line_up_with_steps() {
+        // 25 steps of 50 ms, polled every 16 ms like a 60 Hz redraw: 1.2 s of content must take
+        // 1.2 s, not 1.2 s plus the part of a step lost at each poll.
+        let t0 = Instant::now();
+        let mut c = ReplayCursor::default();
+        c.reset(25);
+        assert!(c.toggle_play(t0));
+        let mut finished_at = None;
+        for tick in 1..=200u64 {
+            let now = t0 + Duration::from_millis(tick * 16);
+            c.advance(now, 50);
+            if !c.is_playing() {
+                finished_at = Some(tick * 16);
+                break;
+            }
+            assert_eq!(c.index as u64, tick * 16 / 50);
+        }
+        assert_eq!(c.index, 24);
+        assert_eq!(finished_at, Some(1200));
     }
 }

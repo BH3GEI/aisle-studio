@@ -666,10 +666,12 @@ impl AgentControllable for TaskStore {
 
     fn tool_specs(&self) -> Vec<ToolSpec> {
         vec![
-            spec_ro("task.get_state", "task", "Return saved scenes, valid graspable pickup targets & placement surfaces, active BoundTask, skill pin, and prepared controller revisions.", json!({"type":"object","properties":{}})),
+            spec_ro("task.get_state", "task", "Return saved scenes, saved tasks, scene objects & placement surfaces, active BoundTask, skill pin, and prepared controller revisions.", json!({"type":"object","properties":{}})),
             spec_ro("task.diff_revisions", "task", "Compare two prepared controller revisions by index.", json!({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"]})),
-            spec_mut("task.bind_scene", "task", "Bind a saved scene revision with pickup/surface (Nano) or standing reach (G1) goal and activate the BoundTask on disk.", json!({"type":"object","properties":{"scene_ref":{"type":"object"},"goal":{"type":"object"},"instruction":{"type":"string"},"expected_state_rev":{"type":"integer"}},"required":["scene_ref","instruction","expected_state_rev"]})),
-            spec_mut("task.clear_binding", "task", "Clear the active scene task binding and revert to the built-in room.", json!({"type":"object","properties":{"expected_state_rev":{"type":"integer"}},"required":["expected_state_rev"]})),
+            spec_mut("task.bind_scene", "task", "Bind a saved scene revision with a general natural-language task goal (or explicit pickup/standing goal) and activate the BoundTask on disk.", json!({"type":"object","properties":{"scene_ref":{"type":"object"},"goal":{"type":"object"},"instruction":{"type":"string"},"target_objects":{"type":"array","items":{"type":"string"}},"target_surfaces":{"type":"array","items":{"type":"string"}},"criteria":{"type":"array","items":{"type":"string"}},"expected_state_rev":{"type":"integer"}},"required":["scene_ref","instruction","expected_state_rev"]})),
+            spec_mut("task.save", "task", "Create or save a new revision of a SavedTask in the Task Library with unique name enforcement.", json!({"type":"object","properties":{"id":{"type":"string"},"revision":{"type":"integer"},"name":{"type":"string"},"instruction":{"type":"string"},"scene_ref":{"type":"object"},"target_objects":{"type":"array","items":{"type":"string"}},"target_surfaces":{"type":"array","items":{"type":"string"}},"criteria":{"type":"array","items":{"type":"string"}},"save_as":{"type":"boolean"},"expected_state_rev":{"type":"integer"}},"required":["name","instruction","expected_state_rev"]})),
+            spec_mut("task.delete", "task", "Delete a SavedTask from the Task Library by id or name.", json!({"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"expected_state_rev":{"type":"integer"}},"required":["expected_state_rev"]})),
+            spec_mut("task.clear_binding", "task", "Clear the active scene task binding.", json!({"type":"object","properties":{"expected_state_rev":{"type":"integer"}},"required":["expected_state_rev"]})),
             spec_mut("task.select_skill", "task", "Pin or unpin an installed Octos skill package SHA256 for Task execution.", json!({"type":"object","properties":{"package_sha256":{"type":["string","null"]},"expected_state_rev":{"type":"integer"}},"required":["expected_state_rev"]})),
             spec_compute("task.prepare_controller", "task", "Prepare or revise a task controller for the active robot and bound scene.", json!({"type":"object","properties":{"instruction":{"type":"string"},"provider":{"type":"string"},"onboard_rgb":{"type":"boolean"},"revise":{"type":"boolean"}},"required":["instruction"]}), "Prepares a task controller for simulation"),
             spec_mut("task.select_revision", "task", "Select a specific prepared controller revision index.", json!({"type":"object","properties":{"index":{"type":"integer"},"expected_state_rev":{"type":"integer"}},"required":["index","expected_state_rev"]})),
@@ -730,9 +732,7 @@ impl AgentControllable for TaskStore {
                     .and_then(Value::as_str)
                     .ok_or_else(|| AgentError::InvalidArgs("missing `instruction`".into()))?;
                 let goal = cmd.args.get("goal").unwrap_or(&Value::Null);
-                let task = if self.active_robot.eq_ignore_ascii_case("G1")
-                    || goal.get("standing").is_some()
-                {
+                let task = if goal.get("standing").is_some() {
                     let mut reach = StandingReach::default();
                     if let Some(st) = goal.get("standing") {
                         if let Some(j) = st.get("joint").and_then(Value::as_str) {
@@ -752,14 +752,10 @@ impl AgentControllable for TaskStore {
                     self.survey
                         .bind_standing(&pin, instruction, reach)
                         .map_err(|e| AgentError::InvalidArgs(e.to_string()))?
-                } else {
-                    let pickup = goal
-                        .get("pickup")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| AgentError::InvalidArgs("Nano binding requires `goal.pickup` instance ID".into()))?;
-                    let placement_v = goal
-                        .get("placement")
-                        .ok_or_else(|| AgentError::InvalidArgs("Nano binding requires `goal.placement`".into()))?;
+                } else if let (Some(pickup), Some(placement_v)) = (
+                    goal.get("pickup").and_then(Value::as_str),
+                    goal.get("placement"),
+                ) {
                     let placement = Support {
                         instance: placement_v
                             .get("instance")
@@ -775,6 +771,29 @@ impl AgentControllable for TaskStore {
                     self.survey
                         .bind_pickup(&pin, instruction, pickup, &placement)
                         .map_err(|e| AgentError::InvalidArgs(e.to_string()))?
+                } else {
+                    let str_list = |key: &str| -> Vec<String> {
+                        cmd.args
+                            .get(key)
+                            .or_else(|| goal.get(key))
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    self.survey
+                        .bind_general_task(
+                            &pin,
+                            &self.active_robot,
+                            instruction,
+                            str_list("target_objects"),
+                            str_list("target_surfaces"),
+                            str_list("criteria"),
+                        )
+                        .map_err(|e| AgentError::InvalidArgs(e.to_string()))?
                 };
                 let sha = self
                     .survey
@@ -788,6 +807,105 @@ impl AgentControllable for TaskStore {
                     "robot": self.active_robot,
                     "scene_id": id,
                     "scene_revision": revision,
+                    "state_rev": self.state_rev,
+                })
+            }
+            "task.save" => {
+                let name = cmd
+                    .args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AgentError::InvalidArgs("missing `name`".into()))?;
+                let instruction = cmd
+                    .args
+                    .get("instruction")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AgentError::InvalidArgs("missing `instruction`".into()))?;
+                let save_as = cmd
+                    .args
+                    .get("save_as")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let scene = cmd.args.get("scene_ref").and_then(|sr| {
+                    Some(Revision {
+                        id: sr.get("id")?.as_str()?.to_owned(),
+                        revision: sr.get("revision")?.as_u64()?,
+                    })
+                });
+                let str_list = |key: &str| -> Vec<String> {
+                    cmd.args
+                        .get(key)
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let draft = crate::survey::task::SavedTask {
+                    id: cmd.args.get("id").and_then(Value::as_str).unwrap_or("").to_owned(),
+                    revision: cmd.args.get("revision").and_then(Value::as_u64).unwrap_or(0),
+                    parent: None,
+                    name: name.to_owned(),
+                    robot: self.active_robot.clone(),
+                    scene,
+                    instruction: instruction.to_owned(),
+                    target_objects: str_list("target_objects"),
+                    target_surfaces: str_list("target_surfaces"),
+                    success_criteria: str_list("criteria"),
+                    record_video: cmd
+                        .args
+                        .get("record_video")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                    video_fps: cmd
+                        .args
+                        .get("video_fps")
+                        .and_then(Value::as_u64)
+                        .map(|v| (v as u32).clamp(1, 60))
+                        .unwrap_or(20),
+                };
+                let saved = self
+                    .survey
+                    .save_task_doc(&draft, save_as)
+                    .map_err(|e| AgentError::InvalidArgs(e.to_string()))?;
+                self.state_rev += 1;
+                json!({
+                    "id": saved.id,
+                    "revision": saved.revision,
+                    "name": saved.name,
+                    "state_rev": self.state_rev,
+                })
+            }
+            "task.delete" => {
+                let query = cmd
+                    .args
+                    .get("id")
+                    .or_else(|| cmd.args.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AgentError::InvalidArgs("missing `id` or `name`".into()))?;
+                let tasks = self
+                    .survey
+                    .saved_tasks()
+                    .map_err(|e| AgentError::InvalidArgs(e.to_string()))?;
+                let target = tasks
+                    .iter()
+                    .find(|t| t.id.eq_ignore_ascii_case(query) || t.name.eq_ignore_ascii_case(query))
+                    .ok_or_else(|| AgentError::InvalidArgs(format!("Saved task '{query}' not found")))?;
+                self.survey
+                    .delete_task_doc(&target.id)
+                    .map_err(|e| AgentError::InvalidArgs(e.to_string()))?;
+                self.state_rev += 1;
+                json!({
+                    "deleted": target.id,
+                    "name": target.name,
                     "state_rev": self.state_rev,
                 })
             }
@@ -936,7 +1054,7 @@ impl RunStore {
         Self {
             aisle_root,
             config: json!({
-                "name": "Living room sweep",
+                "name": "Experiment sweep",
                 "worker": "local",
                 "repeats": 4,
                 "seed_mode": "sequential",

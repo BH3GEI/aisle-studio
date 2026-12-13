@@ -34,6 +34,55 @@ def save(path, value):
     tmp.replace(path)
 
 
+def failure_message(operation, error):
+    """The text Studio shows when a job fails. Python reports a missing entry as nothing but its
+    quoted name ('kind'), which names no problem, so say what lacks which entry."""
+    if isinstance(error, KeyError) and error.args:
+        subject = {
+            "calibrate": "The camera survey",
+            "device-preflight": "The selected simulation trial",
+            "room": "The room survey",
+            "room-draft": "The room survey",
+        }.get(operation, f"The input of this {operation} job")
+        return f"{subject} has no {error.args[0]!r} entry"
+    return str(error)
+
+
+def camera_survey_file(source, folder):
+    """The camera survey JSON the operator chose. A ZIP is accepted when it holds exactly one
+    survey JSON, with the landmark images that survey names beside it; it is unpacked into
+    `folder`. Returns the path of the JSON to read."""
+    import zipfile
+
+    if not source.is_file():
+        raise ValueError(f"Camera survey file not found: {source}")
+    if not zipfile.is_zipfile(source):
+        return source
+    with zipfile.ZipFile(source) as archive:
+        members = [m for m in archive.infolist() if not m.is_dir()]
+        # Finder adds resource forks (__MACOSX/._name) to the archives it makes.
+        members = [
+            m
+            for m in members
+            if not m.filename.startswith("__MACOSX/")
+            and not Path(m.filename).name.startswith("._")
+        ]
+        if any(
+            Path(m.filename).is_absolute() or ".." in Path(m.filename).parts
+            for m in members
+        ):
+            raise ValueError("The camera survey ZIP holds a path outside the archive")
+        if sum(m.file_size for m in members) > 256 * 2**20:
+            raise ValueError("The camera survey ZIP unpacks to more than 256 MB")
+        surveys = [m.filename for m in members if m.filename.lower().endswith(".json")]
+        if len(surveys) != 1:
+            raise ValueError(
+                f"A camera survey ZIP must hold exactly one survey JSON file; this one holds {len(surveys)}"
+            )
+        archive.extractall(folder, [m.filename for m in members])
+    return folder / surveys[0]
+
+
 def observation_seconds(raw):
     """Preserve integer wire values for existing workers; wall time also accepts 0.5."""
     seconds = float(raw)
@@ -1608,10 +1657,18 @@ def main():
             sys.path.insert(0, str(ROOT / "tools/aisle-validation"))
             from room_revision import sensor_settings
 
-            source = args.camera_survey
-            data = json.loads(source.read_bytes())
-            sheet = {"camera_calibration": data.get("camera_calibration", data)}
-            settings = sensor_settings(sheet, source, meta["model_hash"])
+            with tempfile.TemporaryDirectory() as unpacked:
+                source = camera_survey_file(args.camera_survey, Path(unpacked))
+                try:
+                    data = json.loads(source.read_bytes())
+                except ValueError as exc:
+                    raise ValueError(f"The camera survey is not valid JSON ({exc})") from exc
+                sheet = {
+                    "camera_calibration": data.get("camera_calibration", data)
+                    if isinstance(data, dict)
+                    else data
+                }
+                settings = sensor_settings(sheet, source, meta["model_hash"])
             save(args.out / "camera-survey.json", sheet["camera_calibration"])
             save(args.out / "camera-profile.json", settings | {"model_hash": meta["model_hash"]})
             return
@@ -1632,7 +1689,7 @@ def main():
                 result = simulate(args, meta)
             save(args.out / "result.json", result)
     except Exception as error:
-        save(args.out / "error.json", {"message": str(error)})
+        save(args.out / "error.json", {"message": failure_message(args.operation, error)})
         raise
 
 

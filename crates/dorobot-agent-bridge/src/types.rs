@@ -72,6 +72,35 @@ pub enum AgentPolicy {
     PreviewFirst,
     AutoApplyWithUndo,
     ReadOnlyAdvisor,
+    /// Opt-in only, never a default: the agent works without per-step confirmation.
+    /// Studio edits apply directly, the simulation budget does not escalate to an approval, and a
+    /// Codex runtime is started without its sandbox and without its own approval prompts.
+    /// Physical hardware and release sign-off (`SafetyTier::RequiresHumanApproval`) still ask.
+    FullAccess,
+}
+
+impl AgentPolicy {
+    /// Whether the agent may change anything at all (scenes, tasks, runs, hardware).
+    pub fn allows(self, tier: SafetyTier) -> bool {
+        self != Self::ReadOnlyAdvisor || tier == SafetyTier::ReadOnly
+    }
+
+    /// Whether a simulation request over the per-call / per-turn budget needs an operator approval.
+    pub fn enforces_compute_budget(self) -> bool {
+        self != Self::FullAccess
+    }
+
+    /// Whether a call of this tier is held for the operator on the Approval Sheet.
+    /// Every policy asks for hardware and release sign-off, Full access included: lifting that
+    /// gate is a separate decision, and this is the one place to make it.
+    pub fn requires_human_approval(self, tier: SafetyTier) -> bool {
+        tier == SafetyTier::RequiresHumanApproval
+    }
+
+    /// Whether the coding-agent runtime itself runs without sandbox and without approval prompts.
+    pub fn unrestricted_runtime(self) -> bool {
+        self == Self::FullAccess
+    }
 }
 
 /// Provenance recorded on every agent command and persisted to `agent-audit.jsonl`.

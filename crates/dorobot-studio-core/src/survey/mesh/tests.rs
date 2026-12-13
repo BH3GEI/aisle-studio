@@ -269,6 +269,18 @@ fn draw_and_bridge_open_faces_and_retry_room_import() -> Result<()> {
     let first = survey.import_mesh_asset(&asset)?;
     assert_eq!(survey.import_mesh_asset(&asset)?, first);
     assert_eq!(survey.assets()?.len(), 1);
+    // Another mesh under the same name becomes a numbered asset that later saves accept.
+    let other = Asset {
+        name: "Shelf".into(),
+        mesh: Some(Mesh::primitive(0)),
+        ..Default::default()
+    };
+    let second = survey.import_mesh_asset(&other)?;
+    assert_eq!((first.name.as_str(), second.name.as_str()), ("Shelf", "Shelf (2)"));
+    assert_eq!(survey.import_mesh_asset(&other)?, second);
+    assert_eq!(survey.assets()?.len(), 2);
+    assert_eq!(survey.save_asset(&second)?.revision, 2);
+    assert_eq!(survey.save_asset(&first)?.revision, 2);
     Ok(())
 }
 

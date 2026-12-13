@@ -198,3 +198,13 @@ class RoomTests(unittest.TestCase):
         calibration["cameras"]["head"]["intrinsics"][0][2] += 10
         with self.assertRaisesRegex(ValueError, "centered"):
             sensor_settings(sheet, EXAMPLE, MODEL_SHA)
+        # A file of another kind is named as such, not reported as a missing key.
+        for other in (
+            {"schema": "aisle-studio-task-file-v1", "task": {"name": "x"}},
+            {"model_sha256": MODEL_SHA, "source": "bench"},
+            ["not", "a", "survey"],
+        ):
+            with self.subTest(other=other), self.assertRaisesRegex(
+                ValueError, "not a camera survey"
+            ):
+                sensor_settings({"camera_calibration": other}, EXAMPLE, MODEL_SHA)

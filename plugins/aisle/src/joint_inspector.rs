@@ -81,11 +81,9 @@ impl Panel {
         if self.joint_robot.is_none() {
             return false;
         }
-        if self.root.button(cx, ids!(robot_mode)).clicked(actions)
-            || self.root.button(cx, ids!(room_mode)).clicked(actions)
-        {
+        if self.root.button(cx, ids!(robot_mode)).clicked(actions) {
             self.joint_robot = None;
-            return false; // Let the regular scene action select the requested mode.
+            return false; // Let the regular mode action select the requested view.
         }
         if self.root.button(cx, ids!(joint_reset)).clicked(actions) {
             if let Some(mut view) = self.root.robot_view(cx, ids!(robot)).borrow_mut() {

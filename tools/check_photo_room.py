@@ -70,11 +70,10 @@ def main():
         wait_text("header", "0 objects")
         click("redo")
         wait_text("header", "4 objects")
-        app.modeling_menu("file", 2)
+        app.modeling_menu("file", 3)  # File > Save scene (Open scene file… now sits above it)
         wait_text("feedback", "Scene revision saved")
         grab("photo-room")
-        app.modeling_menu("file", 1)
-        app.control(pane + "library")
+        app.show_scene_library()
     store = args.session / "state/aisle/survey"
     scene = json.loads(next((store / "scenes").glob("*/*.json")).read_bytes())
     assert scene["room_m"] == [10., 14.5]

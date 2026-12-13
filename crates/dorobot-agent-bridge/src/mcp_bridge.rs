@@ -130,14 +130,30 @@ impl HostSecurityDispatcher {
         rev_before: u64,
         rev_after: u64,
         outcome: &str,
-    ) {
+    ) -> bool {
+        let policy = *self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        self.record_audit_under(page, op, tier, approval_id, rev_before, rev_after, outcome, policy)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_audit_under(
+        &self,
+        page: &str,
+        op: &str,
+        tier: SafetyTier,
+        approval_id: Option<&str>,
+        rev_before: u64,
+        rev_after: u64,
+        outcome: &str,
+        policy: AgentPolicy,
+    ) -> bool {
         let Some(path) = self
             .audit_path
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
         else {
-            return;
+            return false;
         };
         let tx_num = self
             .next_tx
@@ -158,8 +174,52 @@ impl HostSecurityDispatcher {
             state_rev_before: rev_before,
             state_rev_after: rev_after,
             outcome: outcome.to_owned(),
+            policy: Some(policy),
         };
-        let _ = append_audit_record(&path, &rec);
+        append_audit_record(&path, &rec).is_ok()
+    }
+
+    /// Records the operator's decision on a pending approval and writes it to the audit log.
+    /// Returns the request when the decision was accepted (not unknown, not past its deadline).
+    pub fn decide_approval(&self, approval_id: &str, approved: bool) -> Option<PendingApproval> {
+        let (accepted, entry) = {
+            let mut gate = self.approval_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let accepted = gate.decide(approval_id, approved);
+            (accepted, gate.get(approval_id))
+        };
+        let entry = entry?;
+        let page = self
+            .registry
+            .get(&entry.tool)
+            .map_or_else(|| "host".to_owned(), |s| s.target_page.clone());
+        let rev = self.handler.current_state_rev(&page);
+        let outcome = match (accepted, approved) {
+            (true, true) => "approved_by_operator",
+            (true, false) => "denied_by_operator",
+            (false, _) => "approval_expired",
+        };
+        self.record_audit(&page, &entry.tool, SafetyTier::RequiresHumanApproval, Some(approval_id), rev, rev, outcome);
+        accepted.then_some(entry)
+    }
+
+    /// Writes one audit entry for something the agent runtime did outside the Studio tool
+    /// catalog (a shell command or a file change by an unsandboxed runtime). `policy` is the
+    /// policy the turn was started under, which is what decided its sandbox. Returns whether the
+    /// entry reached the log.
+    pub fn audit_runtime_event(&self, op: &str, outcome: &str, policy: AgentPolicy) -> bool {
+        self.record_audit_under("runtime", op, SafetyTier::RequiresHumanApproval, None, 0, 0, outcome, policy)
+    }
+
+    /// Writes one audit entry for a request of the agent that the Studio itself refused or
+    /// carried out outside the tool catalog (an `AISLE_ACTION`), with the tier of that request.
+    pub fn audit_agent_event(&self, op: &str, tier: SafetyTier, outcome: &str) -> bool {
+        self.record_audit("agent", op, tier, None, 0, 0, outcome)
+    }
+
+    /// Writes one audit entry for something the operator did by hand in the Studio (page
+    /// `operator`), such as choosing another safety policy. Returns whether it reached the log.
+    pub fn audit_operator_event(&self, op: &str, outcome: &str) -> bool {
+        self.record_audit("operator", op, SafetyTier::RequiresHumanApproval, None, 0, 0, outcome)
     }
 
     pub fn list_tools_json(&self) -> Value {
@@ -218,16 +278,18 @@ impl HostSecurityDispatcher {
         }
 
         // Enforce ComputeJob blast-radius limits (per-call <= 8, per-turn <= 16, remote fleet escalation).
-        if spec.safety_tier == SafetyTier::ComputeJob {
+        // The opt-in Full access policy lifts this budget; every other policy keeps it.
+        // A job for a remote fleet leaves this computer: it is escalated under every policy.
+        let remote_fleet = arguments
+            .get("remote_fleet")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if spec.safety_tier == SafetyTier::ComputeJob && (remote_fleet || policy.enforces_compute_budget()) {
             let trials = arguments
                 .get("trial_count")
                 .or_else(|| arguments.get("repeats"))
                 .and_then(Value::as_u64)
                 .unwrap_or(1) as usize;
-            let remote_fleet = arguments
-                .get("remote_fleet")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             if let Err(err) = self
                 .compute_guard
                 .lock()
@@ -235,15 +297,18 @@ impl HostSecurityDispatcher {
                 .try_consume(trials, remote_fleet)
             {
                 // Escalate over-budget compute calls to human approval if not already approved.
-                if !self.is_approved(approval_id) {
+                if !self.redeem_approval(approval_id, &spec.name, arguments) {
                     self.record_audit(&spec.target_page, tool, spec.safety_tier, approval_id, current_rev, current_rev, "compute_budget_exceeded");
                     return Err(err);
                 }
             }
         }
 
-        // Hard safety boundary: `RequiresHumanApproval` ALWAYS blocks until explicitly approved.
-        if spec.safety_tier == SafetyTier::RequiresHumanApproval && !self.is_approved(approval_id) {
+        // Hard safety boundary: `RequiresHumanApproval` ALWAYS blocks until explicitly approved
+        // (under every policy; see `AgentPolicy::requires_human_approval`).
+        if policy.requires_human_approval(spec.safety_tier)
+            && !self.redeem_approval(approval_id, &spec.name, arguments)
+        {
             let (id, pending) = {
                 let mut gate = self.approval_gate.lock().unwrap_or_else(|e| e.into_inner());
                 let id = gate.request(
@@ -272,7 +337,7 @@ impl HostSecurityDispatcher {
 
         let res = self.handler.execute(spec, arguments, expected_state_rev);
         if spec.safety_tier != SafetyTier::ReadOnly {
-            match &res {
+            let _ = match &res {
                 Ok((_, new_rev)) => self.record_audit(
                     &spec.target_page,
                     tool,
@@ -291,28 +356,43 @@ impl HostSecurityDispatcher {
                     current_rev,
                     &format!("error:{err}"),
                 ),
-            }
+            };
         }
         res
     }
 
-    fn is_approved(&self, approval_id: Option<&str>) -> bool {
+    /// Whether this very call (tool and arguments) was approved by the operator and has not
+    /// run yet; a true answer uses the approval up.
+    fn redeem_approval(&self, approval_id: Option<&str>, tool: &str, arguments: &Value) -> bool {
         let Some(id) = approval_id else {
             return false;
         };
         let mut gate = self.approval_gate.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(gate.check(id, Instant::now()), Some(true))
+        gate.redeem(id, tool, arguments, Instant::now())
     }
 
-    pub fn stop_all(&self) {
-        self.approval_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .withdraw_all();
+    /// Stop All: withdraws every request still waiting for the operator (each one is written
+    /// to the audit log) and resets the turn's compute budget. Returns the withdrawn ids.
+    pub fn stop_all(&self) -> Vec<String> {
+        let waiting = {
+            let mut gate = self.approval_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let waiting = gate.waiting();
+            gate.withdraw_all();
+            waiting
+        };
+        for entry in &waiting {
+            let page = self
+                .registry
+                .get(&entry.tool)
+                .map_or_else(|| "host".to_owned(), |s| s.target_page.clone());
+            let rev = self.handler.current_state_rev(&page);
+            self.record_audit(&page, &entry.tool, SafetyTier::RequiresHumanApproval, Some(&entry.id), rev, rev, "withdrawn_by_stop_all");
+        }
         self.compute_guard
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset_turn();
+        waiting.into_iter().map(|entry| entry.id).collect()
     }
 }
 

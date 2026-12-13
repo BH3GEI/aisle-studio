@@ -79,6 +79,8 @@ pub struct DatasetWriter {
     spec: DatasetSpec,
     episodes: Vec<EpisodeEntry>,
     tasks: Vec<String>,
+    /// Frame rate of the camera videos, when they were not recorded at the rate of the frames.
+    video_fps: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +124,7 @@ impl DatasetWriter {
             spec,
             episodes: Vec::new(),
             tasks: Vec::new(),
+            video_fps: None,
         };
         w.write_meta()?;
         Ok(w)
@@ -199,7 +202,14 @@ impl DatasetWriter {
             spec,
             episodes,
             tasks: tasks.into_iter().map(|t| t.task).collect(),
+            video_fps: None,
         })
+    }
+
+    /// Declare the frame rate of the camera videos when it is not the rate of the frames, so
+    /// `info.json` states both rates as they are.
+    pub fn set_video_fps(&mut self, fps: f64) {
+        self.video_fps = Some(fps).filter(|fps| fps.is_finite() && *fps > 0.0);
     }
 
     pub fn root(&self) -> &Path {
@@ -372,7 +382,7 @@ impl DatasetWriter {
             "task_index": {"dtype":"int64", "shape":[1], "names":null}
         });
         for key in &self.spec.camera_keys {
-            features[key] = serde_json::json!({"dtype":"video", "shape":[480,640,3], "names":["height","width","channel"], "info":{"video.fps":self.spec.fps,"video.codec":"mpeg4","video.pix_fmt":"yuv420p","video.is_depth_map":false,"has_audio":false}});
+            features[key] = serde_json::json!({"dtype":"video", "shape":[480,640,3], "names":["height","width","channel"], "info":{"video.fps":self.video_fps.unwrap_or(self.spec.fps),"video.codec":"mpeg4","video.pix_fmt":"yuv420p","video.is_depth_map":false,"has_audio":false}});
         }
         let info = serde_json::json!({
             "codebase_version":"v2.1", "robot_type":self.spec.robot_type, "fps":self.spec.fps,
@@ -900,6 +910,34 @@ mod tests {
             "{warnings:?}"
         );
     }
+    #[test]
+    fn a_video_recorded_at_another_rate_keeps_its_own_rate_in_the_metadata() {
+        let root = tmp("video-rate");
+        let key = "observation.images.operator";
+        let mut w = DatasetWriter::create(
+            &root,
+            DatasetSpec {
+                camera_keys: vec![key.into()],
+                ..spec()
+            },
+        )
+        .unwrap();
+        w.set_video_fps(10.0);
+        let mut ep = w.begin_episode("t").unwrap();
+        ep.push(FrameRecord {
+            state: vec![0.0; 3],
+            action: vec![0.0; 3],
+        })
+        .unwrap();
+        fs::write(ep.video_staging_path(key), b"not empty").unwrap();
+        w.commit(ep).unwrap();
+        let info: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("meta/info.json")).unwrap()).unwrap();
+        assert_eq!(info["fps"], 30.0);
+        assert_eq!(info["features"][key]["info"]["video.fps"], 10.0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn lock_resume_and_interrupted_commit_recovery() {
         let root = tmp("recovery");

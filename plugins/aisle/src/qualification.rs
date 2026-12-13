@@ -299,12 +299,15 @@ impl Panel {
         let pending = self.qualification.pending.is_some();
         let selected = s(v, "selected");
         let reg = !selected.is_empty();
-        let scope = if w.robot == Robot::Nano {
-            "Nano · three floor cubes to the coffee table · 45 of 50 hidden layouts · zero guard bypasses"
+        let scope = if let Some(desc) = v["suite_description"].as_str().filter(|s| !s.is_empty()) {
+            format!("{} · {desc}", w.robot.name())
         } else {
-            "G1 · standing reach under bounded impacts · 8 corners and 12 sealed interior cases · all 20 must pass"
+            format!(
+                "{} · registered held-out simulation suite · zero guard bypasses",
+                w.robot.name()
+            )
         };
-        self.label(cx, ids!(qa_scope), scope);
+        self.label(cx, ids!(qa_scope), &scope);
         let pin = &v["package"];
         let ident = if reg {
             let inputs = v["sensors"]
@@ -331,7 +334,7 @@ impl Panel {
                 selected
             )
         } else {
-            "Choose an Octos skill in Task and prepare the reference controller to register it."
+            "Select a task skill in Task and prepare a controller to register it."
                 .into()
         };
         self.label(cx, ids!(qa_identity), &ident);
@@ -398,11 +401,11 @@ impl Panel {
         self.label(cx, ids!(qa_failures), &failures);
         self.root
             .widget(cx, ids!(qa_failure_scroll))
-            .set_visible(cx, !failures.is_empty() && w.robot != Robot::Nano);
+            .set_visible(cx, !failures.is_empty());
         let selected_case = v["failures"]
             .get(self.qualification.failed_index)
             .and_then(|row| row["index"].as_u64());
-        let development = w.robot == Robot::Nano && selected_case.is_some();
+        let development = selected_case.is_some();
         self.root
             .widget(cx, ids!(qa_development))
             .set_visible(cx, development);
@@ -485,7 +488,6 @@ impl Panel {
                 ids!(qa_replay_case),
                 development
                     && w.prepared.is_some()
-                    && w.plan["kind"] == "table-transfer"
                     && w.plan["spec_skill"].is_object(),
             ),
             (ids!(qa_refresh), true),

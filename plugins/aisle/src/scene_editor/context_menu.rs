@@ -184,7 +184,7 @@ impl SceneEditorPane {
             }
         };
         if let Err(error) = self.dispatch_command(cx, &[], Some(command)) {
-            self.note(cx, &error);
+            self.reject(cx, &error);
         }
     }
 }

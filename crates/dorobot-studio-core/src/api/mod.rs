@@ -324,6 +324,10 @@ pub struct EpisodeStats {
 #[derive(Clone, Debug, Default)]
 pub struct PlaybackState {
     pub dataset_name: String,
+    /// Folder the recording was read from. Two exports share a name, never a folder.
+    pub dataset_path: PathBuf,
+    /// Episodes of the dataset that curation hides from `episodes`.
+    pub excluded: usize,
     pub episodes: Vec<EpisodeEntry>,
     pub selected: Option<u64>,
     pub stats: EpisodeStats,
@@ -487,6 +491,8 @@ pub enum Intent {
     CreateRig { robot_type: String, follower: String, leader: String, cameras: String, task: String, destination: String },
     OpenFolder(PathBuf),
     UndoExclude,
+    /// Show again every episode the exclusion list of the open dataset hides.
+    RestoreExcluded,
     SetLiveSource(String),
     ConnectLive(PathBuf),
     DisconnectLive,

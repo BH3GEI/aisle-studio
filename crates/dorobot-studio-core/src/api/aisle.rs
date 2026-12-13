@@ -1,5 +1,6 @@
 //! Local simulation jobs shared by the four AISLE Studio panels.
 mod room_pair;
+pub use dorobot_nexus_native::{LiveCadenceBasis, LiveViewControl, LiveViewMode, SimViewWindow};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
@@ -9,6 +10,7 @@ use std::{
     io::BufRead,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -51,7 +53,183 @@ pub fn python_command(studio: &Path) -> io::Result<Command> {
     Ok(cmd)
 }
 
-pub const REFERENCE: &str = "Inspect the left shoulder with a small positive joint movement.";
+/// Controller settings a coding agent proposed for "Ask Codex" / "Revise · Codex".
+#[derive(Debug, Default, PartialEq)]
+struct AgentProposal {
+    joint: Option<String>,
+    delta_rad: Option<f64>,
+    kp: Option<f32>,
+    kd: Option<f32>,
+    rationale: Option<String>,
+}
+
+/// Reads the coding agent's answer to a prepare / revise request. When no agent answered, or the
+/// answer holds no controller setting, the preparation fails with a message for the operator:
+/// built-in defaults are never saved as a controller in the agent's name.
+fn agent_proposal(reply: Result<String, String>) -> io::Result<AgentProposal> {
+    let reply = reply.map_err(|reason| {
+        io::Error::other(format!(
+            "No coding agent answered, so no controller was prepared ({reason})"
+        ))
+    })?;
+    let parsed: Option<Value> = reply
+        .find('{')
+        .and_then(|s| reply.rfind('}').filter(|e| *e > s).map(|e| &reply[s..=e]))
+        .and_then(|slice| serde_json::from_str::<Value>(slice).ok());
+    let number = |key: &str| parsed.as_ref().and_then(|v| v[key].as_f64());
+    let proposal = AgentProposal {
+        joint: parsed
+            .as_ref()
+            .and_then(|v| v["joint"].as_str())
+            .map(str::to_owned),
+        delta_rad: number("delta_rad"),
+        kp: number("kp").map(|x| (x as f32).clamp(1.0, 40.0)),
+        kd: number("kd").map(|x| (x as f32).clamp(0.1, 8.0)),
+        rationale: parsed
+            .as_ref()
+            .and_then(|v| v["rationale"].as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                (!reply.trim().is_empty())
+                    .then(|| reply.trim().chars().take(180).collect::<String>())
+            }),
+    };
+    if proposal.joint.is_none()
+        && proposal.delta_rad.is_none()
+        && proposal.kp.is_none()
+        && proposal.kd.is_none()
+    {
+        return Err(io::Error::other(
+            "The coding agent answered without controller settings, so no controller was prepared",
+        ));
+    }
+    Ok(proposal)
+}
+
+/// The skill pinned for `robot` in Task > Skill library, locked the way the Python worker locks
+/// it into `spec_skill` (the installed package and the identity of the runtime that runs it), or
+/// `None` when no skill is pinned. A pinned skill that cannot be locked fails the preparation:
+/// a controller is never prepared as if no skill had been chosen.
+fn lock_selected_skill(studio: &Path, state: &Path, robot: &str) -> io::Result<Option<Value>> {
+    if !state.join(format!("selected-{robot}.json")).is_file() {
+        return Ok(None);
+    }
+    let reply = python_command(studio)?
+        .arg(studio.join("tools/aisle_workbench/spec_catalog.py"))
+        .arg("lock")
+        .args(["--robot", robot, "--state"])
+        .arg(state)
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok());
+    skill_lock(reply.unwrap_or_default()).map(Some)
+}
+
+/// The safety policy a controller-synthesis question is asked under. `Full access` belongs to
+/// the agent panel, where every command is shown and logged; it is never carried over here.
+fn synthesis_policy(saved: dorobot_agent_bridge::AgentPolicy) -> dorobot_agent_bridge::AgentPolicy {
+    if saved.unrestricted_runtime() {
+        dorobot_agent_bridge::AgentPolicy::default()
+    } else {
+        saved
+    }
+}
+
+/// Reads the answer of `spec_catalog.py lock` for a pinned skill.
+fn skill_lock(reply: Value) -> io::Result<Value> {
+    if reply["spec_skill"]["package"].is_object() {
+        return Ok(reply["spec_skill"].clone());
+    }
+    Err(io::Error::other(if reply["runtime_missing"] == true {
+        "The selected skill needs the AISLE Python runtime, which is not installed. Choose Use direct AISLE in Skill library to prepare without the skill.".to_owned()
+    } else {
+        format!(
+            "The selected skill could not be attached, so no controller was prepared ({})",
+            reply["error"]
+                .as_str()
+                .unwrap_or("the skill library did not answer")
+        )
+    }))
+}
+
+#[cfg(test)]
+mod prepare_tests {
+    use super::*;
+
+    #[test]
+    fn controller_synthesis_never_inherits_full_access() {
+        use dorobot_agent_bridge::AgentPolicy;
+        assert_eq!(synthesis_policy(AgentPolicy::FullAccess), AgentPolicy::PreviewFirst);
+        assert!(!synthesis_policy(AgentPolicy::FullAccess).unrestricted_runtime());
+        for kept in [AgentPolicy::PreviewFirst, AgentPolicy::AutoApplyWithUndo, AgentPolicy::ReadOnlyAdvisor] {
+            assert_eq!(synthesis_policy(kept), kept);
+        }
+    }
+
+    #[test]
+    fn a_controller_is_credited_to_an_agent_only_when_the_agent_proposed_one() {
+        let refused = |reply: Result<&str, &str>| {
+            agent_proposal(reply.map(str::to_owned).map_err(str::to_owned))
+                .unwrap_err()
+                .to_string()
+        };
+        // No agent: the operator is told so, with the reason the bridge gave.
+        assert_eq!(
+            refused(Err("child process failed: `codex` CLI not found on PATH")),
+            "No coding agent answered, so no controller was prepared (child process failed: `codex` CLI not found on PATH)"
+        );
+        // An answer without any controller setting is not turned into the built-in defaults.
+        for reply in ["", "I cannot help with that.", "} nothing {", "{\"note\":\"none\"}"] {
+            assert_eq!(
+                refused(Ok(reply)),
+                "The coding agent answered without controller settings, so no controller was prepared",
+                "{reply:?}"
+            );
+        }
+        let proposal = agent_proposal(Ok(
+            "Here you go: {\"joint\":\"left_j2_pitch\",\"delta_rad\":-0.12,\"kp\":99,\"kd\":0.01,\"rationale\":\"stiffer\"}".into(),
+        ))
+        .unwrap();
+        assert_eq!(
+            proposal,
+            AgentProposal {
+                joint: Some("left_j2_pitch".into()),
+                delta_rad: Some(-0.12),
+                kp: Some(40.0),
+                kd: Some(0.1),
+                rationale: Some("stiffer".into()),
+            }
+        );
+        // A partial answer is still the agent's: missing settings keep their defaults later.
+        let partial = agent_proposal(Ok("{\"kp\":18}".into())).unwrap();
+        assert_eq!((partial.joint, partial.kp), (None, Some(18.0)));
+    }
+
+    #[test]
+    fn a_pinned_skill_is_attached_as_locked_or_the_preparation_is_refused() {
+        let lock = serde_json::json!({
+            "package": {"name": "aisle-nexus-task", "source": "Studio"},
+            "runtime": {"node_sha256": "abc"}
+        });
+        assert_eq!(
+            skill_lock(serde_json::json!({"spec_skill": lock.clone()})).unwrap(),
+            lock
+        );
+        let refused = |reply: Value| skill_lock(reply).unwrap_err().to_string();
+        assert!(refused(serde_json::json!({"spec_skill": null, "runtime_missing": true, "error": "No module named 'aisle'"}))
+            .starts_with("The selected skill needs the AISLE Python runtime, which is not installed."));
+        assert_eq!(
+            refused(serde_json::json!({"spec_skill": null, "error": "The installed skill differs from the selected package. Review it in Task."})),
+            "The selected skill could not be attached, so no controller was prepared (The installed skill differs from the selected package. Review it in Task.)"
+        );
+        // The helper did not run, or printed something else.
+        assert!(refused(Value::Null).contains("the skill library did not answer"));
+    }
+}
+
+pub const REFERENCE: &str = "Move the robot arm smoothly to the target workspace pose within joint limits.";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Robot {
     Nano,
@@ -180,6 +358,32 @@ pub enum Action {
     ReviewController,
     TrainReach,
     TrainGrasp,
+    SetRecordVideo(bool),
+    SetRecordVideoFps(u32),
+    CycleRecordVideoFps,
+    SetLiveViewMode(LiveViewMode),
+    SetLiveViewWindow(SimViewWindow),
+    ToggleLiveCadenceBasis,
+    CycleLiveCadenceRate,
+    SneakViewNow,
+}
+impl Action {
+    /// Settings a running job does not own. The live viewport controls are atomics the Nexus
+    /// thread reads on every physics step, and the video-trace switches only describe the next
+    /// run, so neither has to wait for the job to finish.
+    fn adjustable_while_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::SetLiveViewMode(_)
+                | Self::SetLiveViewWindow(_)
+                | Self::ToggleLiveCadenceBasis
+                | Self::CycleLiveCadenceRate
+                | Self::SneakViewNow
+                | Self::SetRecordVideo(_)
+                | Self::SetRecordVideoFps(_)
+                | Self::CycleRecordVideoFps
+        )
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObservationClock {
@@ -544,9 +748,24 @@ fn compare_transfer(
     None
 }
 
+/// The bound task document `survey/tasks/<sha>.json` under the workbench root, when it exists and
+/// still has the contents its name stands for.
+pub fn bound_task_file(root: &Path, sha: &str) -> Option<PathBuf> {
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let path = root.join("survey").join("tasks").join(format!("{sha}.json"));
+    let bytes = fs::read(&path).ok()?;
+    (format!("{:x}", Sha256::digest(&bytes)) == sha).then_some(path)
+}
+
+type NativeHandle = std::thread::JoinHandle<io::Result<()>>;
+
 enum JobRunner {
     Subprocess(Child),
-    Native(Option<std::thread::JoinHandle<io::Result<()>>>),
+    Native(Option<NativeHandle>),
+    /// A native simulation, with the switch that ends it early.
+    NativeRun(Option<NativeHandle>, Arc<dorobot_nexus_native::SimCancel>),
 }
 
 struct Job {
@@ -577,7 +796,7 @@ impl Job {
                 Ok(Some(code)) => Some(code.success()),
                 Err(_) => Some(false),
             },
-            JobRunner::Native(handle_opt) => {
+            JobRunner::Native(handle_opt) | JobRunner::NativeRun(handle_opt, _) => {
                 let done = handle_opt.as_ref().is_some_and(|h| h.is_finished());
                 if !done {
                     return None;
@@ -608,7 +827,7 @@ impl Job {
     fn pid(&self) -> u32 {
         match &self.runner {
             JobRunner::Subprocess(c) => c.id(),
-            JobRunner::Native(_) => std::process::id(),
+            JobRunner::Native(_) | JobRunner::NativeRun(..) => std::process::id(),
         }
     }
     fn stop(&mut self) {
@@ -626,6 +845,24 @@ impl Job {
             JobRunner::Native(handle_opt) => {
                 let _ = handle_opt.take();
             }
+            JobRunner::NativeRun(handle_opt, cancel) => {
+                // The simulation ends within one physics step and publishes nothing. When its
+                // result was already being published the stop comes too late: wait those few
+                // file writes out, so the caller keeps the committed outcome.
+                if !cancel.cancel() {
+                    while handle_opt.as_ref().is_some_and(|h| !h.is_finished()) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    let _ = self.try_finish();
+                }
+            }
+        }
+    }
+    /// The thread of a simulation that was told to stop and is still winding down.
+    fn retire(&mut self) -> Option<NativeHandle> {
+        match &mut self.runner {
+            JobRunner::NativeRun(handle_opt, _) => handle_opt.take(),
+            _ => None,
         }
     }
 }
@@ -685,6 +922,9 @@ pub struct Workbench {
     exports: std::collections::BTreeMap<PathBuf, PathBuf>,
     pub background_period_s: f32,
     pub observation_clock: ObservationClock,
+    pub record_video: bool,
+    pub record_video_fps: u32,
+    pub live_view: Arc<LiveViewControl>,
     pub worker_sample: Option<PathBuf>,
     pub workers_open: bool,
     pub fleet: Value,
@@ -694,6 +934,8 @@ pub struct Workbench {
     worker_action: WorkerAction,
     watcher: Option<Job>,
     job: Option<Job>,
+    /// A stopped simulation that may still be inside its last physics step.
+    retired_run: Option<NativeHandle>,
     root: PathBuf,
 }
 impl Default for Workbench {
@@ -763,6 +1005,9 @@ impl Workbench {
             exports: Default::default(),
             background_period_s: 1.0,
             observation_clock: ObservationClock::Simulation,
+            record_video: true,
+            record_video_fps: 20,
+            live_view: Arc::new(LiveViewControl::default()),
             worker_sample: None,
             workers_open: false,
             fleet: read(&root, "worker-selection.json").unwrap_or_default(),
@@ -772,6 +1017,7 @@ impl Workbench {
             worker_action: WorkerAction::Connect,
             watcher: None,
             job: None,
+            retired_run: None,
             root,
         };
         if let Ok(entries) = fs::read_dir(&w.root) {
@@ -892,9 +1138,26 @@ impl Workbench {
         Ok(())
     }
     fn setup_file(&self) -> String { format!("{}-setup.json", self.robot.name()) }
+    fn setup_json(&self) -> Value {
+        serde_json::json!({
+            "compliant": self.compliant,
+            "impact": self.impact,
+            "compact_visuals": self.compact_visuals,
+            "onboard_context": self.onboard_context,
+            "record_video": self.record_video,
+            "record_video_fps": self.record_video_fps,
+            "live_view_mode": self.live_view.mode() as u8,
+            "live_view_window": self.live_view.window() as u8,
+            "live_cadence_basis": self.live_view.cadence_basis() as u8,
+            "live_target_fps": self.live_view.target_fps(),
+            "live_step_stride": self.live_view.sim_step_stride() as u32,
+        })
+    }
+    fn persist_setup(&self) -> io::Result<()> {
+        save_selection(&self.root, &self.setup_file(), &self.setup_json())
+    }
     fn store_setup(&mut self, key: &str, value: bool) -> io::Result<()> {
-        let mut setup = serde_json::json!({"compliant": self.compliant, "impact": self.impact,
-            "compact_visuals": self.compact_visuals, "onboard_context": self.onboard_context});
+        let mut setup = self.setup_json();
         setup[key] = Value::Bool(value);
         save_selection(&self.root, &self.setup_file(), &setup)?;
         self.apply_setup(&setup);
@@ -905,6 +1168,27 @@ impl Workbench {
         self.impact = setup["impact"].as_bool().unwrap_or(false);
         self.compact_visuals = setup["compact_visuals"].as_bool().unwrap_or(false);
         self.onboard_context = setup["onboard_context"].as_bool().unwrap_or(false);
+        self.record_video = setup["record_video"].as_bool().unwrap_or(true);
+        self.record_video_fps = setup["record_video_fps"]
+            .as_u64()
+            .map(|v| (v as u32).clamp(1, 60))
+            .unwrap_or(20);
+        if let Some(m) = setup["live_view_mode"].as_u64() {
+            self.live_view.set_mode(LiveViewMode::from_u8(m as u8));
+        }
+        if let Some(w) = setup["live_view_window"].as_u64() {
+            self.live_view.set_window(SimViewWindow::from_u8(w as u8));
+        }
+        if let Some(b) = setup["live_cadence_basis"].as_u64() {
+            self.live_view
+                .set_cadence_basis(LiveCadenceBasis::from_u8(b as u8));
+        }
+        if let Some(fps) = setup["live_target_fps"].as_u64() {
+            self.live_view.set_target_fps(fps as u32);
+        }
+        if let Some(stride) = setup["live_step_stride"].as_u64() {
+            self.live_view.set_sim_step_stride(stride as u32);
+        }
     }
     fn restore_profile(&mut self) {
         let setup = read(&self.root, &self.setup_file()).unwrap_or_default();
@@ -1278,12 +1562,32 @@ impl Workbench {
                 let robot_cal = self.robot_calibration.clone();
                 let studio_root = crate::runtime::root();
                 let profile_path = crate::runtime::user_data().join("agent_profile.json");
-                let attach_camera_profile = move |dir: &Path| {
-                    if robot_cal.is_object() {
-                        let ctrl_path = dir.join("controller.json");
-                        if let Ok(raw) = fs::read_to_string(&ctrl_path) {
-                            if let Ok(mut doc) = serde_json::from_str::<Value>(&raw) {
+                let active_bound_sha = crate::survey::Survey::new(self.root.join("survey"))
+                    .active_task_for(self.robot.name())
+                    .ok()
+                    .flatten()
+                    .map(|(sha, _)| sha);
+                let skill_state = self.root.join("spec-skills");
+                let skill_studio = studio_root.clone();
+                let skill_robot = robot.clone();
+                let attach_camera_profile = move |dir: &Path, spec_skill: Option<Value>| {
+                    let ctrl_path = dir.join("controller.json");
+                    if let Ok(raw) = fs::read_to_string(&ctrl_path) {
+                        if let Ok(mut doc) = serde_json::from_str::<Value>(&raw) {
+                            let mut dirty = false;
+                            if let Some(lock) = spec_skill {
+                                doc["spec_skill"] = lock;
+                                dirty = true;
+                            }
+                            if robot_cal.is_object() {
                                 doc["robot_camera_profile"] = robot_cal.clone();
+                                dirty = true;
+                            }
+                            if let Some(sha) = &active_bound_sha {
+                                doc["bound_task_sha256"] = Value::String(sha.clone());
+                                dirty = true;
+                            }
+                            if dirty {
                                 if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
                                     let _ = fs::write(&ctrl_path, bytes);
                                 }
@@ -1294,12 +1598,16 @@ impl Workbench {
                 let handle = std::thread::Builder::new()
                     .name("aisle-native-prepare".into())
                     .spawn(move || {
+                        // A skill pinned in Skill library goes into the controller, as the
+                        // Python worker does it; checked first, so nothing is prepared without it.
+                        let spec_skill =
+                            lock_selected_skill(&skill_studio, &skill_state, &skill_robot)?;
                         if planner == Planner::Reference {
                             dorobot_nexus_native::prepare_controller(
                                 &robot, &urdf_path, &task, &provider, &run_dir, None, None, None,
                                 None, None,
                             )?;
-                            attach_camera_profile(&run_dir);
+                            attach_camera_profile(&run_dir, spec_skill);
                             return Ok(());
                         }
                         // Unified native coding-agent AISLE prepare/revise loop (NO MCP, NO Python!):
@@ -1316,6 +1624,11 @@ impl Workbench {
                                 .ok()
                             })
                             .unwrap_or_default();
+                        // This one question needs an answer and nothing else, and what the
+                        // agent runs while answering is not shown to the operator: it is always
+                        // asked in the read-only sandbox, whatever policy the panel agent has.
+                        profile.policy = synthesis_policy(profile.policy);
+                        profile.yolo_runtimes.clear();
                         profile.runtime = match planner {
                             Planner::OctosDeepSeek => dorobot_agent_bridge::RuntimeKind::Octos,
                             _ => profile.runtime,
@@ -1337,18 +1650,24 @@ impl Workbench {
                             })
                             .unwrap_or_else(|| "none (first synthesis)".into());
                         let repair_guidance = if feedback.is_some() {
-                            "CRITICAL REPAIR MODE: The prior trial FAILED. IGNORE any intentionally weak/low gain or stress-test constraint in the original Task text that caused the failure. Keep the same joint and requested delta_rad, and output REPAIRED gains — specifically, for compliant fixtures (which scale effective Kp by 0.72 with lower motor damping), use high stiffness kp between 34.0 and 40.0 and low kd between 0.15 and 0.35 (for standard fixtures use kp 22.0-30.0, kd 0.3-0.5) so the joint settles within 0.015 rad tolerance in 121 steps!"
+                            "REPAIR MODE: The prior trial failed. Keep the requested joint and target displacement, and tune kp/kd using the recorded tracking error and fixture stiffness so the joint settles accurately within tolerance."
                         } else {
                             "Honor any explicit kp, kd, joint, or delta_rad requested in the Task verbatim when valid."
+                        };
+                        let joint_guidance = if robot.eq_ignore_ascii_case("G1") {
+                            "Joint selection rule: for arm manipulation tasks, prefer an articulated arm joint (e.g. left_shoulder_pitch_joint) unless another joint is explicitly requested."
+                        } else {
+                            "Joint selection rule: for arm manipulation tasks, prefer an articulated arm joint (e.g. left_j2_pitch) rather than camera or wheel joints unless explicitly requested."
                         };
                         let prompt = format!(
                             "You are the AISLE robotics controller synthesizer for {robot}.\n\
                              Task: {task}\n\
                              Available URDF joints: {joints_csv}\n\
+                             {joint_guidance}\n\
                              Prior trial feedback:\n{feedback_summary}\n\
                              {repair_guidance}\n\
                              Respond with ONLY a single JSON object (no markdown): \
-                             {{\"joint\":\"<joint_name>\",\"delta_rad\":0.10,\"kp\":14.0,\"kd\":0.45,\"rationale\":\"<1 sentence>\"}}"
+                             {{\"joint\":\"<joint_name>\",\"delta_rad\":0.10,\"kp\":22.0,\"kd\":0.45,\"rationale\":\"<1 sentence>\"}}"
                         );
                         let (tx, _rx) = std::sync::mpsc::channel();
                         let reply = dorobot_agent_bridge::run_native_turn(
@@ -1359,35 +1678,10 @@ impl Workbench {
                             &tx,
                             || {},
                         )
-                        .unwrap_or_default();
-
-                        // Extract JSON block if present; fall back safely to URDF-validated defaults.
-                        let parsed_val: Option<Value> = reply
-                            .find('{')
-                            .and_then(|s| reply.rfind('}').map(|e| &reply[s..=e]))
-                            .and_then(|slice| serde_json::from_str::<Value>(slice).ok());
-                        let custom_joint = parsed_val
-                            .as_ref()
-                            .and_then(|v| v["joint"].as_str())
-                            .map(str::to_owned);
-                        let custom_delta = parsed_val.as_ref().and_then(|v| v["delta_rad"].as_f64());
-                        let kp = parsed_val
-                            .as_ref()
-                            .and_then(|v| v["kp"].as_f64())
-                            .map(|x| (x as f32).clamp(1.0, 40.0));
-                        let kd = parsed_val
-                            .as_ref()
-                            .and_then(|v| v["kd"].as_f64())
-                            .map(|x| (x as f32).clamp(0.1, 8.0));
-                        let rationale = parsed_val
-                            .as_ref()
-                            .and_then(|v| v["rationale"].as_str())
-                            .map(str::to_owned)
-                            .or_else(|| {
-                                (!reply.trim().is_empty()).then(|| {
-                                    reply.trim().chars().take(180).collect::<String>()
-                                })
-                            });
+                        .map_err(|e| e.to_string());
+                        // No answer, or one without controller settings, fails the job: the
+                        // operator reads why, and no default controller is saved for the agent.
+                        let proposal = agent_proposal(reply)?;
 
                         dorobot_nexus_native::prepare_controller(
                             &robot,
@@ -1395,13 +1689,13 @@ impl Workbench {
                             &task,
                             profile.runtime.default_binary(),
                             &run_dir,
-                            custom_joint.as_deref(),
-                            custom_delta,
-                            kp,
-                            kd,
-                            rationale,
+                            proposal.joint.as_deref(),
+                            proposal.delta_rad,
+                            proposal.kp,
+                            proposal.kd,
+                            proposal.rationale,
                         )?;
-                        attach_camera_profile(&run_dir);
+                        attach_camera_profile(&run_dir, spec_skill);
                         Ok(())
                     });
                 let Ok(handle) = handle else {
@@ -1425,19 +1719,33 @@ impl Workbench {
                         )))
                     }
                 };
+                // A controller prepared for a bound task runs in the scene revision of that task
+                // (`bound_task_sha256` names its content-addressed file), whatever the Scene
+                // editor shows now. A controller with no bound task runs in the editor layout.
+                let bound_scene_path = match self.plan["bound_task_sha256"].as_str() {
+                    Some(sha) => match bound_task_file(&self.root, sha) {
+                        Some(path) => Some(path),
+                        None => {
+                            return Some(Err(io::Error::other(
+                                "The scene task this controller was prepared for is missing or was changed. Prepare a new controller in Task.",
+                            )))
+                        }
+                    },
+                    None => None,
+                };
                 if let Err(e) = fs::create_dir_all(&out_dir) {
                     return Some(Err(e));
                 }
-                let bound_scene_path = crate::survey::Survey::new(self.root.join("survey"))
-                    .active_task_for(self.robot.name())
-                    .ok()
-                    .flatten()
-                    .map(|(_, p)| p);
                 let fixture = if self.compliant {
                     "compliant".to_owned()
                 } else {
                     "standard".to_owned()
                 };
+                let env_path = {
+                    let p = self.root.join("nexus-env.json");
+                    p.is_file().then_some(p)
+                };
+                let cancel = Arc::new(dorobot_nexus_native::SimCancel::default());
                 let req = dorobot_nexus_native::NativeSimRequest {
                     robot,
                     urdf_path,
@@ -1445,10 +1753,23 @@ impl Workbench {
                     fixture,
                     out_dir: out_dir.clone(),
                     bound_scene_path,
+                    env_path,
+                    record_video: self.record_video,
+                    record_fps: self.record_video_fps,
+                    live_view: Some(self.live_view.clone()),
+                    cancel: Some(cancel.clone()),
+                    robot_trace: false,
                 };
+                // A run stopped a moment ago may still be inside its last physics step. The new
+                // run starts at once for the operator and simulates as soon as that one is gone,
+                // so two simulations never overlap.
+                let previous = self.retired_run.take();
                 let handle = std::thread::Builder::new()
                     .name("aisle-native-nexus-run".into())
                     .spawn(move || {
+                        if let Some(previous) = previous {
+                            let _ = previous.join();
+                        }
                         dorobot_nexus_native::run_native_simulation(&req)?;
                         Ok(())
                     });
@@ -1461,7 +1782,7 @@ impl Workbench {
                 self.select_run(out_dir.clone());
                 self.status = running_status.to_owned();
                 self.job = Some(Job {
-                    runner: JobRunner::Native(Some(handle)),
+                    runner: JobRunner::NativeRun(Some(handle), cancel),
                     dir: out_dir,
                     op,
                     last: Instant::now(),
@@ -1706,7 +2027,7 @@ impl Workbench {
             }
             cmd.arg("--bound-task").arg(path).arg("--bound-task-sha256").arg(sha);
         }else if (op=="run"||submitting) && self.plan["bound_task_sha256"].is_string(){
-            return Err(io::Error::other("Select this controller’s scene task or prepare a controller for the built-in scene"));
+            return Err(io::Error::other("Select this controller’s bound task or prepare a new controller for the active scene"));
         }
         if active_bound.is_none() && (op == "room" || ((op == "run" || submitting) && mobile) || capture_onboard) {
             if let Some(path) = &self.room_path {
@@ -1817,6 +2138,9 @@ impl Workbench {
         if matches!(action, Action::Stop) {
             if let Some(mut j) = self.job.take() {
                 j.stop();
+                if let Some(winding_down) = j.retire() {
+                    self.retired_run = Some(winding_down);
+                }
                 if j.dir.join(j.artifact()).is_file() {
                     self.finish(j, true);
                 } else if j.dir.join("error.json").is_file() {
@@ -1849,10 +2173,13 @@ impl Workbench {
             }
             return;
         }
-        if self.busy() {
+        let busy = self.busy();
+        if busy && !action.adjustable_while_busy() {
             return;
         }
-        self.error = None;
+        if !busy {
+            self.error = None;
+        }
         let result = match action {
             Action::Select(r) if self.robot != r => {
                 save_selection(&self.root, "task-robot.json", &Value::from(r.name())).map(|()| {
@@ -1914,6 +2241,10 @@ impl Workbench {
             Action::Evaluate { archive, baseline } => {
                 self.evaluation_archive = archive;
                 self.evaluation_baseline = baseline;
+                // The card presents the verdict of the paths just asked for: none until this
+                // evaluation ends, and none when it fails.
+                self.evaluation = Value::Null;
+                self.failure_index = 0;
                 self.launch("evaluate", Planner::Reference, None)
             }
             Action::ImportCalibration(path) if self.robot == Robot::Nano && !path.as_os_str().is_empty() => {
@@ -2088,11 +2419,102 @@ impl Workbench {
                     Ok(())
                 }
             }
+            Action::SetRecordVideo(on) => {
+                self.record_video = on;
+                self.note_setting(if on {
+                    format!("Video trace enabled ({} fps) for next run", self.record_video_fps)
+                } else {
+                    "Video trace disabled (curve-only fast recording)".into()
+                });
+                self.persist_setup()
+            }
+            Action::SetRecordVideoFps(fps) => {
+                self.record_video_fps = fps.clamp(1, 60);
+                self.note_setting(format!("Video trace rate set to {} fps", self.record_video_fps));
+                self.persist_setup()
+            }
+            Action::CycleRecordVideoFps => {
+                self.record_video_fps = match self.record_video_fps {
+                    5 => 10,
+                    10 => 20,
+                    20 => 30,
+                    _ => 5,
+                };
+                self.note_setting(format!("Video trace rate set to {} fps", self.record_video_fps));
+                self.persist_setup()
+            }
+            Action::SetLiveViewMode(mode) => {
+                self.live_view.set_mode(mode);
+                if mode == LiveViewMode::Sneak {
+                    self.live_view.request_sneak();
+                }
+                self.note_setting(self.live_view.summary());
+                self.persist_setup()
+            }
+            Action::SetLiveViewWindow(win) => {
+                self.live_view.set_window(win);
+                self.note_setting(self.live_view.summary());
+                self.persist_setup()
+            }
+            Action::ToggleLiveCadenceBasis => {
+                let next = match self.live_view.cadence_basis() {
+                    LiveCadenceBasis::Fps => LiveCadenceBasis::SimSteps,
+                    LiveCadenceBasis::SimSteps => LiveCadenceBasis::Fps,
+                };
+                self.live_view.set_cadence_basis(next);
+                self.note_setting(self.live_view.summary());
+                self.persist_setup()
+            }
+            Action::CycleLiveCadenceRate => {
+                match self.live_view.cadence_basis() {
+                    LiveCadenceBasis::Fps => {
+                        let next = match self.live_view.target_fps() {
+                            5 => 10,
+                            10 => 20,
+                            20 => 30,
+                            30 => 60,
+                            _ => 5,
+                        };
+                        self.live_view.set_target_fps(next);
+                    }
+                    LiveCadenceBasis::SimSteps => {
+                        let next = match self.live_view.sim_step_stride() {
+                            1 => 2,
+                            2 => 5,
+                            5 => 10,
+                            10 => 20,
+                            _ => 1,
+                        };
+                        self.live_view.set_sim_step_stride(next);
+                    }
+                }
+                self.note_setting(self.live_view.summary());
+                self.persist_setup()
+            }
+            Action::SneakViewNow => {
+                if self.live_view.mode() == LiveViewMode::Off {
+                    self.live_view.set_mode(LiveViewMode::Sneak);
+                }
+                self.live_view.request_sneak();
+                self.note_setting(format!(
+                    "Sneak peek requested · {}",
+                    self.live_view.window().label()
+                ));
+                Ok(())
+            }
             Action::Stop => unreachable!(),
         };
-        if let Err(e) = result {
+        // A setting changed mid-job is already in effect; failing to save it for the next launch
+        // must not be reported as the running job's error.
+        if let (Err(e), false) = (result, busy) {
             self.status = e.to_string();
             self.error = Some(self.status.clone());
+        }
+    }
+    /// Report a settings change in the status line unless a running job owns that line.
+    fn note_setting(&mut self, text: String) {
+        if !self.busy() {
+            self.status = text;
         }
     }
     fn stop_watch(&mut self) {
@@ -2373,17 +2795,34 @@ fn export_native_lerobot_dataset(trial: &Path, out_dir: &Path) -> io::Result<()>
         Vec::new()
     };
 
+    let video_fps = result["video_fps"]
+        .as_u64()
+        .or_else(|| recording["fps"].as_u64())
+        .map(|v| (v as u32).clamp(1, 60))
+        .unwrap_or(20);
+    // The dataset's clock is the simulation's: every frame carries the physics time of its
+    // sample and `fps` is the rate of those samples. The video trace keeps its own rate.
+    let calibration: Value = read(trial, "calibration.json").unwrap_or_default();
+    let step_s = [&source, &calibration]
+        .iter()
+        .find_map(|v| v["physics_dt_s"].as_f64().filter(|dt| dt.is_finite() && *dt > 0.))
+        .unwrap_or(0.01);
+    let (timestamps, sample_fps) =
+        recording_time_base(samples, step_s, recording["fps"].as_f64());
     let dataset_dir = out_dir.join("dataset");
     let mut writer = DatasetWriter::create(
         &dataset_dir,
         DatasetSpec {
             robot_type: robot_type.to_owned(),
-            fps: 20.0,
+            fps: sample_fps,
             camera_keys: camera_keys.clone(),
             joint_names: joints,
         },
     )
     .map_err(|e| io::Error::other(format!("DatasetWriter::create failed: {e}")))?;
+    if has_ffmpeg {
+        writer.set_video_fps(video_fps as f64);
+    }
 
     let mut ep = writer
         .begin_episode(task_desc)
@@ -2394,11 +2833,12 @@ fn export_native_lerobot_dataset(trial: &Path, out_dir: &Path) -> io::Result<()>
         if let Some(p) = video_dst.parent() {
             fs::create_dir_all(p)?;
         }
+        let fps_arg = video_fps.to_string();
         let status = Command::new("ffmpeg")
             .args([
                 "-y",
                 "-framerate",
-                "20",
+                &fps_arg,
                 "-i",
                 &cam_dir.join("%06d.png").to_string_lossy(),
                 "-c:v",
@@ -2417,7 +2857,7 @@ fn export_native_lerobot_dataset(trial: &Path, out_dir: &Path) -> io::Result<()>
         }
     }
 
-    for sample in samples {
+    for (sample, timestamp) in samples.iter().zip(timestamps) {
         let state: Vec<f32> = sample["state"]
             .as_array()
             .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect())
@@ -2426,7 +2866,7 @@ fn export_native_lerobot_dataset(trial: &Path, out_dir: &Path) -> io::Result<()>
             .as_array()
             .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect())
             .unwrap_or_default();
-        ep.push(FrameRecord { state, action })
+        ep.push_at(FrameRecord { state, action }, timestamp)
             .map_err(|e| io::Error::other(format!("push frame failed: {e}")))?;
     }
 
@@ -2444,9 +2884,10 @@ fn export_native_lerobot_dataset(trial: &Path, out_dir: &Path) -> io::Result<()>
         .unwrap_or(1);
     let aisle_meta = serde_json::json!({
         "trial": trial_name,
-        "physics_step_s": 0.01,
+        "physics_step_s": step_s,
         "first_physics_step": first_step,
         "operator_camera": if has_ffmpeg { Value::String("observation.images.operator".into()) } else { Value::Null },
+        "operator_camera_fps": if has_ffmpeg { Value::from(video_fps) } else { Value::Null },
         "controller_hash": result["controller_hash"],
         "controller_provider": controller["provider"],
         "policy_model": Value::Null,
@@ -2467,6 +2908,45 @@ fn export_native_lerobot_dataset(trial: &Path, out_dir: &Path) -> io::Result<()>
         .map_err(io::Error::other)?,
     )?;
     Ok(())
+}
+
+/// Simulation clock of a recording: for every sample the seconds of physics time since the
+/// first one, and the rate at which the samples were taken. Samples carry the physics step
+/// they were read at; a recording without usable steps is evenly spaced at its own rate.
+fn recording_time_base(
+    samples: &[Value],
+    step_s: f64,
+    recorded_fps: Option<f64>,
+) -> (Vec<Option<f64>>, f64) {
+    let recorded_fps = recorded_fps
+        .filter(|fps| fps.is_finite() && *fps > 0.)
+        .unwrap_or(20.0);
+    let steps = samples
+        .iter()
+        .map(|s| s["step"].as_u64())
+        .collect::<Option<Vec<_>>>()
+        .filter(|steps| !steps.is_empty() && steps.windows(2).all(|w| w[0] < w[1]));
+    let Some(steps) = steps else {
+        return (vec![None; samples.len()], recorded_fps);
+    };
+    // Whole steps per second where the step allows it, so 35 steps of 10 ms are exactly 0.35 s.
+    let steps_per_s = 1.0 / step_s;
+    let steps_per_s = if (steps_per_s - steps_per_s.round()).abs() < 1e-6 {
+        steps_per_s.round()
+    } else {
+        steps_per_s
+    };
+    // The usual spacing gives the rate; the run's last step may close a shorter interval.
+    let mut strides: Vec<u64> = steps.windows(2).map(|w| w[1] - w[0]).collect();
+    strides.sort_unstable();
+    let fps = strides
+        .get(strides.len() / 2)
+        .map_or(recorded_fps, |stride| steps_per_s / *stride as f64);
+    let stamps = steps
+        .iter()
+        .map(|step| Some((step - steps[0]) as f64 / steps_per_s))
+        .collect();
+    (stamps, fps)
 }
 
 #[derive(Clone, Debug)]
@@ -2494,6 +2974,18 @@ fn wilson_interval_95(successes: usize, total: usize) -> [f64; 2] {
 }
 
 fn load_native_cohort(path: &Path) -> io::Result<(String, String, Vec<NativeCase>)> {
+    if path.is_file() && path.file_name().and_then(|n| n.to_str()) != Some("batch.json") {
+        // The only single file that stands for a batch is its own `batch.json`.
+        let zip = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+        return Err(io::Error::other(if zip {
+            format!(
+                "A ZIP archive cannot be verified here. Unpack {} and choose the unpacked batch folder or its batch.json.",
+                path.display()
+            )
+        } else {
+            format!("{} is not a batch. Choose a batch folder or its batch.json.", path.display())
+        }));
+    }
     let dir = if path.is_file() && path.file_name().and_then(|n| n.to_str()) == Some("batch.json") {
         path.parent().unwrap_or(path).to_path_buf()
     } else {
@@ -2960,6 +3452,62 @@ mod tests {
     }
 
     #[test]
+    fn exported_episode_runs_on_the_simulation_clock_whatever_the_video_rate() {
+        // 25 samples, one every 5 physics steps of 10 ms: 1.2 s of simulation at 20 Hz.
+        let steps: Vec<u64> = (0..25).map(|i| 1 + 5 * i).collect();
+        let row = |step: &u64| serde_json::json!({"step": step, "state": [0.0, 0.1], "action": [0.0, 0.2]});
+        for video_fps in [5, 10, 20, 30] {
+            let run = fixture("export-clock");
+            let out = fixture("export-clock-out");
+            fs::write(
+                run.join("recording.json"),
+                serde_json::json!({"fps": video_fps, "joints": ["a", "b"],
+                    "samples": steps.iter().map(row).collect::<Vec<_>>()})
+                .to_string(),
+            )
+            .unwrap();
+            fs::write(
+                run.join("result.json"),
+                serde_json::json!({"robot": "Nano", "video_fps": video_fps}).to_string(),
+            )
+            .unwrap();
+            export_native_lerobot_dataset(&run, &out).unwrap();
+            let dataset = crate::data::LeRobotDataset::open(out.join("dataset")).unwrap();
+            assert_eq!(dataset.info.fps, 20.0, "video trace at {video_fps} fps");
+            let frames = dataset.load_episode(0).unwrap().frames;
+            assert_eq!(frames.len(), 25);
+            for (i, frame) in frames.iter().enumerate() {
+                assert_eq!(frame.timestamp, i as f64 / 20.0, "frame {i} at {video_fps} fps");
+            }
+            assert_eq!(frames[24].timestamp, 1.2);
+            let meta = read(&out.join("dataset/meta"), "aisle.json").unwrap();
+            assert_eq!(meta["physics_step_s"], 0.01);
+            assert_eq!(meta["first_physics_step"], 1);
+            fs::remove_dir_all(run).unwrap();
+            fs::remove_dir_all(out).unwrap();
+        }
+    }
+
+    #[test]
+    fn recording_clock_follows_the_recorded_steps() {
+        let rows = |steps: &[u64]| steps.iter().map(|s| serde_json::json!({"step": s})).collect::<Vec<_>>();
+        // The run's last step closes a shorter interval: stamped where it was taken, rate unchanged.
+        let (stamps, fps) = recording_time_base(&rows(&[1, 6, 11, 16, 18]), 0.01, Some(10.0));
+        assert_eq!(fps, 20.0);
+        assert_eq!(stamps, [0.0, 0.05, 0.1, 0.15, 0.17].map(Some).to_vec());
+        // A 5 ms physics step with a sample every 20 steps is 10 Hz.
+        let (stamps, fps) = recording_time_base(&rows(&[20, 40, 60]), 0.005, Some(10.0));
+        assert_eq!(fps, 10.0);
+        assert_eq!(stamps, [0.0, 0.1, 0.2].map(Some).to_vec());
+        // Without usable steps the frames are evenly spaced at the recording's own rate.
+        let unordered = recording_time_base(&rows(&[20, 60, 40]), 0.01, Some(5.0));
+        assert_eq!(unordered, (vec![None; 3], 5.0));
+        let bare = [serde_json::json!({}), serde_json::json!({})];
+        assert_eq!(recording_time_base(&bare, 0.01, None), (vec![None; 2], 20.0));
+        assert_eq!(recording_time_base(&rows(&[7]), 0.01, Some(30.0)), (vec![Some(0.0)], 30.0));
+    }
+
+    #[test]
     fn finished_controller_comparison_must_match_the_current_selection() {
         let root = tempfile::tempdir().unwrap();
         let mut workbench = Workbench::with_root(root.path().to_owned());
@@ -3018,6 +3566,69 @@ mod tests {
     }
 
     #[test]
+    fn live_view_and_trace_settings_apply_while_a_run_is_in_flight() {
+        let dir = fixture("live-settings");
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || -> io::Result<()> {
+            let _ = gate.recv();
+            Ok(())
+        });
+        let mut w = Workbench::with_root(dir.clone());
+        w.status = "Running · Nano · run".into();
+        w.job = Some(Job {
+            runner: JobRunner::Native(Some(worker)),
+            dir: dir.clone(),
+            op: "run",
+            last: Instant::now(),
+        });
+        assert!(w.busy());
+        // What the running Nexus thread holds.
+        let shared = w.live_view.clone();
+
+        w.dispatch(Action::SetLiveViewWindow(SimViewWindow::TopDown));
+        w.dispatch(Action::ToggleLiveCadenceBasis);
+        w.dispatch(Action::CycleLiveCadenceRate);
+        assert_eq!(shared.window(), SimViewWindow::TopDown);
+        assert_eq!(shared.cadence_basis(), LiveCadenceBasis::SimSteps);
+        assert_eq!(shared.sim_step_stride(), 10);
+
+        w.dispatch(Action::SetLiveViewMode(LiveViewMode::Sneak));
+        assert_eq!(shared.mode(), LiveViewMode::Sneak);
+        assert!(shared.take_sneak_request(), "switching to Sneak view mid-run shows a frame");
+        w.dispatch(Action::SneakViewNow);
+        assert!(shared.take_sneak_request(), "Sneak peek reaches the running simulation");
+        w.dispatch(Action::SetLiveViewMode(LiveViewMode::Off));
+        assert_eq!(shared.mode(), LiveViewMode::Off);
+
+        // The video-trace switches describe the next run, so a task picked mid-run still lands.
+        w.dispatch(Action::SetRecordVideo(false));
+        w.dispatch(Action::SetRecordVideoFps(10));
+        assert!(!w.record_video);
+        assert_eq!(w.record_video_fps, 10);
+
+        // The job keeps the status line, the changes are saved, and other actions still wait.
+        assert_eq!(w.status, "Running · Nano · run");
+        assert!(w.error.is_none());
+        let saved = read(&dir, "Nano-setup.json").expect("setup saved mid-run");
+        assert_eq!(saved["live_view_mode"], LiveViewMode::Off as u8);
+        assert_eq!(saved["live_view_window"], SimViewWindow::TopDown as u8);
+        assert_eq!(saved["record_video"], false);
+        assert_eq!(saved["record_video_fps"], 10);
+        w.dispatch(Action::Select(Robot::G1));
+        assert_eq!(w.robot, Robot::Nano);
+
+        release.send(()).unwrap();
+        if let Some(Job {
+            runner: JobRunner::Native(Some(handle)),
+            ..
+        }) = w.job.take()
+        {
+            handle.join().unwrap().unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn stopping_after_result_publication_retains_only_the_committed_outcome() {
         let dir = fixture("stop");
         fs::write(
@@ -3041,6 +3652,100 @@ mod tests {
         assert!(w.status.starts_with("Completed"));
         assert_eq!(w.evidence["task_success"], true);
         assert!(!dir.join("stopped.json").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stopping_a_native_run_ends_its_simulation_and_keeps_the_thread_until_it_is_gone() {
+        let dir = fixture("stop-native");
+        let cancel = Arc::new(dorobot_nexus_native::SimCancel::default());
+        let seen = cancel.clone();
+        // What the simulation loop does with the switch: it ends at the next step, with no result.
+        let worker = std::thread::spawn(move || -> io::Result<()> {
+            while !seen.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(io::Error::new(io::ErrorKind::Interrupted, "Stopped by operator before the run finished"))
+        });
+        let mut w = Workbench::with_root(dir.clone());
+        w.job = Some(Job {
+            runner: JobRunner::NativeRun(Some(worker), cancel.clone()),
+            dir: dir.clone(),
+            op: "run",
+            last: Instant::now(),
+        });
+        assert!(w.busy());
+        w.dispatch(Action::Stop);
+        assert!(cancel.is_cancelled(), "Stop reaches the simulation loop");
+        assert!(!w.busy(), "the next run can start at once");
+        assert_eq!(w.status, "Stopped by operator");
+        assert!(dir.join("stopped.json").is_file() && !dir.join("result.json").exists());
+        // The next run waits for this thread, so two simulations never overlap.
+        let winding_down = w.retired_run.take().expect("the stopped simulation is kept until it is gone");
+        assert_eq!(winding_down.join().unwrap().unwrap_err().kind(), io::ErrorKind::Interrupted);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_bound_task_file_is_found_only_while_it_has_the_contents_its_name_stands_for() {
+        let dir = fixture("bound-task");
+        let body = br#"{"scene":{"instances":[]}}"#;
+        let sha = format!("{:x}", Sha256::digest(body));
+        let tasks = dir.join("survey/tasks");
+        fs::create_dir_all(&tasks).unwrap();
+        assert_eq!(bound_task_file(&dir, &sha), None, "not saved yet");
+        fs::write(tasks.join(format!("{sha}.json")), body).unwrap();
+        assert_eq!(bound_task_file(&dir, &sha), Some(tasks.join(format!("{sha}.json"))));
+        assert_eq!(bound_task_file(&dir, "../../etc/passwd"), None);
+        assert_eq!(bound_task_file(&dir, &sha[..63]), None);
+        fs::write(tasks.join(format!("{sha}.json")), br#"{"scene":{"instances":[1]}}"#).unwrap();
+        assert_eq!(bound_task_file(&dir, &sha), None, "edited after it was bound");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_evaluation_leaves_no_earlier_verdict_on_the_card() {
+        let dir = fixture("evaluate-failed");
+        let mut w = Workbench::with_root(dir.clone());
+        w.evaluation = serde_json::json!({"comparison": false, "cases": 2, "successes": 0, "failures": [{"index": 1}, {"index": 2}]});
+        w.failure_index = 1;
+        let missing = dir.join("no-such-cohort");
+        w.dispatch(Action::Evaluate { archive: missing.to_string_lossy().into_owned(), baseline: None });
+        assert!(w.evaluation.is_null(), "the earlier verdict goes when a new evaluation starts");
+        let started = Instant::now();
+        while w.busy() && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+            w.poll();
+        }
+        assert_eq!(w.status, format!("Cohort path not found: {}", missing.display()));
+        assert!(w.evaluation.is_null());
+        assert_eq!(w.failure_index, 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_batch_is_refused_with_what_to_choose_instead() {
+        let dir = fixture("evaluate-input");
+        let zip = dir.join("candidate.ZIP");
+        let other = dir.join("notes.json");
+        fs::write(&zip, b"PK").unwrap();
+        fs::write(&other, b"{}").unwrap();
+        let said = |p: &Path| load_native_cohort(p).map(|_| ()).unwrap_err().to_string();
+        assert_eq!(
+            said(&zip),
+            format!("A ZIP archive cannot be verified here. Unpack {} and choose the unpacked batch folder or its batch.json.", zip.display())
+        );
+        assert_eq!(said(&other), format!("{} is not a batch. Choose a batch folder or its batch.json.", other.display()));
+
+        // A batch is accepted as its folder or as its batch.json.
+        let batch = dir.join("batch");
+        fs::create_dir_all(batch.join("rep-0001")).unwrap();
+        fs::write(batch.join("batch.json"), r#"{"repetitions":[{"run_id":"rep-0001","seed":7,"status":"completed"}]}"#).unwrap();
+        fs::write(batch.join("rep-0001/result.json"), r#"{"robot":"Nano","task_success":true}"#).unwrap();
+        for path in [batch.clone(), batch.join("batch.json")] {
+            let (robot, _, cases) = load_native_cohort(&path).unwrap();
+            assert_eq!((robot.as_str(), cases.len(), cases[0].passed, cases[0].verified, cases[0].seed), ("Nano", 1, true, true, 7));
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -91,7 +91,7 @@ script_mod! {
                 Line{exp_cameras := Tool{text:"Record cameras · on"} exp_inherit := Tool{text:"Use batch defaults"}}
                 Text{text:"Custom feature and runtime binding"}
                 exp_features := AisleChoice{width:Fill}
-                Line{Label{text:"Name"} exp_feature := Field{empty_text:"Chair spacing"}}
+                Line{Label{text:"Name"} exp_feature := Field{empty_text:"Parameter name"}}
                 Line{exp_type := AisleChoice{width:Fill} exp_units := Field{empty_text:"Units"}}
                 exp_binding := AisleChoice{width:Fill}
                 Line{exp_a := AisleChoice{width:Fill} exp_b := AisleChoice{width:Fill}}
@@ -182,6 +182,65 @@ fn repetition_seed(cfg: &Value, index: usize) -> u64 {
     }
 }
 
+/// The scene task a prepared controller is bound to: the copy stored beside the controller, or the
+/// task revision its `bound_task_sha256` names. An error when it names a task that is gone.
+fn bound_task_source(controller: &Path) -> Result<Option<PathBuf>, String> {
+    let beside = controller.with_file_name("bound-task.json");
+    if beside.is_file() {
+        return Ok(Some(beside));
+    }
+    match json_file(controller).unwrap_or_default()["bound_task_sha256"].as_str() {
+        Some(sha) => dorobot_studio_core::api::aisle::bound_task_file(&root(), sha)
+            .map(Some)
+            .ok_or_else(|| MISSING_TASK.to_owned()),
+        None => Ok(None),
+    }
+}
+const MISSING_TASK: &str = "The scene task this controller was prepared for is missing or was changed. Prepare a new controller in Task.";
+
+/// One sampled feature as the trial detail shows it. A value the native simulation has no model
+/// for is marked, so the list does not read as if it had been applied.
+fn sampled_label(name: &str, sample: &Value) -> String {
+    let value = sample["value"]
+        .as_f64()
+        .map(|n| format!("{n:.4}"))
+        .unwrap_or_else(|| sample["value"].to_string());
+    let text = format!("{name} {value} {}", sample["unit"].as_str().unwrap_or(""));
+    if sample["applied"] == false {
+        format!("{} ({})", text.trim_end(), dorobot_studio_core::i18n::tr("recorded, not simulated"))
+    } else {
+        text
+    }
+}
+
+/// What a finished native trial leaves in its batch row for Evidence: the measured outcome and
+/// which optional recordings exist.
+fn native_trial_record(row: &mut Value, trial: &Path, finished: bool) {
+    let result = json_file(&trial.join("result.json")).ok().filter(|_| finished);
+    if let Some(result) = &result {
+        row["outcome"] = json!({
+            "passed": result["task_success"] == true,
+            "physics_ticks": result["steps"],
+        });
+    } else if let Some(fields) = row.as_object_mut() {
+        fields.remove("outcome");
+    }
+    for (key, name) in [("robot_trace", "robot-trace.jsonl"), ("agent_history", "agent-history.jsonl")] {
+        let requested = row["recording"][key] == true;
+        let present = trial.join(name).is_file();
+        let status = match (requested, present) {
+            (false, _) => "disabled",
+            (true, false) => "missing",
+            (true, true) => "complete",
+        };
+        row["channels"][key] = json!({"requested": requested, "present": present, "status": status});
+    }
+}
+
+/// Native batches whose queued trials a thread of this process is simulating. One thread per
+/// batch: a second one would simulate the same queued trial at the same time.
+static SUPERVISED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 fn atomic_write_batch(path: &Path, doc: &Value) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(doc).map_err(|e| e.to_string())?;
@@ -191,14 +250,12 @@ fn atomic_write_batch(path: &Path, doc: &Value) -> Result<(), String> {
 
 const MODES: [&str; 3] = ["sequence", "explicit", "identical"];
 const TYPES: [&str; 4] = ["number", "integer", "boolean", "enum"];
-const BINDINGS: [&str; 7] = [
+const BINDINGS: [&str; 5] = [
     "spacing",
     "position",
     "yaw",
     "friction",
     "ambient",
-    "wrist_clearance",
-    "visual_profile",
 ];
 
 impl ExperimentPane {
@@ -232,7 +289,7 @@ impl ExperimentPane {
         if let Err(error) = self.load_workers(cx) {
             self.note(cx, &error);
         }
-        self.config = json!({"name":"Nano experiment","repeat_count":4,"base_seed":42,"seed_mode":"sequence","parameters":[],"recording":{"robot_trace":false,"agent_history":false},"overrides":{},"record_cameras":true});
+        self.config = json!({"name":"Experiment batch","repeat_count":4,"base_seed":42,"seed_mode":"sequence","parameters":[],"recording":{"robot_trace":false,"agent_history":false},"overrides":{},"record_cameras":true});
         for (id, labels) in [
             (
                 ids!(exp_seed_mode) as &[LiveId],
@@ -247,8 +304,6 @@ impl ExperimentPane {
                     "Object yaw",
                     "Object friction",
                     "Ambient light",
-                    "Wrist clearance",
-                    "Camera profile",
                 ]),
             ),
             (ids!(exp_axis), names(&["X", "Y", "Z"])),
@@ -304,7 +359,8 @@ impl ExperimentPane {
             self.task = self
                 .controller
                 .as_ref()
-                .and_then(|p| fs::read(p.with_file_name("bound-task.json")).ok())
+                .and_then(|p| bound_task_source(p).ok().flatten())
+                .and_then(|p| fs::read(p).ok())
                 .and_then(|d| serde_json::from_slice(&d).ok());
             if let Some(config) = self.config.as_object_mut() {
                 config.remove("active_start_areas");
@@ -327,10 +383,6 @@ impl ExperimentPane {
                 self.view.drop_down(cx, id).set_labels(cx, rows.clone());
             }
         }
-        if opening && self.task.as_ref().is_some_and(|t| t.robot == "G1") {
-            self.config["name"] = json!("G1 standing experiment");
-            self.form(cx);
-        }
         if opening && !self.controller_sha.is_empty() {
             if let Some((i, cfg)) = self
                 .configs
@@ -351,8 +403,14 @@ impl ExperimentPane {
         }
         self.update_worker(cx);
         let text = if let Some(t) = &self.task {
+            // A native controller is a joint plan: name its target, as for an unbound controller.
+            let ctrl = self.controller.as_ref().and_then(|p| json_file(p).ok()).unwrap_or_default();
+            let target = match (ctrl["joint"].as_str(), ctrl["delta_rad"].as_f64()) {
+                (Some(joint), Some(delta)) => format!("{joint} ({delta:+.2} rad)   /   "),
+                _ => String::new(),
+            };
             format!(
-                "{} · scene v{}   /   {}   /   {}   /   controller {}   /   {}",
+                "{} · scene v{}   /   {}   /   {target}{}   /   controller {}   /   {}",
                 t.scene.name,
                 t.scene.revision,
                 t.robot,
@@ -366,7 +424,7 @@ impl ExperimentPane {
             let joint = ctrl["joint"].as_str().unwrap_or("left_j2_pitch");
             let delta = ctrl["delta_rad"].as_f64().unwrap_or(0.1);
             format!(
-                "Built-in room   /   {robot}   /   {joint} ({delta:+.2} rad)   /   controller {}   /   {}",
+                "Active workspace   /   {robot}   /   {joint} ({delta:+.2} rad)   /   controller {}   /   {}",
                 self.controller_sha.get(..10).unwrap_or(""),
                 self.worker_alias()
             )
@@ -767,13 +825,7 @@ impl ExperimentPane {
             .as_object()
             .into_iter()
             .flatten()
-            .map(|(k, v)| {
-                let value = v["value"]
-                    .as_f64()
-                    .map(|n| format!("{n:.4}"))
-                    .unwrap_or_else(|| v["value"].to_string());
-                format!("{k} {value} {}", v["unit"].as_str().unwrap_or(""))
-            })
+            .map(|(k, v)| sampled_label(k, v))
             .chain(placement_labels(&selected["placements"]))
             .collect::<Vec<_>>()
             .join(" · ");
@@ -898,7 +950,10 @@ impl ExperimentPane {
                 _ => Ok(text.into()),
             }
         };
-        let binding = BINDINGS[self.sel(cx, ids!(exp_binding))];
+        let binding = BINDINGS
+            .get(self.sel(cx, ids!(exp_binding)))
+            .copied()
+            .unwrap_or("spacing");
         let target = |id: &[LiveId]| {
             self.task
                 .as_ref()
@@ -1014,10 +1069,21 @@ impl ExperimentPane {
             } else {
                 "standard".to_owned()
             };
+            {
+                let mut active = SUPERVISED.lock().unwrap_or_else(|e| e.into_inner());
+                if active.contains(&batch_dir) {
+                    // The thread already simulating this batch takes the newly queued trial.
+                    return Ok(());
+                }
+                active.push(batch_dir.clone());
+            }
+            let registered = batch_dir.clone();
             std::thread::Builder::new()
                 .name("aisle-native-batch".into())
                 .spawn(move || {
                     let batch_file = batch_dir.join("batch.json");
+                    // Outer loop: until nothing is queued any more. Inner loop: one trial a turn.
+                    loop {
                     loop {
                         let Ok(mut doc) = json_file(&batch_file) else {
                             break;
@@ -1044,6 +1110,11 @@ impl ExperimentPane {
                         doc["repetitions"][idx]["status"] = json!("running");
                         let _ = atomic_write_batch(&batch_file, &doc);
                         SignalToUI::set_ui_signal();
+                        // A retried trial is simulated again: what an earlier attempt published
+                        // no longer describes it.
+                        for published in ["result.json", "recording.json", "trajectory.json", "source.json", "robot-trace.jsonl", "sampled-layout.json"] {
+                            let _ = fs::remove_file(batch_dir.join(&run_id).join(published));
+                        }
 
                         let robot = doc["robot"]
                             .as_str()
@@ -1059,12 +1130,53 @@ impl ExperimentPane {
                             .unwrap_or(&fallback_fixture)
                             .to_owned();
                         let controller_path = batch_dir.join("controller.json");
-                        let bound_scene_path = batch_dir
-                            .join("bound-task.json")
-                            .is_file()
-                            .then(|| batch_dir.join("bound-task.json"));
                         let out_dir = batch_dir.join(&run_id);
+                        // The trial simulates the scene of the bound task (the batch's own copy,
+                        // else the revision its controller names) with the values drawn for this
+                        // repetition's seed; with no bound task, the editor layout.
+                        let seed = doc["repetitions"][idx]["seed"].as_u64().unwrap_or(0);
+                        let layout_path = out_dir.join("sampled-layout.json");
+                        let layout = bound_task_source(&controller_path)
+                            .and_then(|source| match source {
+                                Some(path) => json_file(&path).map(Some).map_err(|e| e.to_string()),
+                                None => Ok(None),
+                            })
+                            .and_then(|task| {
+                                let layout = dorobot_nexus_native::sample_trial_layout(task.as_ref(), &doc["configuration"], seed)?;
+                                fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+                                atomic_write_batch(&layout_path, &layout)?;
+                                Ok((layout, task.is_some()))
+                            });
+                        let (layout, bound) = match layout {
+                            Ok(layout) => layout,
+                            Err(reason) => {
+                                doc["repetitions"][idx]["status"] = json!("failed");
+                                doc["repetitions"][idx]["task_success"] = json!(false);
+                                doc["repetitions"][idx]["reason"] = json!(reason);
+                                native_trial_record(&mut doc["repetitions"][idx], &out_dir, false);
+                                let _ = atomic_write_batch(&batch_file, &doc);
+                                SignalToUI::set_ui_signal();
+                                continue;
+                            }
+                        };
+                        if doc["repetitions"][idx]["sampled_values"] != layout["values"]
+                            || doc["repetitions"][idx]["placements"] != layout["placements"]
+                        {
+                            doc["repetitions"][idx]["sampled_values"] = layout["values"].clone();
+                            doc["repetitions"][idx]["placements"] = layout["placements"].clone();
+                            let _ = atomic_write_batch(&batch_file, &doc);
+                        }
+                        let bound_scene_path = bound.then_some(layout_path);
+                        let robot_trace = doc["repetitions"][idx]["recording"]["robot_trace"] == true;
 
+                        let env_path = {
+                            let p = root().join("nexus-env.json");
+                            p.is_file().then_some(p)
+                        };
+                        let record_video = doc["configuration"]["record_cameras"]
+                            .as_bool()
+                            .unwrap_or(true);
+                        let stop = std::sync::Arc::new(dorobot_nexus_native::SimCancel::default());
                         let req = dorobot_nexus_native::NativeSimRequest {
                             robot,
                             urdf_path,
@@ -1072,11 +1184,34 @@ impl ExperimentPane {
                             fixture,
                             out_dir,
                             bound_scene_path,
+                            env_path,
+                            record_video,
+                            record_fps: 20,
+                            live_view: None,
+                            cancel: Some(stop.clone()),
+                            robot_trace,
                         };
-                        let sim = dorobot_nexus_native::run_native_simulation(&req);
+                        // "Cancel trial" leaves `requests/<run id>.cancel`. Watch for it while this
+                        // trial simulates, so a running trial is stopped and not only a queued one.
+                        let finished = std::sync::atomic::AtomicBool::new(false);
+                        let sim = std::thread::scope(|scope| {
+                            scope.spawn(|| {
+                                while !finished.load(std::sync::atomic::Ordering::Acquire) {
+                                    if cancel_path.exists() {
+                                        stop.cancel();
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(100));
+                                }
+                            });
+                            let sim = dorobot_nexus_native::run_native_simulation(&req);
+                            finished.store(true, std::sync::atomic::Ordering::Release);
+                            sim
+                        });
                         let Ok(mut doc) = json_file(&batch_file) else {
                             break;
                         };
+                        let finished = sim.is_ok();
                         match sim {
                             Ok(outcome) => {
                                 let err_rad = outcome.measured_delta - outcome.requested_delta;
@@ -1096,17 +1231,43 @@ impl ExperimentPane {
                                     outcome.backend
                                 ));
                             }
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                                // Stopped part-way: the trial has no outcome and no result file.
+                                if let Some(row) = doc["repetitions"][idx].as_object_mut() {
+                                    row.remove("task_success");
+                                    row.remove("backend");
+                                }
+                                doc["repetitions"][idx]["status"] = json!("cancelled");
+                                doc["repetitions"][idx]["reason"] = json!("Cancelled by operator");
+                            }
                             Err(err) => {
                                 doc["repetitions"][idx]["status"] = json!("failed");
                                 doc["repetitions"][idx]["task_success"] = json!(false);
                                 doc["repetitions"][idx]["reason"] = json!(err.to_string());
                             }
                         }
+                        native_trial_record(&mut doc["repetitions"][idx], &req.out_dir, finished);
                         let _ = atomic_write_batch(&batch_file, &doc);
                         SignalToUI::set_ui_signal();
                     }
+                    // Leave only when nothing was queued in the meantime: a Retry that found this
+                    // thread registered relies on it to run the trial.
+                    let mut active = SUPERVISED.lock().unwrap_or_else(|e| e.into_inner());
+                    let queued = json_file(&batch_file).is_ok_and(|doc| {
+                        doc["repetitions"]
+                            .as_array()
+                            .is_some_and(|rows| rows.iter().any(|r| r["status"] == "planned"))
+                    });
+                    if !queued {
+                        active.retain(|batch| batch != &batch_dir);
+                        break;
+                    }
+                    }
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| {
+                    SUPERVISED.lock().unwrap_or_else(|e| e.into_inner()).retain(|batch| batch != &registered);
+                    e.to_string()
+                })?;
             return Ok(());
         }
         let log = fs::OpenOptions::new()
@@ -1352,11 +1513,20 @@ impl ExperimentPane {
                     .map_err(|e| e.to_string())?
                     .as_nanos();
                 let folder = root().join("experiments").join(format!("{now_ns}-native-batch"));
+                // Every repetition is drawn before anything is written: a configuration that
+                // cannot be realized in the bound scene starts no batch.
+                let bound_src = bound_task_source(&controller)?;
+                let task_doc = match &bound_src {
+                    Some(path) => Some(json_file(path).map_err(|e| e.to_string())?),
+                    None => None,
+                };
+                let layouts = (0..count)
+                    .map(|idx| dorobot_nexus_native::sample_trial_layout(task_doc.as_ref(), &cfg, repetition_seed(&cfg, idx)))
+                    .collect::<Result<Vec<_>, _>>()?;
                 fs::create_dir_all(folder.join("requests")).map_err(|e| e.to_string())?;
                 fs::copy(&controller, folder.join("controller.json")).map_err(|e| e.to_string())?;
-                let bound_src = controller.with_file_name("bound-task.json");
-                if bound_src.is_file() {
-                    let _ = fs::copy(&bound_src, folder.join("bound-task.json"));
+                if let Some(bound_src) = &bound_src {
+                    fs::copy(bound_src, folder.join("bound-task.json")).map_err(|e| e.to_string())?;
                 }
                 let ctrl_doc = json_file(&controller).unwrap_or_default();
                 let robot = ctrl_doc["robot"]
@@ -1386,19 +1556,25 @@ impl ExperimentPane {
                         .as_bool()
                         .or_else(|| default_rec["agent_history"].as_bool())
                         .unwrap_or(false);
-                    reps.push(json!({
+                    let mut row = json!({
                         "repetition": rep_num,
                         "run_id": format!("rep-{rep_num:04}"),
                         "seed": seed,
                         "status": "planned",
+                        "robot": robot,
+                        "created": format!("{now_ns}"),
                         "recording": {
                             "robot_trace": trace,
                             "agent_history": hist,
                         },
-                        "sampled_values": {},
-                        "placements": {},
+                        "sampled_values": layouts[idx]["values"],
+                        "placements": layouts[idx]["placements"],
                         "reason": "",
-                    }));
+                    });
+                    if let Some(task) = &task_doc {
+                        row["scene"] = json!({"id": task["scene"]["id"], "revision": task["scene"]["revision"]});
+                    }
+                    reps.push(row);
                 }
                 let created = format!("{now_ns}");
                 let batch_doc = json!({
@@ -1565,5 +1741,42 @@ impl Widget for ExperimentPane {
             }
         }
         DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sampled_value_the_simulation_did_not_apply_is_marked_in_the_trial_detail() {
+        let applied = json!({"value": 0.3717, "unit": "m", "applied": true});
+        let recorded = json!({"value": 0.76768, "unit": "lux", "applied": false});
+        let worker = json!({"value": true, "unit": ""}); // a worker batch has no `applied` field
+        assert_eq!(sampled_label("tablex", &applied), "tablex 0.3717 m");
+        assert_eq!(sampled_label("light", &recorded), "light 0.7677 lux (recorded, not simulated)");
+        assert_eq!(sampled_label("guard", &worker), "guard true ");
+    }
+
+    #[test]
+    fn a_native_trial_row_says_what_was_measured_and_which_recordings_exist() {
+        let trial = std::env::temp_dir().join(format!("aisle-native-trial-row-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&trial);
+        fs::create_dir_all(&trial).unwrap();
+        fs::write(trial.join("result.json"), r#"{"task_success":false,"steps":121}"#).unwrap();
+        fs::write(trial.join("robot-trace.jsonl"), "{}\n").unwrap();
+        let mut row = json!({"recording": {"robot_trace": true, "agent_history": true}});
+        native_trial_record(&mut row, &trial, true);
+        assert_eq!(row["outcome"], json!({"passed": false, "physics_ticks": 121}));
+        assert_eq!(row["channels"]["robot_trace"], json!({"requested": true, "present": true, "status": "complete"}));
+        // No agent takes part in a native trial, so a requested history is reported missing.
+        assert_eq!(row["channels"]["agent_history"], json!({"requested": true, "present": false, "status": "missing"}));
+
+        // A cancelled trial has no outcome, whatever an earlier attempt left in the row.
+        let mut row = json!({"recording": {"robot_trace": false, "agent_history": false}, "outcome": {"passed": true}});
+        native_trial_record(&mut row, &trial, false);
+        assert!(row.get("outcome").is_none());
+        assert_eq!(row["channels"]["robot_trace"]["status"], "disabled");
+        fs::remove_dir_all(&trial).unwrap();
     }
 }

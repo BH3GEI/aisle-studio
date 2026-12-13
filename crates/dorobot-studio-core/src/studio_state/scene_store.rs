@@ -67,6 +67,25 @@ pub struct SceneUiExport {
     pub state_rev: u64,
 }
 
+/// What the Scene page has open and selected, in a few values. Unlike [`SceneUiExport`] it
+/// copies neither the scene nor its assets, so it can be read on every frame.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SelectionBrief {
+    pub scene_name: String,
+    pub object_count: usize,
+    pub selected: Option<SelectedObject>,
+}
+
+/// The selected object as the operator sees it in the properties panel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectedObject {
+    pub name: String,
+    pub position_m: [f64; 3],
+    pub yaw_deg: f64,
+    /// `None` when the asset the object uses is not loaded.
+    pub asset_name: Option<String>,
+}
+
 /// UI-decoupled lifted store for the `Scene` stage (ADR 0003 D4.1).
 pub struct SceneStore {
     aisle_root: PathBuf,
@@ -150,7 +169,11 @@ impl SceneStore {
         }
         let changed = self.editor.scene != scene || self.selected_id != selected_id;
         if changed {
-            self.editor.change(scene);
+            if self.editor.scene.id != scene.id {
+                self.editor.open(scene);
+            } else {
+                self.editor.change(scene);
+            }
             self.pinned.extend(pinned);
             self.catalog = catalog;
             self.selected_id = selected_id;
@@ -161,6 +184,21 @@ impl SceneStore {
     }
 
     /// Export current canonical scene state for the Makepad `SceneEditorPane` to display.
+    pub fn selection_brief(&self) -> SelectionBrief {
+        let scene = &self.editor.scene;
+        let selected = self
+            .selected_id
+            .as_ref()
+            .and_then(|id| scene.instances.iter().find(|i| &i.id == id))
+            .map(|inst| SelectedObject {
+                name: inst.name.clone(),
+                position_m: inst.position_m,
+                yaw_deg: inst.yaw_deg,
+                asset_name: self.pinned.get(&inst.asset).map(|a| a.name.clone()),
+            });
+        SelectionBrief { scene_name: scene.name.clone(), object_count: scene.instances.len(), selected }
+    }
+
     pub fn export_for_ui(&self) -> SceneUiExport {
         let candidate = self
             .staged
@@ -1058,7 +1096,7 @@ impl AgentControllable for SceneStore {
             spec_mut("scene.set_start_area", "scene", "Configure or clear a randomized start area on an object.", json!({"type":"object","properties":{"target":{"type":"string"},"support":{"type":"object"},"bounds_m":{"type":"array"},"clear":{"type":"boolean"},"expected_state_rev":{"type":"integer"}},"required":["target","expected_state_rev"]})),
             spec_mut("scene.upsert_rule", "scene", "Add, update, or remove a SceneRule domain randomization range.", json!({"type":"object","properties":{"name":{"type":"string"},"property":{"type":"string"},"instance":{"type":"string"},"range":{"type":"array"},"remove":{"type":"boolean"},"expected_state_rev":{"type":"integer"}},"required":["name","expected_state_rev"]})),
             spec_mut("scene.select_and_frame", "scene", "Select an instance by ID or name and frame it in the 3D viewport.", json!({"type":"object","properties":{"target":{"type":"string"},"expected_state_rev":{"type":"integer"}},"required":["target","expected_state_rev"]})),
-            spec_mut("scene.save_revision", "scene", "Persist an immutable scene revision to disk (`scenes/<id>/<rev>.json`).", json!({"type":"object","properties":{"name":{"type":"string"},"save_as":{"type":"boolean"},"expected_state_rev":{"type":"integer"}},"required":["expected_state_rev"]})),
+            spec_mut("scene.save_revision", "scene", "Persist an immutable scene revision to disk (`scenes/<id>/<rev>.json`). A `name` that differs from the open scene's name saves a new scene and leaves the original unchanged; pass `save_as: false` to rename the open scene instead.", json!({"type":"object","properties":{"name":{"type":"string"},"save_as":{"type":"boolean"},"expected_state_rev":{"type":"integer"}},"required":["expected_state_rev"]})),
             spec_mut("scene.undo", "scene", "Undo the last scene edit transaction.", json!({"type":"object","properties":{"expected_state_rev":{"type":"integer"}},"required":["expected_state_rev"]})),
             spec_mut("scene.redo", "scene", "Redo the previously undone scene edit transaction.", json!({"type":"object","properties":{"expected_state_rev":{"type":"integer"}},"required":["expected_state_rev"]})),
         ]
@@ -1307,6 +1345,7 @@ impl AgentControllable for SceneStore {
             }
             "scene.save_revision" => {
                 let mut draft = self.editor.scene.clone();
+                let mut new_name = false;
                 if let Some(name) = cmd
                     .args
                     .get("name")
@@ -1314,9 +1353,13 @@ impl AgentControllable for SceneStore {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    new_name = draft.reference().is_some() && name != draft.name.trim();
                     draft.name = name.to_owned();
                 }
-                let save_as = cmd.args.get("save_as").and_then(Value::as_bool).unwrap_or(false);
+                // A new name for a scene that is already in the library saves a new scene and
+                // leaves the original (its name and its revisions) as it was. Renaming the open
+                // scene has to be asked for in so many words: `save_as: false`.
+                let save_as = cmd.args.get("save_as").and_then(Value::as_bool).unwrap_or(new_name);
                 let saved = self
                     .survey
                     .save_scene(&draft, save_as)

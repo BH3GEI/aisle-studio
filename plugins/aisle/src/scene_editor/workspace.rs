@@ -153,7 +153,15 @@ impl SceneEditorPane {
         let files: &[&str] = if editing {
             &["File", "Export mesh…"]
         } else {
-            &["File", "Scene library…", "Save scene    Ctrl/Cmd S", "Save As…", "Import 3D model…", "Room from photo…"]
+            &[
+                "File",
+                "Scene library…",
+                "Open scene file…",
+                "Save scene    Ctrl/Cmd S",
+                "Save As…",
+                "Import 3D model…",
+                "Room from photo…",
+            ]
         };
         self.view.drop_down(cx, ids!(file_menu)).set_labels(cx, i18n::tr_list(files));
         let pointer_hint = match (editing, self.workspace.tool) {
@@ -955,10 +963,11 @@ impl SceneEditorPane {
         self.workspace_sync(cx);
     }
 
-    fn scene_search_tools() -> [(&'static str, LiveId); 16] {
+    fn scene_search_tools() -> [(&'static str, LiveId); 17] {
         [
             ("Save scene", id!(save)),
             ("Save scene as", id!(open_save_as)),
+            ("Open scene file", id!(open_scene_file)),
             ("Open scene library", id!(show_library)),
             ("AI room edit", id!(toggle_ai_drawer)),
             ("Import 3D model", id!(mesh_import)),
@@ -1073,7 +1082,16 @@ impl SceneEditorPane {
                 return if self.model.is_some() {
                     (i == 1).then_some(id!(mesh_export))
                 } else {
-                    [id!(show_library), id!(save), id!(open_save_as), id!(mesh_import), id!(photo_import)].get(i - 1).copied()
+                    [
+                        id!(show_library),
+                        id!(open_scene_file),
+                        id!(save),
+                        id!(open_save_as),
+                        id!(mesh_import),
+                        id!(photo_import),
+                    ]
+                    .get(i - 1)
+                    .copied()
                 };
             }
             if menu == id!(view_menu) {

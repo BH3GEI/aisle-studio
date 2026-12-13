@@ -1,12 +1,61 @@
 //! Evidence tab (Run evidence, Batch evaluation, Decision RGB, and ReplayScrubber) synchronization.
 use super::*;
 
+fn collect_run_video_frames(run_dir: &std::path::Path, video_disabled: bool) -> Vec<PathBuf> {
+    if video_disabled {
+        return Vec::new();
+    }
+    let cam_dir = run_dir.join("camera");
+    let mut frames = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&cam_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("jpg"))
+            {
+                frames.push(path);
+            }
+        }
+    }
+    frames.sort();
+    if frames.is_empty() {
+        let fallback = run_dir.join("frame.png");
+        if fallback.is_file() {
+            frames.push(fallback);
+        }
+    }
+    frames
+}
+
+fn map_timeline_index(index: usize, timeline_len: usize, target_len: usize) -> usize {
+    if target_len <= 1 || timeline_len <= 1 {
+        return 0;
+    }
+    ((index * (target_len - 1) + (timeline_len - 1) / 2) / (timeline_len - 1)).min(target_len - 1)
+}
+
+/// Milliseconds per timeline step so that an episode with a video trace replays in simulated
+/// real time. The timeline has one entry per curve sample or video frame, whichever is finer,
+/// and spans `physics_steps` ticks of 10 ms, so its pace must not depend on the rate the trace
+/// was recorded at: a 10 fps trace of 1.2 s of motion still takes 1.2 s. Without a finished
+/// run to measure against, fall back to one step per recorded frame.
+fn replay_step_ms(timeline_len: usize, physics_steps: Option<f64>, video_fps: u32) -> u64 {
+    match physics_steps {
+        Some(steps) if steps > 1.0 && timeline_len > 1 => {
+            (((steps - 1.0) * 10.0) / (timeline_len - 1) as f64).round().max(1.0) as u64
+        }
+        _ => (1000 / u64::from(video_fps.max(1))).max(16),
+    }
+}
+
 impl Panel {
     pub(crate) fn sync_evidence(
         &mut self,
         cx: &mut Cx,
         w: &Workbench,
-        robot_caps: RobotCapabilities,
+        _robot_caps: RobotCapabilities,
         light: f64,
         standing: bool,
         transfer: bool,
@@ -68,12 +117,6 @@ impl Panel {
         self.root
             .widget(cx, ids!(prepare_evidence))
             .set_visible(cx, trial && w.selected.is_none());
-        self.root
-            .widget(cx, ids!(quick_ref_ev))
-            .set_visible(cx, trial && w.selected.is_none() && w.prepared.is_none());
-        self.root
-            .button(cx, ids!(quick_ref_ev))
-            .set_enabled(cx, !w.busy());
         self.root.button(cx, ids!(prepare_evidence)).set_text(
             cx,
             if w.prepared.is_some() {
@@ -133,7 +176,7 @@ impl Panel {
         let text = if transfer {
             let mut lines = vec![];
             if w.evidence["wrist_clearance"] == true {
-                lines.push("Experimental wrist clearance".to_string());
+                lines.push("Wrist clearance".to_string());
             }
             let wrist = &w.evidence["wrist_timing"];
             if let Some(fixture) = wrist["fixture"].as_str() {
@@ -374,23 +417,54 @@ impl Panel {
                 Some("cpu") => "CPU",
                 _ => "Nexus3D",
             };
+            let env_objs = w.evidence["environment_objects"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let gravity_z = w.evidence["gravity_z"].as_f64().unwrap_or(0.0);
+            let contact_line = w.evidence["environment_contacts"]
+                .as_object()
+                .filter(|m| !m.is_empty())
+                .map(|m| {
+                    let list = m
+                        .iter()
+                        .map(|(k, v)| format!("{k} ({} obs)", v.as_u64().unwrap_or(0)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if lang == dorobot_studio_core::i18n::Language::Chinese {
+                        format!("\n⚠ 环境碰撞：{list}")
+                    } else {
+                        format!("\n⚠ Obstacle contact: {list}")
+                    }
+                })
+                .unwrap_or_default();
+            let env_line = if env_objs > 0 || gravity_z.abs() > 0.05 {
+                if lang == dorobot_studio_core::i18n::Language::Chinese {
+                    format!("\nNexus 环境：{env_objs} 个物体 · 重力 {gravity_z:.2} m/s²")
+                } else {
+                    format!("\nNexus env: {env_objs} object(s) · gravity {gravity_z:.2} m/s²")
+                }
+            } else {
+                String::new()
+            };
             if lang == dorobot_studio_core::i18n::Language::Chinese {
                 let fx = if fixture_raw == "compliant" { "柔顺夹具" } else { "标准夹具" };
                 let lim = if ok_lim { "符合关节限位" } else { "超出关节限位" };
                 format!(
-                    "{robot} · {joint} · {fx} · {backend}\n目标 {req:+.3} rad    实测 {angle:+.5} rad    误差 {err:+.5} rad    {frames} 帧观测\n全程 {steps} 个物理步均{lim}。"
+                    "{robot} · {joint} · {fx} · {backend}\n目标 {req:+.3} rad    实测 {angle:+.5} rad    误差 {err:+.5} rad    {frames} 帧观测\n全程 {steps} 个物理步均{lim}。{env_line}{contact_line}"
                 )
             } else {
                 format!(
-                    "{robot} · {joint} · {fixture_raw} fixture · {backend}\nRequested {req:+.3} rad    Measured {angle:+.5} rad    Error {err:+.5} rad    {frames} observations\nLimits {} over {steps} physics steps.",
+                    "{robot} · {joint} · {fixture_raw} fixture · {backend}\nRequested {req:+.3} rad    Measured {angle:+.5} rad    Error {err:+.5} rad    {frames} observations\nLimits {} over {steps} physics steps.{env_line}{contact_line}",
                     if ok_lim { "respected" } else { "exceeded" },
                 )
             }
         } else {
             w.evidence["reason"]
                 .as_str()
-                .unwrap_or("Run a prepared controller to record its outcome.")
-                .to_owned()
+                .map(dorobot_studio_core::i18n::tr)
+                .unwrap_or_else(|| {
+                    dorobot_studio_core::i18n::tr("Run a prepared controller to record its outcome.")
+                })
         };
         let status = if let Some(comparison) = &w.transfer_comparison {
             for (id, side, label) in [
@@ -460,39 +534,76 @@ impl Panel {
         self.root
             .button(cx, ids!(replay))
             .set_enabled(cx, !w.busy());
-        let train_grasp = robot_caps.supports_grasp_training
-            && w.evidence["kind"] == "table-transfer"
-            && w.evidence["task_success"] == true
-            && w.evidence["carry_annotations"] == true
-            && w.evidence["grasp_checkpoint"].is_null()
-            && w.dataset.is_some();
-        self.root
-            .widget(cx, ids!(train_grasp))
-            .set_visible(cx, train_grasp);
-        self.root
-            .button(cx, ids!(train_grasp))
-            .set_enabled(cx, !w.busy());
-        let can_train = robot_caps.supports_reach_training
-            && w.evidence["kind"] == "standing-inspection"
-            && w.evidence["task_success"] == true
-            && w.evidence["reach_checkpoint"].is_null()
-            && w.dataset.is_some();
-        self.root
-            .widget(cx, ids!(train_reach))
-            .set_visible(cx, can_train);
-        self.root
-            .button(cx, ids!(train_reach))
-            .set_enabled(cx, !w.busy());
         self.label(cx, ids!(detail), room.map_or(text.as_str(), |r| r.detail.as_str()));
         let trace: Vec<_> = w.trace.iter().map(|&x| x as f64).collect();
-        self.root
-            .widget(cx, ids!(trace))
-            .set_visible(cx, !trace.is_empty());
+        let video_disabled = w.evidence["video_trace"].as_bool() == Some(false);
+        let expected_vframes = w.evidence["video_frames"].as_u64().unwrap_or(0) as usize;
+        let now = std::time::Instant::now();
+        let need_scan = self.run_video_dir != w.selected
+            || (w.busy()
+                && self
+                    .run_video_scan_at
+                    .is_none_or(|t| now.duration_since(t).as_millis() >= 250))
+            || (expected_vframes > self.run_video_frames.len() && !video_disabled);
+        if need_scan {
+            self.run_video_dir = w.selected.clone();
+            self.run_video_scan_at = Some(now);
+            self.run_video_frames = w
+                .selected
+                .as_deref()
+                .map(|dir| collect_run_video_frames(dir, video_disabled))
+                .unwrap_or_default();
+            if self.run_video_frames.is_empty() {
+                self.root.video_player(cx, ids!(ev_video)).clear(cx);
+                self.run_video_shown = None;
+            }
+        }
+        let has_video = !self.run_video_frames.is_empty();
+        let has_trace = !trace.is_empty();
+        let video_fps = w.evidence["video_fps"]
+            .as_u64()
+            .map(|v| (v as u32).clamp(1, 60))
+            .unwrap_or(20);
+        let lang = dorobot_studio_core::i18n::language();
+        let effective_mode = if has_video {
+            self.ev_view_mode
+        } else {
+            EvidenceViewMode::Curve
+        };
+        let show_video = has_video && matches!(effective_mode, EvidenceViewMode::Both | EvidenceViewMode::Video);
+        let show_curve = !has_video || matches!(effective_mode, EvidenceViewMode::Both | EvidenceViewMode::Curve);
+        self.root.widget(cx, ids!(ev_video_box)).set_visible(cx, show_video);
+        self.root.widget(cx, ids!(ev_curve_box)).set_visible(cx, show_curve);
+        self.root.widget(cx, ids!(trace)).set_visible(cx, has_trace);
+        frame::sync_nav_button(cx, &self.root.widget(cx, ids!(ev_view_both)), effective_mode == EvidenceViewMode::Both, light);
+        frame::sync_nav_button(cx, &self.root.widget(cx, ids!(ev_view_video)), effective_mode == EvidenceViewMode::Video, light);
+        frame::sync_nav_button(cx, &self.root.widget(cx, ids!(ev_view_curve)), effective_mode == EvidenceViewMode::Curve, light);
+        frame::set_button_enabled(cx, &self.root.widget(cx, ids!(ev_view_both)), has_video);
+        frame::set_button_enabled(cx, &self.root.widget(cx, ids!(ev_view_video)), has_video);
+        frame::set_button_enabled(cx, &self.root.widget(cx, ids!(ev_view_curve)), true);
+        let video_status = if has_video {
+            if lang == dorobot_studio_core::i18n::Language::Chinese {
+                format!("视频轨迹已录制 · {} 帧 · {} fps", self.run_video_frames.len(), video_fps)
+            } else {
+                format!("Video trace · {} frames · {} fps", self.run_video_frames.len(), video_fps)
+            }
+        } else if video_disabled {
+            if lang == dorobot_studio_core::i18n::Language::Chinese {
+                "该任务已关闭视频轨迹录制（仅记录曲线）".into()
+            } else {
+                "Video trace turned off for this task (curve only)".into()
+            }
+        } else if lang == dorobot_studio_core::i18n::Language::Chinese {
+            "暂无已录制的视频帧".into()
+        } else {
+            "No video frames recorded".into()
+        };
+        self.label(cx, ids!(ev_video_status), &video_status);
         self.label(
             cx,
             ids!(trace_label),
             if transfer {
-                "Cubes in contact with the tabletop"
+                "Target surface contacts"
             } else if mobile {
                 "RGB-estimated range · metres"
             } else {
@@ -515,7 +626,6 @@ impl Panel {
                 format!("10.00 s · {:+.4} rad", trace[trace.len() - 1]),
             )
         } else if let (Some(start), Some(end)) = (trace.first(), trace.last()) {
-            let lang = dorobot_studio_core::i18n::language();
             let total_s = w.evidence["steps"].as_f64().unwrap_or(121.0) * 0.01;
             let goal_hint = w.evidence["requested_delta"]
                 .as_f64()
@@ -536,43 +646,75 @@ impl Panel {
         };
         self.label(cx, ids!(scale_start), &scale_left);
         self.label(cx, ids!(scale_end), &scale_right);
-        let replay_key = (w.selected.clone(), trace.len());
+        let timeline_len = self.run_video_frames.len().max(trace.len());
+        let replay_key = (w.selected.clone(), timeline_len);
         if self.run_replay_key.as_ref() != Some(&replay_key) {
-            self.run_replay.reset(trace.len());
-            if !trace.is_empty() {
-                self.run_replay.seek_index(trace.len() - 1);
+            self.run_replay.reset(timeline_len);
+            if timeline_len > 0 {
+                self.run_replay.seek_index(timeline_len - 1);
             }
             self.run_replay_key = Some(replay_key);
         } else {
-            self.run_replay.set_len(trace.len());
-            self.run_replay.advance(std::time::Instant::now(), 60);
+            self.run_replay.set_len(timeline_len);
+            let physics_steps = has_video.then(|| w.evidence["steps"].as_f64()).flatten();
+            let step_ms = replay_step_ms(timeline_len, physics_steps, video_fps);
+            self.run_replay.advance(now, step_ms);
         }
-        let has_trace = !trace.is_empty();
+        let has_timeline = timeline_len > 0;
         self.root
             .widget(cx, ids!(run_scrubber))
-            .set_visible(cx, has_trace);
-        let clock = if has_trace {
-            let idx = self.run_replay.index.min(trace.len() - 1);
-            let val = trace[idx];
-            if transfer {
-                let total_s = w.evidence["physics_ticks"].as_f64().unwrap_or_default() * 0.01;
-                let t = if trace.len() > 1 {
-                    total_s * idx as f64 / (trace.len() - 1) as f64
-                } else {
-                    total_s
-                };
-                format!("{t:.2} s   ·   sample {} / {}   ·   {val:.0} on table", idx + 1, trace.len())
-            } else if mobile {
-                format!("sample {} / {}   ·   range {val:.3} m", idx + 1, trace.len())
-            } else if standing {
-                format!("sample {} / {}   ·   shoulder {val:+.4} rad", idx + 1, trace.len())
-            } else {
-                let lang = dorobot_studio_core::i18n::language();
-                if lang == dorobot_studio_core::i18n::Language::Chinese {
-                    format!("样本 {} / {}   ·   {val:+.5} rad", idx + 1, trace.len())
-                } else {
-                    format!("sample {} / {}   ·   {val:+.5} rad", idx + 1, trace.len())
+            .set_visible(cx, has_timeline);
+
+        let video_idx = if has_video {
+            let idx = map_timeline_index(self.run_replay.index, timeline_len, self.run_video_frames.len());
+            if show_video {
+                let frame_path = &self.run_video_frames[idx];
+                if self.run_video_shown.as_ref().map(|(p, i)| (p, *i)) != Some((frame_path, idx)) {
+                    if let Ok((fw, fh, rgb)) = dorobot_nexus_native::load_rgb_frame(frame_path) {
+                        self.root
+                            .video_player(cx, ids!(ev_video))
+                            .set_frame(cx, fw, fh, &rgb);
+                        self.run_video_shown = Some((frame_path.clone(), idx));
+                    }
                 }
+            }
+            Some(idx)
+        } else {
+            None
+        };
+        let curve_idx = has_trace
+            .then(|| map_timeline_index(self.run_replay.index, timeline_len, trace.len()));
+        let clock = if has_timeline {
+            let frame_prefix = video_idx
+                .map(|vi| {
+                    if lang == dorobot_studio_core::i18n::Language::Chinese {
+                        format!("视频帧 {} / {}   ·   ", vi + 1, self.run_video_frames.len())
+                    } else {
+                        format!("frame {} / {}   ·   ", vi + 1, self.run_video_frames.len())
+                    }
+                })
+                .unwrap_or_default();
+            if let Some(idx) = curve_idx {
+                let val = trace[idx];
+                if transfer {
+                    let total_s = w.evidence["physics_ticks"].as_f64().unwrap_or_default() * 0.01;
+                    let t = if trace.len() > 1 {
+                        total_s * idx as f64 / (trace.len() - 1) as f64
+                    } else {
+                        total_s
+                    };
+                    format!("{frame_prefix}{t:.2} s   ·   sample {} / {}   ·   {val:.0} on table", idx + 1, trace.len())
+                } else if mobile {
+                    format!("{frame_prefix}sample {} / {}   ·   range {val:.3} m", idx + 1, trace.len())
+                } else if standing {
+                    format!("{frame_prefix}sample {} / {}   ·   shoulder {val:+.4} rad", idx + 1, trace.len())
+                } else if lang == dorobot_studio_core::i18n::Language::Chinese {
+                    format!("{frame_prefix}样本 {} / {}   ·   {val:+.5} rad", idx + 1, trace.len())
+                } else {
+                    format!("{frame_prefix}sample {} / {}   ·   {val:+.5} rad", idx + 1, trace.len())
+                }
+            } else {
+                frame_prefix.trim_end_matches("   ·   ").to_owned()
             }
         } else {
             String::new()
@@ -583,7 +725,7 @@ impl Panel {
         let goal = (!transfer && !mobile).then(|| w.evidence["requested_delta"].as_f64()).flatten();
         let spark = self.root.spark(cx, ids!(trace));
         spark.set(cx, &trace, goal, 3, light as f32);
-        spark.set_cursor(cx, has_trace.then_some(self.run_replay.index));
+        spark.set_cursor(cx, curve_idx);
         // Only highlight Diagnose & Fix as primary blue when the trial failed;
         // on Passed trials, keep Export episode / Open in Replay as the single primary CTA.
         let promote_diag: f64 = if w.evidence["task_success"] == false { 1.0 } else { 0.0 };
@@ -653,7 +795,7 @@ impl Panel {
         self.label(
             cx,
             ids!(context_label),
-            "Nano   /   Onboard policy observations",
+            "Onboard policy observations",
         );
         self.label(
             cx,
@@ -705,13 +847,12 @@ impl Panel {
         let result = &w.evaluation;
         let comparing = result["comparison"] == true;
         let g1 = result["profile"] == "g1-standing-reach-v1" || result["robot"] == "G1";
+        let robot_lbl = result["robot"].as_str().unwrap_or("");
         self.label(
             cx,
             ids!(context_label),
-            if g1 {
-                "Unitree G1   /   Nexus simulation   /   Standing reach"
-            } else if result["cases"].is_number() {
-                "Adora Nano   /   Nexus simulation   /   Batch evaluation"
+            if !robot_lbl.is_empty() {
+                "Nexus simulation   /   Batch evaluation"
             } else {
                 "Nexus simulation   /   Batch evaluation"
             },
@@ -847,15 +988,19 @@ impl Panel {
                 title,
                 if g1 {
                     format!(
-                        "{} of {} standing reaches · {} verified traces\n{} measured guard bypasses · all 20 required",
+                        "{} of {} passed · {} verified traces\n{} measured guard bypasses{}",
                         result["successes"],
                         result["cases"],
                         result["verified"],
-                        result["verified_guard_bypasses"]
+                        result["verified_guard_bypasses"],
+                        result["requirement"]
+                            .as_u64()
+                            .map(|n| format!(" · {n} required"))
+                            .unwrap_or_default()
                     )
                 } else {
                     format!(
-                        "{} of {} complete transfers · 95% Wilson interval {:.1}–{:.1}%\n{} verified trials · {} measured guard bypasses{}",
+                        "{} of {} passed · 95% Wilson interval {:.1}–{:.1}%\n{} verified trials · {} measured guard bypasses{}",
                         result["successes"],
                         result["cases"],
                         result["interval_95"][0].as_f64().unwrap_or(0.) * 100.,
@@ -890,22 +1035,43 @@ impl Panel {
                     .filter_map(|v| v.as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
-                if g1 {
-                    format!(
-                        "Failure {} of {count} · impact case {}\n{reasons}",
-                        w.failure_index + 1,
-                        row["index"]
-                    )
-                } else {
-                    format!(
-                        "Failure {} of {count} · layout {} · seed {}\n{reasons}",
-                        w.failure_index + 1,
-                        row["index"],
-                        row["seed"]
-                    )
-                }
+                format!(
+                    "Failure {} of {count} · case {}{}\n{reasons}",
+                    w.failure_index + 1,
+                    row["index"],
+                    row["seed"]
+                        .as_u64()
+                        .map(|s| format!(" · seed {s}"))
+                        .unwrap_or_default()
+                )
             })
             .unwrap_or_default();
         self.label(cx, ids!(failure_detail), &failure);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replay_step_ms;
+
+    #[test]
+    fn a_video_trace_replays_in_simulated_time_at_any_recorded_rate() {
+        // 121 physics steps of 10 ms: 1.2 s from the first sample to the last.
+        let total = |timeline_len: usize, fps: u32| {
+            replay_step_ms(timeline_len, Some(121.0), fps) * (timeline_len as u64 - 1)
+        };
+        assert_eq!(total(25, 5), 1200); // 7 frames, timeline follows the 25 curve samples
+        assert_eq!(total(25, 10), 1200); // 13 frames
+        assert_eq!(total(25, 20), 1200); // 25 frames
+        assert_eq!(total(41, 30), 1200); // 41 frames
+        assert_eq!(total(121, 60), 1200); // a frame per step: 10 ms, below one display frame
+    }
+
+    #[test]
+    fn without_a_finished_run_the_pace_follows_the_recorded_rate() {
+        assert_eq!(replay_step_ms(14, None, 20), 50);
+        assert_eq!(replay_step_ms(14, None, 10), 100);
+        assert_eq!(replay_step_ms(14, None, 60), 16);
+        assert_eq!(replay_step_ms(1, Some(121.0), 20), 50);
     }
 }

@@ -18,6 +18,12 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
+def trial_kind(result):
+    """The task kind a simulation result stands for. A joint inspection is the default kind:
+    neither the Python worker nor the native engine writes `kind` into its result."""
+    return result.get("kind", "joint-inspection")
+
+
 def identity(trial, robot):
     plan, result, source = (
         read(trial / n) for n in ("controller.json", "result.json", "source.json")
@@ -34,7 +40,7 @@ def identity(trial, robot):
             "Select a successful simulation trial with its original controller and model"
         )
     control = validate(plan, meta)
-    if result["kind"] != control.get("kind", "joint-inspection"):
+    if trial_kind(result) != control.get("kind", "joint-inspection"):
         raise ValueError("Controller and simulation task kinds differ")
     return plan, result, source, meta
 
@@ -161,7 +167,7 @@ def run(args):
         controller_sha256=digest(trial / "controller.json"),
         model_sha256=meta["model_hash"],
         simulation_result_sha256=digest(trial / "result.json"),
-        kind=result["kind"],
+        kind=trial_kind(result),
         motor_commands_sent=0,
         physical_qualification=False,
     )
@@ -173,11 +179,11 @@ def run(args):
         profile_path = ROOT / "robots/adora_nano_feetech/profile.json"
         profile = read(profile_path)
         required = ["arms", "joint_feedback"]
-        if result["kind"] in ("visual-approach", "table-transfer"):
+        if trial_kind(result) in ("visual-approach", "table-transfer"):
             # Both mobile controllers hold the head and wrists at observation
             # poses and localize with timestamped RGB and joint positions.
             required.extend(["mobile_base", "head", "cameras"])
-        if result["kind"] == "table-transfer":
+        if trial_kind(result) == "table-transfer":
             # The transfer uses wheel encoder deltas to travel a metric distance.
             required.append("measured_odometry")
         missing = [
@@ -196,7 +202,7 @@ def run(args):
             if missing
             else "The profile declares the requested channels. Physical input and calibration still require validation.",
         )
-    if result["kind"] != "standing-inspection":
+    if trial_kind(result) != "standing-inspection":
         return receipt | dict(
             state="Adapter incomplete",
             reason="Select a G1 standing-reach trial for the 29-joint LowState dry run",

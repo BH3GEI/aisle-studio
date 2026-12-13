@@ -59,6 +59,40 @@ class DevicePreflightTests(unittest.TestCase):
                 self.assertFalse(receipt["physical_qualification"])
                 self.assertEqual(receipt["motor_commands_sent"], 0)
 
+    def test_a_joint_inspection_trial_needs_no_kind_in_its_result(self):
+        # Neither engine writes `kind` for the default joint inspection.
+        model = describe("Nano")
+        with tempfile.TemporaryDirectory() as folder:
+            trial = Path(folder)
+            out = trial / "preflight"
+            out.mkdir()
+            plan = dict(
+                robot="Nano",
+                model_hash=model["model_hash"],
+                joint=model["allowed_joints"][0],
+                delta_rad=0.1,
+            )
+            save(trial / "controller.json", plan)
+            sha = digest(trial / "controller.json")
+            save(trial / "source.json", dict(controller_sha256=sha))
+            result = dict(
+                robot="Nano",
+                model_hash=model["model_hash"],
+                task_success=True,
+                controller_hash=sha,
+            )
+            save(trial / "result.json", result)
+            receipt = run(SimpleNamespace(trial=trial, out=out, robot="Nano"))
+            self.assertEqual(receipt["kind"], "joint-inspection")
+            self.assertEqual(
+                set(receipt["required_capabilities"]), {"arms", "joint_feedback"}
+            )
+            self.assertEqual(receipt["state"], "Adapter incomplete")
+            # A controller of another kind than the trial is still refused, in words.
+            save(trial / "result.json", result | dict(kind="table-transfer"))
+            with self.assertRaisesRegex(ValueError, "kinds differ"):
+                run(SimpleNamespace(trial=trial, out=out, robot="Nano"))
+
     def replay(self, change=None):
         plan = {"joint": "right_shoulder_pitch_joint", "delta_rad": -0.08}
         q = [0.0] * 29

@@ -158,11 +158,11 @@ impl Panel {
         let mut status = if pending {
             "Reading installed skill…".into()
         } else if !self.skills.error.is_empty() {
-            "Next preparation · Direct AISLE native synthesis (active)\n\nNo external Octos skill packages installed yet. Controllers are synthesized directly via your connected local coding agent (Codex / Claude Code / Octos) or built-in Reference task on the Controller tab.".into()
+            "Next preparation · Direct AISLE native synthesis (active)\n\nNo external Octos skill packages installed yet. Controllers are synthesized directly via your connected local coding agent (Codex / Claude Code / Octos) or Generate baseline on the Controller tab.".into()
         } else if selected.is_object() {
             format!("Next preparation · {}", brief(selected))
         } else {
-            "Next preparation · Direct AISLE native synthesis (active)\n\nNo external Octos skill packages selected. Controllers are synthesized directly via your connected local coding agent or built-in Reference task on the Controller tab.".into()
+            "Next preparation · Direct AISLE native synthesis (active)\n\nNo external Octos skill packages selected. Controllers are synthesized directly via your connected local coding agent or Generate baseline on the Controller tab.".into()
         };
         if !errors.is_empty() {
             status.push('\n');

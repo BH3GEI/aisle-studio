@@ -86,6 +86,7 @@ impl Backend for MockBackend {
             | Intent::SelectTelemetrySource(_)
             | Intent::OpenFolder(_)
             | Intent::UndoExclude
+            | Intent::RestoreExcluded
             | Intent::HubTransfer { .. } => {}
             Intent::Navigate(s) => self.screen = s,
             Intent::TogglePlay => self.playback.is_playing = !self.playback.is_playing,
@@ -408,6 +409,8 @@ fn playback_fixture() -> PlaybackState {
 
     PlaybackState {
         dataset_name: "aimee-0720".into(),
+        dataset_path: PathBuf::new(),
+        excluded: 0,
         episodes: vec![
             ep(0, "assemble_kit", 14.2, g),
             ep(1, "assemble_kit", 15.8, g),

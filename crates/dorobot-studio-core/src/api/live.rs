@@ -400,7 +400,7 @@ pub fn apply_packet(state: &mut PlaybackState, packet: Packet, model: (PathBuf, 
             selected: Some(0),
             episodes: vec![EpisodeEntry {
                 index: 0,
-                task_group: "Living room navigation".into(),
+                task_group: "Workspace task".into(),
                 duration_s: 0.,
                 tag: None,
             }],

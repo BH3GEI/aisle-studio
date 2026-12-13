@@ -68,7 +68,7 @@ script_mod! {
                     ev_param_summary := Txt{text:"Default runtime parameters"}
                     Line{ev_param_key := Field{width:110 empty_text:"Feature"} ev_param_val := Field{empty_text:"Value"} ev_param_set := Tool{text:"Set"} ev_param_del := Tool{text:"Remove"}}
                     ev_params_json_toggle := Tool{text:"Edit raw JSON"}
-                    ev_params_json_row := Line{visible:false Label{width:62 text:"JSON"} ev_params := Field{empty_text:"JSON object"}}
+                    ev_params_json_row := Line{visible:false Label{width:62 text:"JSON"} ev_params := Field{empty_text:"JSON list"}}
                 }
                 ev_variants := AisleChoice{width:Fill}
                 ev_diff := Txt{}
@@ -130,6 +130,70 @@ fn format_kv_summary(value: &Value, empty: &str) -> String {
                 .join("  ·  ")
         })
         .unwrap_or_else(|| empty.into())
+}
+/// The runtime features of a batch or variant are a list of feature definitions
+/// (`{"name", "type", "unit", "default", "range"?, "binding"?}`), the form a batch stores them in.
+fn format_feature_summary(features: &Value) -> String {
+    let list = features
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let name = f["name"].as_str()?;
+            let value = &f["default"];
+            let value = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
+            let unit = f["unit"].as_str().filter(|u| !u.is_empty()).map(|u| format!(" {u}")).unwrap_or_default();
+            let range = f["range"]
+                .as_array()
+                .filter(|r| r.len() == 2)
+                .map(|r| format!(" ({} to {})", r[0], r[1]))
+                .unwrap_or_default();
+            Some(format!("{name} = {value}{unit}{range}"))
+        })
+        .collect::<Vec<_>>();
+    if list.is_empty() {
+        "Default runtime parameters".into()
+    } else {
+        list.join("  ·  ")
+    }
+}
+/// Set: the named feature takes exactly this value in the variant (a range it had is dropped);
+/// a name not in the list is added as a new feature. `raw` is read as JSON, else as text.
+fn set_runtime_feature(features: &mut Value, key: &str, raw: &str) -> Res<()> {
+    let value = serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.to_owned()));
+    if !matches!(value, Value::Number(_) | Value::Bool(_) | Value::String(_)) || raw.is_empty() {
+        return Err("Enter a number, true or false, or a word as the feature value".into());
+    }
+    let list = features.as_array_mut().ok_or("Runtime features must be a JSON list")?;
+    if let Some(feature) = list.iter_mut().find(|f| f["name"].as_str() == Some(key)) {
+        feature["default"] = value;
+        if let Some(fields) = feature.as_object_mut() {
+            fields.remove("range");
+            fields.remove("randomize");
+        }
+        return Ok(());
+    }
+    let mut feature = json!({"name": key, "unit": "", "default": value});
+    feature["type"] = match &feature["default"] {
+        Value::Bool(_) => json!("boolean"),
+        Value::String(word) => {
+            feature["allowed_values"] = json!([word]);
+            json!("enum")
+        }
+        number if number.is_i64() || number.is_u64() => json!("integer"),
+        _ => json!("number"),
+    };
+    list.push(feature);
+    Ok(())
+}
+fn remove_runtime_feature(features: &mut Value, key: &str) -> Res<()> {
+    let list = features.as_array_mut().ok_or("Runtime features must be a JSON list")?;
+    let before = list.len();
+    list.retain(|f| f["name"].as_str() != Some(key));
+    if list.len() == before {
+        return Err(format!("No runtime feature is named {key}"));
+    }
+    Ok(())
 }
 fn file_or_null(path: &Path) -> Value {
     read(path).unwrap_or(Value::Null)
@@ -277,7 +341,7 @@ impl TrialEvidence {
             cx,
             ids!(ev_verdict),
             &format!(
-                "{}  /  {}\nRun {}\n{}  ·  scene v{}\n{}",
+                "{}  /  {}\nRun {}\n{}  ·  {}\n{}",
                 e.batch_name,
                 r["status"].as_str().unwrap_or(""),
                 e.id(),
@@ -285,7 +349,11 @@ impl TrialEvidence {
                     .as_u64()
                     .map(|n| format!("{n} physics steps"))
                     .unwrap_or_else(|| "Awaiting measured result".into()),
-                r["scene"]["revision"],
+                // A native batch of a controller with no bound task ran in the editor layout.
+                r["scene"]["revision"]
+                    .as_u64()
+                    .map(|n| format!("scene v{n}"))
+                    .unwrap_or_else(|| "Active workspace".into()),
                 r["reason"].as_str().unwrap_or("")
             ),
         );
@@ -322,8 +390,9 @@ impl TrialEvidence {
         );
         self.set(cx, ids!(ev_seed), &r["seed"].to_string());
         let cfg = file_or_null(&e.batch.join("batch.json"))["configuration"].clone();
-        self.set(cx, ids!(ev_params), &cfg["parameters"].to_string());
-        self.sync_param_summary(cx, &cfg["parameters"]);
+        let features = if cfg["parameters"].is_array() { cfg["parameters"].clone() } else { json!([]) };
+        self.set(cx, ids!(ev_params), &features.to_string());
+        self.sync_param_summary(cx, &features);
         self.items(
             cx,
             ids!(ev_task_source),
@@ -535,7 +604,7 @@ impl TrialEvidence {
         self.label(cx, ids!(ev_meta_summary), &summary);
     }
     fn sync_param_summary(&self, cx: &mut Cx, params: &Value) {
-        let summary = format_kv_summary(params, "Default runtime parameters");
+        let summary = format_feature_summary(params);
         self.label(cx, ids!(ev_param_summary), &summary);
     }
     fn revision(&self, cx: &mut Cx) -> Res<()> {
@@ -690,6 +759,12 @@ impl TrialEvidence {
         }
         let trace=trace.map(|t|{
             let joints=t["joints"].as_array();
+            if let Some(target)=t["target_joint"].as_str(){
+                // Native engine trace: every joint position, and the commanded joint's target.
+                let pair=joints.and_then(|j|j.iter().position(|name|name==target)).and_then(|i|Some((t["positions_rad"][i].as_f64()?,t["commanded"][i].as_f64()?)));
+                let pair=pair.map(|(measured,commanded)|format!(" · {target} {measured:.4} / {commanded:.4} rad measured / commanded")).unwrap_or_default();
+                return format!("Trace · step {tick} · {} joints{pair}",joints.map_or(0,Vec::len));
+            }
             if t["both_feet_loaded"].is_boolean(){
                 return format!("Trace · step {tick} · {} joints · both feet loaded {} · room collisions {} · joint excursion {:.5} rad",joints.map_or(0,Vec::len),t["both_feet_loaded"],t["collision_count"],t["max_joint_excursion_rad"].as_f64().unwrap_or_default());
             }
@@ -840,16 +915,11 @@ impl TrialEvidence {
                 return Err("Enter a runtime feature key".into());
             }
             let mut params: Value = serde_json::from_str(&self.field(cx, ids!(ev_params)))
-                .unwrap_or_else(|_| json!({}));
-            let obj = params
-                .as_object_mut()
-                .ok_or("Runtime features must be a JSON object")?;
+                .unwrap_or_else(|_| json!([]));
             if click!(ev_param_del) {
-                obj.remove(&key);
+                remove_runtime_feature(&mut params, &key)?;
             } else {
-                let raw = self.field(cx, ids!(ev_param_val)).trim().to_owned();
-                let parsed = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
-                obj.insert(key, parsed);
+                set_runtime_feature(&mut params, &key, self.field(cx, ids!(ev_param_val)).trim())?;
             }
             self.set(cx, ids!(ev_params), &params.to_string());
             self.sync_param_summary(cx, &params);
@@ -1006,6 +1076,21 @@ impl TrialEvidence {
     }
 }
 impl TrialEvidenceRef {
+    /// The trial selected in the catalog, for the agent: its list label, then facts about it.
+    pub fn selected_trial_brief(&self) -> Option<(String, Vec<(&'static str, String)>)> {
+        let s = self.borrow()?;
+        let entry = s.entry().ok()?;
+        Some((
+            entry.label(),
+            vec![
+                ("run_id", entry.id().to_owned()),
+                ("batch", entry.batch_name.clone()),
+                ("scene", entry.scene_name.clone()),
+                ("instruction", entry.instruction.clone()),
+                ("status", entry.row["status"].as_str().unwrap_or_default().to_owned()),
+            ],
+        ))
+    }
     pub fn selected_scene_name(&self) -> Option<String> {
         let s = self.borrow()?;
         let entry = s.entry().ok()?;
@@ -1038,5 +1123,46 @@ impl Widget for TrialEvidence {
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         self.view.draw_walk(cx, scope, walk)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_features_are_edited_as_the_list_a_batch_stores() {
+        // What Run > Experiments stores for a batch: a list of feature definitions.
+        let mut features = json!([
+            {"name": "light", "type": "number", "unit": "lux", "default": 0.5, "range": [0.2, 0.9], "binding": {"kind": "ambient"}}
+        ]);
+        assert_eq!(format_feature_summary(&features), "light = 0.5 lux (0.2 to 0.9)");
+        assert_eq!(format_feature_summary(&json!([])), "Default runtime parameters");
+
+        set_runtime_feature(&mut features, "gain", "1.5").unwrap();
+        assert_eq!(features[1], json!({"name": "gain", "type": "number", "unit": "", "default": 1.5}));
+        set_runtime_feature(&mut features, "steps", "3").unwrap();
+        set_runtime_feature(&mut features, "guard", "true").unwrap();
+        set_runtime_feature(&mut features, "profile", "compact").unwrap();
+        assert_eq!(features[2]["type"], "integer");
+        assert_eq!(features[3]["type"], "boolean");
+        assert_eq!(features[4], json!({"name": "profile", "type": "enum", "unit": "", "default": "compact", "allowed_values": ["compact"]}));
+
+        // Setting a feature the batch already has pins it: the value replaces the default and
+        // the range goes, everything else stays.
+        set_runtime_feature(&mut features, "light", "0.3").unwrap();
+        assert_eq!(features[0], json!({"name": "light", "type": "number", "unit": "lux", "default": 0.3, "binding": {"kind": "ambient"}}));
+        assert_eq!(features.as_array().unwrap().len(), 5);
+        assert_eq!(
+            format_feature_summary(&features),
+            "light = 0.3 lux  ·  gain = 1.5  ·  steps = 3  ·  guard = true  ·  profile = compact"
+        );
+
+        remove_runtime_feature(&mut features, "gain").unwrap();
+        assert_eq!(features.as_array().unwrap().len(), 4);
+        assert_eq!(remove_runtime_feature(&mut features, "gain").unwrap_err(), "No runtime feature is named gain");
+        assert_eq!(set_runtime_feature(&mut features, "gain", "").unwrap_err(), "Enter a number, true or false, or a word as the feature value");
+        assert_eq!(set_runtime_feature(&mut features, "gain", "[1]").unwrap_err(), "Enter a number, true or false, or a word as the feature value");
+        assert_eq!(set_runtime_feature(&mut json!({}), "gain", "1").unwrap_err(), "Runtime features must be a JSON list");
     }
 }

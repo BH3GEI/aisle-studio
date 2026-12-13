@@ -11,8 +11,61 @@ use crate::types::{
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
+
+/// Lets the owner of an agent turn end it (Stop All, a new prompt, a change of safety policy).
+/// The runtime process is killed within a moment and the turn returns `AgentError::Cancelled`.
+#[derive(Clone, Debug, Default)]
+pub struct TurnStop(Arc<AtomicBool>);
+
+impl TurnStop {
+    pub fn stop(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+    pub fn is_stopped(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Waits for the next event of a running turn in short slices, so that a stop request ends the
+/// wait within a moment instead of after the runtime's whole idle allowance (`idle`).
+fn next_turn_event(
+    stop: &TurnStop,
+    idle: Duration,
+    mut poll: impl FnMut(Duration) -> Result<Option<BridgeEvent>, AgentError>,
+) -> Result<Option<BridgeEvent>, AgentError> {
+    const SLICE: Duration = Duration::from_millis(200);
+    let mut quiet = Duration::ZERO;
+    loop {
+        if stop.is_stopped() {
+            return Err(AgentError::Cancelled { outcome_unknown: true });
+        }
+        match poll(SLICE.min(idle)) {
+            Err(AgentError::Timeout(_)) => {
+                quiet += SLICE;
+                if quiet >= idle {
+                    return Err(AgentError::Timeout(idle.as_millis() as u64));
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Hands one event of a turn to its listener. A turn nobody listens to any more has been
+/// abandoned by its owner: it ends, so that no runtime goes on acting unseen and unlogged.
+fn forward_turn_event<F: Fn()>(
+    tx: &mpsc::Sender<BridgeEvent>,
+    ev: BridgeEvent,
+    on_signal: &F,
+) -> Result<(), AgentError> {
+    tx.send(ev)
+        .map_err(|_| AgentError::Cancelled { outcome_unknown: true })?;
+    on_signal();
+    Ok(())
+}
 
 /// Fast non-blocking CLI presence probe (`--version` + Octos profiles) without claiming auth readiness.
 pub fn probe_runtime(kind: RuntimeKind) -> ProviderProbe {
@@ -46,7 +99,7 @@ pub fn qualify_runtime(kind: RuntimeKind, cwd: &Path) -> ProviderProbe {
     let mut probe = probe_runtime(kind);
     let Some(bin_str) = probe.binary_path.clone() else {
         probe.auth_detail = Some(format!(
-            "`{}` CLI not found locally. Install it, then click Re-check.",
+            "`{}` CLI not found locally. Install it, then click Check local account.",
             kind.default_binary()
         ));
         return probe;
@@ -155,7 +208,7 @@ pub fn start_provider_login(kind: RuntimeKind, cwd: &Path) -> Result<String, Age
             apply_sanitized_env(&mut cmd, None);
             cmd.spawn()
                 .map_err(|e| AgentError::ProcessFailed(format!("launch `codex login`: {e}")))?;
-            Ok("Opened Codex sign-in in your browser. Finish login there, then click Check login.".into())
+            Ok("Opened Codex sign-in in your browser. Finish login there, then click Check local account.".into())
         }
         RuntimeKind::ClaudeCode => {
             let mut cmd = Command::new(&bin);
@@ -167,10 +220,10 @@ pub fn start_provider_login(kind: RuntimeKind, cwd: &Path) -> Result<String, Age
             apply_sanitized_env(&mut cmd, None);
             cmd.spawn()
                 .map_err(|e| AgentError::ProcessFailed(format!("launch `claude auth login`: {e}")))?;
-            Ok("Opened Claude Code sign-in in your browser. Finish login there, then click Check login.".into())
+            Ok("Opened Claude Code sign-in in your browser. Finish login there, then click Check local account.".into())
         }
         RuntimeKind::Octos => Ok(
-            "Configure Octos locally with `octos init` in your terminal, then click Check login."
+            "Configure Octos locally with `octos init` in your terminal, then click Check local account."
                 .into(),
         ),
     }
@@ -196,16 +249,59 @@ where
             profile.runtime.default_binary()
         ))
     })?;
+    run_native_turn_with_binary(bin, profile, prompt, cwd, turn_id, tx, on_signal, &TurnStop::default())
+}
+
+/// [`run_native_turn`] for a turn its owner may have to end: see [`TurnStop`].
+pub fn run_native_turn_stoppable<F>(
+    profile: &LocalAgentProfile,
+    prompt: &str,
+    cwd: &Path,
+    turn_id: &str,
+    tx: &mpsc::Sender<BridgeEvent>,
+    on_signal: F,
+    stop: &TurnStop,
+) -> Result<String, AgentError>
+where
+    F: Fn(),
+{
+    let bin = which_binary(profile.runtime.default_binary()).ok_or_else(|| {
+        AgentError::ProcessFailed(format!(
+            "`{}` CLI not found locally",
+            profile.runtime.default_binary()
+        ))
+    })?;
+    run_native_turn_with_binary(bin, profile, prompt, cwd, turn_id, tx, on_signal, stop)
+}
+
+/// [`run_native_turn`] with the runtime executable given by the caller (the CLI found on PATH
+/// in the app, a stand-in in tests) and the switch that ends the turn.
+#[allow(clippy::too_many_arguments)]
+pub fn run_native_turn_with_binary<F>(
+    bin: PathBuf,
+    profile: &LocalAgentProfile,
+    prompt: &str,
+    cwd: &Path,
+    turn_id: &str,
+    tx: &mpsc::Sender<BridgeEvent>,
+    on_signal: F,
+    stop: &TurnStop,
+) -> Result<String, AgentError>
+where
+    F: Fn(),
+{
     let model = (!profile.model_or_profile.trim().is_empty())
         .then(|| profile.model_or_profile.clone());
     let yolo = profile.yolo_runtimes.contains(&profile.runtime);
 
     match profile.runtime {
         RuntimeKind::Codex => {
+            // Read-only sandbox with every Codex approval request declined, unless the operator
+            // saved the opt-in Full access policy or Codex YOLO runtime permissions.
             let sandbox = if yolo {
                 codex::CodexSandbox::DangerFullAccess
             } else {
-                codex::CodexSandbox::ReadOnly
+                codex::CodexSandbox::for_policy(profile.policy)
             };
             let cfg = codex::CodexLaunchConfig::native(
                 bin,
@@ -216,12 +312,15 @@ where
             let mut session = codex::CodexAppServerSession::spawn(&cfg, None)?;
             session.initialize()?;
             let thread_id = session.thread_start(cwd, sandbox)?;
-            let _ = tx.send(BridgeEvent::SessionReady {
-                runtime: RuntimeKind::Codex,
-                protocol: "codex app-server --listen stdio://".into(),
-                session_id: Some(thread_id.clone()),
-            });
-            on_signal();
+            forward_turn_event(
+                tx,
+                BridgeEvent::SessionReady {
+                    runtime: RuntimeKind::Codex,
+                    protocol: "codex app-server --listen stdio://".into(),
+                    session_id: Some(thread_id.clone()),
+                },
+                &on_signal,
+            )?;
             session.turn_start_with_options(
                 &thread_id,
                 prompt,
@@ -233,27 +332,32 @@ where
 
             let mut reply = String::new();
             let mut final_msg: Option<String> = None;
-            loop {
-                match session.next_event(Duration::from_secs(90), |_method, _params| false)? {
-                    Some(ev) => {
-                        let done = matches!(ev, BridgeEvent::TurnCompleted { .. });
-                        match &ev {
-                            BridgeEvent::AssistantDelta { text, .. } => reply.push_str(text),
-                            BridgeEvent::AssistantMessage { text, .. } => {
-                                final_msg = Some(text.clone());
-                            }
-                            _ => {}
+            // An unsandboxed turn may sit in one long command (a build, a test run) without output.
+            let idle = Duration::from_secs(if sandbox.accepts_runtime_approvals() { 900 } else { 90 });
+            let ended = (|| {
+                while let Some(ev) = next_turn_event(stop, idle, |slice| {
+                    // A stopped turn gets no further request accepted, whatever the policy.
+                    session.next_event(slice, |_method, _params| {
+                        sandbox.accepts_runtime_approvals() && !stop.is_stopped()
+                    })
+                })? {
+                    let done = matches!(ev, BridgeEvent::TurnCompleted { .. });
+                    match &ev {
+                        BridgeEvent::AssistantDelta { text, .. } => reply.push_str(text),
+                        BridgeEvent::AssistantMessage { text, .. } => {
+                            final_msg = Some(text.clone());
                         }
-                        let _ = tx.send(ev);
-                        on_signal();
-                        if done {
-                            break;
-                        }
+                        _ => {}
                     }
-                    None => break,
+                    forward_turn_event(tx, ev, &on_signal)?;
+                    if done {
+                        break;
+                    }
                 }
-            }
+                Ok(())
+            })();
             session.interrupt_and_kill();
+            ended?;
             Ok(final_msg.unwrap_or(reply))
         }
         RuntimeKind::ClaudeCode => {
@@ -262,20 +366,24 @@ where
             let mut runner = claude::ClaudeTurnRunner::start(&cfg, prompt, None)?;
             let mut reply = String::new();
             let mut final_msg: Option<String> = None;
-            while let Some(ev) = runner.next_event()? {
-                let done = matches!(ev, BridgeEvent::TurnCompleted { .. });
-                match &ev {
-                    BridgeEvent::AssistantDelta { text, .. } => reply.push_str(text),
-                    BridgeEvent::AssistantMessage { text, .. } => final_msg = Some(text.clone()),
-                    _ => {}
+            let idle = runner.idle_allowance();
+            let ended = (|| {
+                while let Some(ev) = next_turn_event(stop, idle, |slice| runner.next_event_within(slice))? {
+                    let done = matches!(ev, BridgeEvent::TurnCompleted { .. });
+                    match &ev {
+                        BridgeEvent::AssistantDelta { text, .. } => reply.push_str(text),
+                        BridgeEvent::AssistantMessage { text, .. } => final_msg = Some(text.clone()),
+                        _ => {}
+                    }
+                    forward_turn_event(tx, ev, &on_signal)?;
+                    if done {
+                        break;
+                    }
                 }
-                let _ = tx.send(ev);
-                on_signal();
-                if done {
-                    break;
-                }
-            }
+                Ok(())
+            })();
             runner.interrupt_and_kill();
+            ended?;
             Ok(final_msg.unwrap_or(reply))
         }
         RuntimeKind::Octos => {
@@ -296,30 +404,38 @@ where
             let mut session = octos::OctosStdioSession::spawn(&cfg, None)?;
             session.handshake()?;
             let session_id = session.open_session(&profile_name, cwd)?;
-            let _ = tx.send(BridgeEvent::SessionReady {
-                runtime: RuntimeKind::Octos,
-                protocol: octos::OUP_PROTOCOL.into(),
-                session_id: Some(session_id.clone()),
-            });
-            on_signal();
+            forward_turn_event(
+                tx,
+                BridgeEvent::SessionReady {
+                    runtime: RuntimeKind::Octos,
+                    protocol: octos::OUP_PROTOCOL.into(),
+                    session_id: Some(session_id.clone()),
+                },
+                &on_signal,
+            )?;
             let _ = turn_id;
             session.send_turn(&session_id, prompt)?;
             let mut reply = String::new();
             let mut final_msg: Option<String> = None;
-            while let Some(ev) = session.next_event(Duration::from_secs(90))? {
-                let done = matches!(ev, BridgeEvent::TurnCompleted { .. });
-                match &ev {
-                    BridgeEvent::AssistantDelta { text, .. } => reply.push_str(text),
-                    BridgeEvent::AssistantMessage { text, .. } => final_msg = Some(text.clone()),
-                    _ => {}
+            let ended = (|| {
+                while let Some(ev) =
+                    next_turn_event(stop, Duration::from_secs(90), |slice| session.next_event(slice))?
+                {
+                    let done = matches!(ev, BridgeEvent::TurnCompleted { .. });
+                    match &ev {
+                        BridgeEvent::AssistantDelta { text, .. } => reply.push_str(text),
+                        BridgeEvent::AssistantMessage { text, .. } => final_msg = Some(text.clone()),
+                        _ => {}
+                    }
+                    forward_turn_event(tx, ev, &on_signal)?;
+                    if done {
+                        break;
+                    }
                 }
-                let _ = tx.send(ev);
-                on_signal();
-                if done {
-                    break;
-                }
-            }
+                Ok(())
+            })();
             session.interrupt_and_kill();
+            ended?;
             let _ = TurnOutcome::Completed;
             Ok(final_msg.unwrap_or(reply))
         }

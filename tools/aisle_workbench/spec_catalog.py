@@ -128,12 +128,32 @@ def selected(state, robot):
     return json.loads(path.read_bytes()) if path.exists() else None
 
 
+def locked(state, robot):
+    """What a controller prepared now must carry as `spec_skill`: the selected package, checked
+    against what is installed, and the identity of the runtime that will run it. The worker's
+    own `prepare` and the app's native preparation both write exactly this."""
+    pin = selected(state, robot)
+    if not pin:
+        return dict(spec_skill=None)
+    try:
+        from spec_runtime import lock_selection
+
+        return dict(spec_skill=lock_selection(pin, robot))
+    except ImportError as exc:
+        return dict(spec_skill=None, runtime_missing=True, error=str(exc))
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        return dict(spec_skill=None, error=str(exc))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("operation", choices=("list", "select", "clear"))
+    p.add_argument("operation", choices=("list", "select", "clear", "lock"))
     p.add_argument("--robot", required=True, choices=SENSORS)
     p.add_argument("--state", type=Path, required=True)
     args = p.parse_args()
+    if args.operation == "lock":
+        print(json.dumps(locked(args.state, args.robot)))
+        return
     file = args.state / ("selected-" + args.robot + ".json")
     if args.operation == "clear":
         file.unlink(missing_ok=True)

@@ -12,13 +12,13 @@ use dorobot_agent_bridge::transports::{
     claude::{ClaudeLaunchConfig, ClaudeTurnRunner, CLAUDE_MIN_ACK_MS},
     codex::{CodexAppServerSession, CodexLaunchConfig, CodexSandbox, CODEX_ACKNOWLEDGEMENT_MS},
     octos::{OctosLaunchConfig, OctosMode, OctosStdioSession, OUP_PROTOCOL},
-    probe_all_runtimes, which_binary,
+    probe_all_runtimes, run_native_turn_with_binary, which_binary, TurnStop,
 };
 use dorobot_agent_bridge::{
     append_audit_record, call_host_socket, sanitized_env, ApprovalGate, ApprovalState,
     AuditRecord, AgentError, AgentOrigin, AgentPolicy, BridgeCredentials, BridgeEvent, ChatItem,
-    ChatModel, ControlSocketServer, EchoTestHandler, HostSecurityDispatcher, RuntimeKind,
-    SafetyTier, SocketRequestKind, TurnOutcome, ENV_AGENT_CAPABILITY, ENV_CONTROL_SOCK,
+    ChatModel, ControlSocketServer, EchoTestHandler, HostSecurityDispatcher, LocalAgentProfile,
+    RuntimeKind, SafetyTier, SocketRequestKind, TurnOutcome, ENV_AGENT_CAPABILITY, ENV_CONTROL_SOCK,
     ENV_FENCE_GEN, ENV_SESSION_ID,
 };
 use serde_json::{json, Value};
@@ -197,6 +197,369 @@ fn host_security_dispatcher_enforces_safety_cas_compute_and_approval() {
 }
 
 #[test]
+fn full_access_policy_lifts_the_compute_budget_but_not_the_hardware_approval() {
+    let dir = temp_dir("full-access");
+    let audit = dir.join("agent-audit.jsonl");
+    let handler = Arc::new(EchoTestHandler::default());
+    let dispatcher = HostSecurityDispatcher::new(
+        EchoTestHandler::default_registry(),
+        AgentPolicy::FullAccess,
+        Arc::clone(&handler) as Arc<dyn dorobot_agent_bridge::ToolHandler>,
+    );
+    dispatcher.set_audit_path(Some(audit.clone()));
+
+    // Simulation requests that every other policy escalates to an approval run directly.
+    for args in [json!({"trial_count": 12}), json!({"trial_count": 8})] {
+        dispatcher
+            .dispatch_tool("run.start_batch", &args, None, None)
+            .unwrap_or_else(|e| panic!("Full access runs {args} without an approval: {e:?}"));
+    }
+    // A job for a remote fleet leaves this computer: Full access does not wave it through.
+    let err = dispatcher
+        .dispatch_tool("run.start_batch", &json!({"trial_count": 2, "remote_fleet": true}), None, None)
+        .unwrap_err();
+    assert!(matches!(err, AgentError::ComputeBudgetExceeded { .. }), "{err:?}");
+
+    // Edits keep the stale-revision guard: Full access is not a licence to overwrite manual work.
+    let err = dispatcher
+        .dispatch_tool("scene.append_note", &json!({"note": "x"}), None, None)
+        .unwrap_err();
+    assert!(matches!(err, AgentError::ConflictStaleRevision { .. }));
+    dispatcher
+        .dispatch_tool("scene.append_note", &json!({"note": "x", "expected_state_rev": 1}), Some(1), None)
+        .expect("edit with the current revision applies");
+
+    // A caller still cannot name its own safety tier.
+    let err = dispatcher
+        .dispatch_tool("studio.echo", &json!({"message": "m", "safety_tier": "ReadOnly"}), None, None)
+        .unwrap_err();
+    assert_eq!(err, AgentError::SpoofedSafetyTier);
+
+    // Physical hardware still waits for the operator, and the operator's answer is logged.
+    let hardware = json!({"endpoint": "en0@0", "robot": "Adora Nano"});
+    let ask = |d: &HostSecurityDispatcher| match d
+        .dispatch_tool("robot.run_hardware_preflight", &hardware, None, None)
+        .unwrap_err()
+    {
+        AgentError::ApprovalRequired { approval_id, .. } => approval_id,
+        other => panic!("expected ApprovalRequired under Full access, got {other:?}"),
+    };
+    let denied = ask(&dispatcher);
+    assert!(dispatcher.decide_approval(&denied, false).is_some());
+    let err = dispatcher
+        .dispatch_tool("robot.run_hardware_preflight", &hardware, None, Some(&denied))
+        .unwrap_err();
+    assert!(matches!(err, AgentError::ApprovalRequired { .. }), "a denied request does not run");
+    let approved = ask(&dispatcher);
+    assert!(dispatcher.decide_approval(&approved, true).is_some());
+    dispatcher
+        .dispatch_tool("robot.run_hardware_preflight", &hardware, None, Some(&approved))
+        .expect("approved hardware preflight runs");
+    assert!(dispatcher.decide_approval("appr-9999", true).is_none(), "unknown request");
+
+    let lines: Vec<Value> = fs::read_to_string(&audit)
+        .expect("audit log")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("audit line"))
+        .collect();
+    let outcome_of = |id: &str, outcome: &str| {
+        lines
+            .iter()
+            .any(|l| l["approval_id"] == id && l["outcome"] == outcome && l["op"] == "robot.run_hardware_preflight")
+    };
+    assert!(outcome_of(&denied, "denied_by_operator"));
+    assert!(outcome_of(&approved, "approved_by_operator"));
+    assert!(outcome_of(&approved, "committed"));
+    assert!(
+        lines.iter().all(|l| l["policy"] == "full_access"),
+        "every entry names the policy it was written under"
+    );
+    assert_eq!(
+        lines.iter().filter(|l| l["op"] == "run.start_batch" && l["outcome"] == "committed").count(),
+        2
+    );
+
+    // Leaving Full access puts the budget back at once.
+    *dispatcher.policy.lock().unwrap() = AgentPolicy::AutoApplyWithUndo;
+    let err = dispatcher
+        .dispatch_tool("run.start_batch", &json!({"trial_count": 12}), None, None)
+        .unwrap_err();
+    assert!(matches!(err, AgentError::ComputeBudgetExceeded { .. }));
+
+    // The policy is stored under a stable name and is never what a missing or broken profile gives.
+    assert_eq!(serde_json::to_value(AgentPolicy::FullAccess).unwrap(), json!("full_access"));
+    assert_eq!(AgentPolicy::default(), AgentPolicy::PreviewFirst);
+    assert_eq!(LocalAgentProfile::default().policy, AgentPolicy::PreviewFirst);
+    for policy in [AgentPolicy::PreviewFirst, AgentPolicy::AutoApplyWithUndo, AgentPolicy::ReadOnlyAdvisor] {
+        assert!(!policy.unrestricted_runtime());
+        assert!(policy.enforces_compute_budget());
+    }
+    for policy in [
+        AgentPolicy::PreviewFirst,
+        AgentPolicy::AutoApplyWithUndo,
+        AgentPolicy::ReadOnlyAdvisor,
+        AgentPolicy::FullAccess,
+    ] {
+        assert!(policy.requires_human_approval(SafetyTier::RequiresHumanApproval));
+        assert!(!policy.requires_human_approval(SafetyTier::ComputeJob));
+    }
+}
+
+/// A stand-in `codex app-server` that records what the host asked for and what the host answered
+/// to one command-approval request, so the test can read both back.
+#[cfg(unix)]
+fn recording_mock_codex(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let record = dir.join(format!("{name}.json"));
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+seen = {{}}
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, mid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"server":"mock-codex"}}}}), flush=True)
+    elif m == "thread/start":
+        seen["thread"] = msg["params"]
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"thread":{{"id":"th-1"}}}}}}), flush=True)
+    elif m == "turn/start":
+        seen["turn"] = msg["params"]
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"turn":{{"id":"turn-1"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","method":"item/started","params":{{"item":{{"id":"c1","type":"commandExecution","command":"cargo test -p demo"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":99,"method":"item/commandExecution/requestApproval","params":{{"command":"cargo test -p demo"}}}}), flush=True)
+        seen["decision"] = json.loads(sys.stdin.readline())["result"]["decision"]
+        print(json.dumps({{"jsonrpc":"2.0","method":"item/completed","params":{{"item":{{"id":"m1","type":"agentMessage","text":"done"}}}}}}), flush=True)
+        with open({record:?}, "w") as out:
+            out.write(json.dumps(seen))
+        print(json.dumps({{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed"}}}}}}), flush=True)
+        break
+"#,
+        record = record.to_string_lossy()
+    );
+    (write_exec_script(dir, name, &script), record)
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_turn_is_sandboxed_unless_the_operator_chose_full_access() {
+    let dir = temp_dir("codex-policy");
+    let run = |policy: AgentPolicy, name: &str| -> (Value, Vec<BridgeEvent>) {
+        let (bin, record) = recording_mock_codex(&dir, name);
+        let profile = LocalAgentProfile {
+            policy,
+            connected: true,
+            ..LocalAgentProfile::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reply =
+            run_native_turn_with_binary(bin, &profile, "run the tests", &dir, "turn-1", &tx, || {}, &TurnStop::default())
+                .expect("mock codex turn");
+        assert_eq!(reply, "done");
+        let seen = serde_json::from_str(&fs::read_to_string(record).expect("mock record")).expect("record json");
+        (seen, rx.try_iter().collect())
+    };
+    let command_shown = |events: &[BridgeEvent]| {
+        events.iter().any(|e| {
+            matches!(e, BridgeEvent::ToolStarted { name, detail, .. }
+                if name == "commandExecution" && detail == "cargo test -p demo")
+        })
+    };
+
+    // Every policy but Full access: read-only sandbox, no network, Codex asks and the host declines.
+    for (i, policy) in [AgentPolicy::PreviewFirst, AgentPolicy::AutoApplyWithUndo, AgentPolicy::ReadOnlyAdvisor]
+        .into_iter()
+        .enumerate()
+    {
+        let (seen, events) = run(policy, &format!("mock-codex-{i}"));
+        assert_eq!(seen["thread"]["sandbox"], "read-only", "{policy:?}");
+        assert_eq!(seen["thread"]["approvalPolicy"], "on-request", "{policy:?}");
+        assert_eq!(seen["turn"]["sandboxPolicy"], json!({"type": "readOnly", "networkAccess": false}), "{policy:?}");
+        assert_eq!(seen["decision"], "decline", "{policy:?}");
+        assert!(command_shown(&events), "{policy:?}");
+    }
+
+    // Full access: no sandbox, Codex is told not to ask, and a request it still sends is accepted.
+    let (seen, events) = run(AgentPolicy::FullAccess, "mock-codex-full");
+    assert_eq!(seen["thread"]["sandbox"], "danger-full-access");
+    assert_eq!(seen["thread"]["approvalPolicy"], "never");
+    assert_eq!(seen["turn"]["sandboxPolicy"], json!({"type": "dangerFullAccess"}));
+    assert_eq!(seen["decision"], "accept");
+    assert!(command_shown(&events), "the operator sees the command Codex ran");
+    assert!(events.iter().any(|e| matches!(e, BridgeEvent::ApprovalRequested { title, .. } if title.contains("accept"))));
+}
+
+#[test]
+fn an_approval_covers_one_call_of_the_tool_and_arguments_the_operator_saw() {
+    let dir = temp_dir("approval-binding");
+    let audit = dir.join("agent-audit.jsonl");
+    let handler = Arc::new(EchoTestHandler::default());
+    let dispatcher = HostSecurityDispatcher::new(
+        EchoTestHandler::default_registry(),
+        AgentPolicy::PreviewFirst,
+        Arc::clone(&handler) as Arc<dyn dorobot_agent_bridge::ToolHandler>,
+    );
+    dispatcher.set_audit_path(Some(audit.clone()));
+    let hardware = json!({"endpoint": "en0@0", "robot": "Adora Nano"});
+    let ask = |args: &Value, with: Option<&str>| match dispatcher
+        .dispatch_tool("robot.run_hardware_preflight", args, None, with)
+        .unwrap_err()
+    {
+        AgentError::ApprovalRequired { approval_id, .. } => approval_id,
+        other => panic!("expected ApprovalRequired, got {other:?}"),
+    };
+    let id = ask(&hardware, None);
+    assert!(dispatcher.decide_approval(&id, true).is_some());
+
+    // The approved id is no pass for another tool: an over-budget batch stays refused.
+    let err = dispatcher
+        .dispatch_tool("run.start_batch", &json!({"trial_count": 12}), None, Some(&id))
+        .unwrap_err();
+    assert!(matches!(err, AgentError::ComputeBudgetExceeded { .. }), "{err:?}");
+    // Nor for other arguments of the same tool: that is a new request for the operator.
+    let elsewhere = json!({"endpoint": "en7@0", "robot": "Adora Nano"});
+    let second = ask(&elsewhere, Some(&id));
+    assert_ne!(second, id);
+    // The call the operator approved runs, once.
+    dispatcher
+        .dispatch_tool("robot.run_hardware_preflight", &hardware, None, Some(&id))
+        .expect("the approved call runs");
+    let third = ask(&hardware, Some(&id));
+    assert_ne!(third, id, "an approval is used up by its call");
+
+    // A request that was denied or withdrawn cannot be approved afterwards.
+    assert!(dispatcher.decide_approval(&second, false).is_some());
+    assert!(dispatcher.decide_approval(&second, true).is_none());
+    assert_eq!(dispatcher.stop_all(), vec![third.clone()], "Stop All withdraws what is still waiting");
+    assert!(dispatcher.decide_approval(&third, true).is_none());
+    let err = dispatcher
+        .dispatch_tool("robot.run_hardware_preflight", &hardware, None, Some(&third))
+        .unwrap_err();
+    assert!(matches!(err, AgentError::ApprovalRequired { .. }));
+
+    let lines: Vec<Value> = fs::read_to_string(&audit)
+        .expect("audit log")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("audit line"))
+        .collect();
+    assert_eq!(
+        lines.iter().filter(|l| l["outcome"] == "committed").count(),
+        1,
+        "one approval, one hardware run"
+    );
+    assert!(lines.iter().any(|l| l["approval_id"] == third.as_str() && l["outcome"] == "withdrawn_by_stop_all"));
+
+    // What the operator does by hand is logged as the operator's, and the log says whether it
+    // could be written at all.
+    assert!(dispatcher.audit_operator_event("operator.set_policy", "policy_changed:PreviewFirst->FullAccess"));
+    let last: Value = serde_json::from_str(fs::read_to_string(&audit).unwrap().lines().last().unwrap()).unwrap();
+    assert_eq!((last["page"].as_str(), last["op"].as_str()), (Some("operator"), Some("operator.set_policy")));
+    assert!(dispatcher.audit_runtime_event("codex.turn", "started (no sandbox)", AgentPolicy::FullAccess));
+    let last: Value = serde_json::from_str(fs::read_to_string(&audit).unwrap().lines().last().unwrap()).unwrap();
+    assert_eq!(last["policy"], "full_access", "a runtime entry names the policy its turn was started under");
+    // A place nothing can be written to: below a regular file.
+    dispatcher.set_audit_path(Some(audit.join("agent-audit.jsonl")));
+    assert!(!dispatcher.audit_runtime_event("codex.turn", "started (no sandbox)", AgentPolicy::FullAccess));
+    dispatcher.set_audit_path(None);
+    assert!(!dispatcher.audit_runtime_event("codex.turn", "started (no sandbox)", AgentPolicy::FullAccess));
+
+    // Ids carry the launch they belong to, so a row kept from an earlier launch is never taken
+    // for a request of this one.
+    let mut earlier = ApprovalGate::default();
+    let old = earlier.request("robot.run_hardware_preflight", json!({}), Duration::from_secs(600));
+    std::thread::sleep(Duration::from_millis(3));
+    let mut later = ApprovalGate::default();
+    let new = later.request("robot.run_hardware_preflight", json!({}), Duration::from_secs(600));
+    assert!(old.starts_with("appr-") && old.ends_with("-0001") && new.ends_with("-0001"));
+    assert_ne!(old, new);
+}
+
+/// A stand-in `codex app-server` that starts a turn and then stays silent, like a runtime sitting
+/// in one long command. It writes its process id to `<name>.pid`.
+#[cfg(unix)]
+fn silent_mock_codex(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let pid = dir.join(format!("{name}.pid"));
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, mid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"server":"mock-codex"}}}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"thread":{{"id":"th-1"}}}}}}), flush=True)
+    elif m == "turn/start":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"turn":{{"id":"turn-1"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","method":"item/started","params":{{"item":{{"id":"c1","type":"commandExecution","command":"sleep 600"}}}}}}), flush=True)
+        with open({pid:?}, "w") as out:
+            out.write(str(os.getpid()))
+        time.sleep(600)
+"#,
+        pid = pid.to_string_lossy()
+    );
+    (write_exec_script(dir, name, &script), pid)
+}
+
+#[cfg(unix)]
+fn process_is_alive(pid: &str) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_turn_ends_when_its_owner_stops_it_or_stops_listening() {
+    let dir = temp_dir("turn-stop");
+    let profile = LocalAgentProfile {
+        runtime: RuntimeKind::Codex,
+        policy: AgentPolicy::FullAccess,
+        ..LocalAgentProfile::default()
+    };
+    let wait_for = |path: &Path| {
+        let t0 = Instant::now();
+        while !path.exists() && t0.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        fs::read_to_string(path).expect("the stand-in reached its long command")
+    };
+
+    // 1. Stopped by its owner (Stop All, a new prompt, a change of policy) while the runtime is
+    //    silent: the turn returns at once instead of after the 15-minute idle allowance of an
+    //    unsandboxed turn, and the runtime process is gone.
+    let (bin, pid_file) = silent_mock_codex(&dir, "codex-silent-1");
+    let stop = TurnStop::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let turn = {
+        let (profile, dir, stop) = (profile.clone(), dir.clone(), stop.clone());
+        std::thread::spawn(move || {
+            run_native_turn_with_binary(bin, &profile, "build everything", &dir, "turn-1", &tx, || {}, &stop)
+        })
+    };
+    let pid = wait_for(&pid_file);
+    assert!(process_is_alive(&pid));
+    let t0 = Instant::now();
+    stop.stop();
+    let result = turn.join().expect("turn thread");
+    assert!(matches!(result, Err(AgentError::Cancelled { .. })), "{result:?}");
+    assert!(t0.elapsed() < Duration::from_secs(5), "stopped after {:?}", t0.elapsed());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!process_is_alive(&pid), "the runtime process outlived its turn");
+    assert!(rx.try_iter().any(|e| matches!(e, BridgeEvent::ToolStarted { .. })));
+
+    // 2. Nobody listens any more (the receiver is gone): the next thing the runtime reports ends
+    //    the turn; here that is the session start itself.
+    let (bin, _pid_file) = silent_mock_codex(&dir, "codex-silent-2");
+    let (tx, rx) = std::sync::mpsc::channel();
+    drop(rx);
+    let result = run_native_turn_with_binary(bin, &profile, "build everything", &dir, "turn-2", &tx, || {}, &TurnStop::default());
+    assert!(matches!(result, Err(AgentError::Cancelled { .. })), "{result:?}");
+}
+
+#[test]
 fn approval_gate_defaults_to_deny_on_deadline_and_withdrawal() {
     let mut gate = ApprovalGate::default();
     let id = gate.request("robot.run_hardware_preflight", json!({}), Duration::from_secs(10));
@@ -364,6 +727,7 @@ fn mcp_bridge_binary_round_trip_over_authenticated_0600_unix_socket() {
             state_rev_before: 1,
             state_rev_after: 2,
             outcome: "committed".into(),
+            policy: None,
         },
     )
     .expect("append audit log");

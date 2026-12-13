@@ -2,7 +2,6 @@
 use dorobot_agent_bridge::{AgentPolicy, LocalAgentProfile, ProviderProbe, RuntimeKind};
 use dorobot_studio_core::{i18n, ui::frame};
 use makepad_widgets::*;
-use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum OnboardingAction {
@@ -309,12 +308,27 @@ script_mod! {
                     View{
                         width: Fill height: Fit flow: Down spacing: 4
                         policy_lbl := ObFieldLabel{text: "Studio edit and approval policy"}
+                        // Opens under the control, or over it when the window ends first, so
+                        // every policy is on screen at once (the control sits low on the page).
                         ob_policy := ObChoice{
+                            popup_menu_position: #(makepad_widgets::drop_down::PopupMenuPosition::BelowInput)
                             labels: [
                                 "Preview draft edits first · Ask operator on hardware/release (Recommended)"
                                 "Auto-apply draft edits (+1-click Undo) · Ask operator on hardware/release"
                                 "Read-only advisor (inspect & diagnose only)"
+                                "Full access · no confirmations, no simulation limit · Ask operator on hardware/release"
                             ]
+                        }
+                        // Shown only while Full access is the choice on this page.
+                        policy_warning := Label{
+                            visible: false width: Fill
+                            padding: Inset{top: 4}
+                            text: ""
+                            draw_text +: {
+                                light: instance(0.0)
+                                text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 11.0}
+                                get_color: fn() { return mix(#xFF9F0A, #xB25E00, self.light) }
+                            }
                         }
                     }
 
@@ -450,6 +464,7 @@ impl Widget for AgentOnboardingPane {
             let policy = match idx {
                 1 => AgentPolicy::AutoApplyWithUndo,
                 2 => AgentPolicy::ReadOnlyAdvisor,
+                3 => AgentPolicy::FullAccess,
                 _ => AgentPolicy::PreviewFirst,
             };
             cx.widget_action(uid, OnboardingAction::SelectPolicy(policy));
@@ -520,6 +535,7 @@ impl Widget for AgentOnboardingPane {
                     (ids!(policy_lbl), frame::Themed::Text),
                     (ids!(permissions_lbl), frame::Themed::Text),
                     (ids!(ob_permissions), frame::Themed::Bg),
+                    (ids!(policy_warning), frame::Themed::Text),
                     (ids!(ob_model), frame::Themed::Bg),
                     (ids!(ob_effort), frame::Themed::Bg),
                     (ids!(ob_policy), frame::Themed::Bg),
@@ -605,6 +621,14 @@ pub fn runtime_efforts(runtime: RuntimeKind) -> Vec<(String, String)> {
     }
 }
 
+/// What Full access lets the agent do, said before the operator saves it.
+pub fn full_access_warning(runtime: RuntimeKind) -> &'static str {
+    match runtime {
+        RuntimeKind::Codex => "⚠ Full access: the agent changes scenes and tasks and starts simulations without asking, with no limit on runs. Codex also runs without its sandbox: it can run any command, change any file your account can change, and use the network. Hardware and release sign-off still ask you. Nothing changes until you save.",
+        _ => "⚠ Full access: the agent changes scenes and tasks and starts simulations without asking, with no limit on runs. Only Codex is started without its sandbox; this runtime keeps its own. Hardware and release sign-off still ask you. Nothing changes until you save.",
+    }
+}
+
 impl AgentOnboardingPaneRef {
     pub fn action(&self, actions: &Actions) -> OnboardingAction {
         if let Some(item) = actions.find_widget_action(self.widget_uid()) {
@@ -620,7 +644,7 @@ impl AgentOnboardingPaneRef {
         profile: &LocalAgentProfile,
         probes: &[ProviderProbe],
         advanced_open: bool,
-        pending_yolo: Option<&BTreeSet<RuntimeKind>>,
+        can_save: bool,
     ) {
         let Some(mut inner) = self.borrow_mut() else {
             return;
@@ -803,6 +827,7 @@ impl AgentOnboardingPaneRef {
                 i18n::tr("Preview draft edits first · Ask operator on hardware/release (Recommended)"),
                 i18n::tr("Auto-apply draft edits (+1-click Undo) · Ask operator on hardware/release"),
                 i18n::tr("Read-only advisor (inspect & diagnose only)"),
+                i18n::tr("Full access · no confirmations, no simulation limit · Ask operator on hardware/release"),
             ];
             inner.view.drop_down(cx, ids!(ob_policy)).set_labels(cx, pol_labels);
         }
@@ -855,8 +880,7 @@ impl AgentOnboardingPaneRef {
         e_drop.set_disabled(cx, !connected);
 
         let permissions = inner.view.drop_down(cx, ids!(ob_permissions));
-        let yolo_runtimes = pending_yolo.unwrap_or(&profile.yolo_runtimes);
-        let selected = usize::from(yolo_runtimes.contains(&profile.runtime));
+        let selected = usize::from(profile.yolo_runtimes.contains(&profile.runtime));
         if permissions.selected_item() != selected {
             permissions.set_selected_item(cx, selected);
         }
@@ -866,10 +890,35 @@ impl AgentOnboardingPaneRef {
             AgentPolicy::PreviewFirst => 0,
             AgentPolicy::AutoApplyWithUndo => 1,
             AgentPolicy::ReadOnlyAdvisor => 2,
+            AgentPolicy::FullAccess => 3,
         };
         let p_drop = inner.view.drop_down(cx, ids!(ob_policy));
         if p_drop.selected_item() != p_idx {
             p_drop.set_selected_item(cx, p_idx);
+        }
+        let full_access = profile.policy == AgentPolicy::FullAccess;
+        inner.view.widget(cx, ids!(policy_warning)).set_visible(cx, full_access);
+        if full_access {
+            inner.view.label(cx, ids!(policy_warning)).set_text(
+                cx,
+                &i18n::tr(full_access_warning(profile.runtime)),
+            );
+        }
+        // Next to Save, where it cannot be scrolled out of sight.
+        inner.view.label(cx, ids!(footer_hint)).set_text(
+            cx,
+            &i18n::tr(if full_access {
+                "⚠ Full access will be in force as soon as you save."
+            } else {
+                "Saved profile is used automatically in the Studio Agent panel."
+            }),
+        );
+        // The workspace field shows the profile on the page; while the operator types, the two
+        // are the same text, so this only acts when the page opens on another profile.
+        let workspace = profile.custom_workspace.as_deref().unwrap_or("");
+        let ws_input = inner.view.text_input(cx, ids!(ob_workspace));
+        if ws_input.text().trim() != workspace.trim() {
+            ws_input.set_text(cx, workspace);
         }
 
         // Advanced settings disclosure
@@ -889,7 +938,8 @@ impl AgentOnboardingPaneRef {
             cx,
             &i18n::tr("Native Rust stdio bridge (no MCP required · zero credentials stored)"),
         );
-        let can_save = connected || yolo_runtimes != &profile.yolo_runtimes;
+        // Save is offered for a connected account, and for a policy, runtime-permission or
+        // workspace change, which need no account (the policy also governs external tool clients).
         frame::set_button_enabled(cx, &inner.view.widget(cx, ids!(btn_save)), can_save);
     }
 

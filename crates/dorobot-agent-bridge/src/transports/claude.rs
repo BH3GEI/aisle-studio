@@ -180,12 +180,27 @@ impl ClaudeTurnRunner {
     }
 
     pub fn next_event(&mut self) -> Result<Option<BridgeEvent>, AgentError> {
+        self.next_event_within(self.ack_timeout)
+    }
+
+    /// The longest silence a turn of this runner is allowed.
+    pub fn idle_allowance(&self) -> Duration {
+        self.ack_timeout
+    }
+
+    /// [`Self::next_event`] with the caller's own deadline (`Err(Timeout)` when it passes).
+    pub fn next_event_within(&mut self, timeout: Duration) -> Result<Option<BridgeEvent>, AgentError> {
+        let deadline = std::time::Instant::now() + timeout;
         loop {
-            let raw = match self.rx.recv_timeout(self.ack_timeout) {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return Err(AgentError::Timeout(timeout.as_millis() as u64));
+            }
+            let raw = match self.rx.recv_timeout(rem) {
                 Ok(Ok(line)) => line,
                 Ok(Err(e)) => return Err(AgentError::Protocol(format!("claude stdout error: {e}"))),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(AgentError::Timeout(self.ack_timeout.as_millis() as u64))
+                    return Err(AgentError::Timeout(timeout.as_millis() as u64))
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
             };

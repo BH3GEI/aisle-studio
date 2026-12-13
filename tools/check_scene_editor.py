@@ -117,7 +117,7 @@ def main():
 
     def page():
         app.click("tabs.plugin_tab_aisle_scene")
-        app.modeling_menu("file", 1)
+        app.show_scene_library()
         app.control(PANE + "instruction")
 
     def pos(name, x=0.5, y=0.5):

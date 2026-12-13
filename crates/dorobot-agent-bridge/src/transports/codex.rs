@@ -5,13 +5,16 @@
 //! - Never uses `codex exec --json` (which skips permission hooks).
 //! - Injects `aisle_studio` MCP server via `-c mcp_servers.aisle_studio.*` with env_vars allowlist.
 //! - Preserves exact dual-level sandbox casing: kebab-case in `thread/start`, camelCase in `turn/start`.
+//! - Read-only sandbox, no network and default-deny approvals unless the operator has chosen the
+//!   opt-in Full access policy: only then is the thread started with `danger-full-access` and
+//!   approval policy `never` (`CodexSandbox::DangerFullAccess`). No other code path lifts the sandbox.
 //! - Uses `60_000 ms` startup acknowledgement timeout (`ACKNOWLEDGEMENT_MS`).
 
 use crate::security::{
     apply_sanitized_env, BridgeCredentials, ProcessGroupChild, ENV_AGENT_CAPABILITY,
     ENV_CONTROL_SOCK, ENV_FENCE_GEN, ENV_SESSION_ID,
 };
-use crate::types::{AgentError, BridgeEvent, RuntimeKind, TurnOutcome};
+use crate::types::{AgentError, AgentPolicy, BridgeEvent, RuntimeKind, TurnOutcome};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -26,11 +29,23 @@ pub const CODEX_ACKNOWLEDGEMENT_MS: u64 = 60_000;
 pub enum CodexSandbox {
     ReadOnly,
     WorkspaceWrite,
+    /// No sandbox and no approval prompts: Codex may run any command, change any file the
+    /// operator's account can change, and use the network. Used for the opt-in Full access policy
+    /// or saved Codex YOLO runtime permissions.
     DangerFullAccess,
 }
 
 impl CodexSandbox {
-    /// Kebab-case wire value for `thread/start`.
+    /// The sandbox a turn runs in under the operator's safety policy.
+    pub fn for_policy(policy: AgentPolicy) -> Self {
+        if policy.unrestricted_runtime() {
+            Self::DangerFullAccess
+        } else {
+            Self::ReadOnly
+        }
+    }
+
+    /// Kebab-case for `thread/start` (`read-only` / `workspace-write` / `danger-full-access`).
     pub fn thread_start_str(self) -> &'static str {
         match self {
             Self::ReadOnly => "read-only",
@@ -39,13 +54,27 @@ impl CodexSandbox {
         }
     }
 
-    /// Tagged policy for `turn/start`.
+    /// Camel-case tagged policy for `turn/start` (`readOnly` / `workspaceWrite` / `dangerFullAccess`).
     pub fn turn_start_policy(self) -> Value {
         match self {
             Self::ReadOnly => json!({ "type": "readOnly", "networkAccess": false }),
             Self::WorkspaceWrite => json!({ "type": "workspaceWrite", "networkAccess": false }),
             Self::DangerFullAccess => json!({ "type": "dangerFullAccess" }),
         }
+    }
+
+    /// Codex's own approval policy: it asks before acting (`on-request`, and the host declines)
+    /// in every sandbox except the unrestricted one, where it does not ask (`never`).
+    pub fn approval_policy(self) -> &'static str {
+        match self {
+            Self::DangerFullAccess => "never",
+            Self::ReadOnly | Self::WorkspaceWrite => "on-request",
+        }
+    }
+
+    /// Whether the host answers `accept` to an approval request Codex still sends.
+    pub fn accepts_runtime_approvals(self) -> bool {
+        self == Self::DangerFullAccess
     }
 }
 
@@ -229,7 +258,7 @@ impl CodexAppServerSession {
             json!({
                 "cwd": cwd.to_string_lossy(),
                 "sandbox": sandbox.thread_start_str(),
-                "approvalPolicy": if sandbox == CodexSandbox::DangerFullAccess { "never" } else { "on-request" }
+                "approvalPolicy": sandbox.approval_policy()
             }),
         )?;
         res.get("thread")
@@ -394,6 +423,39 @@ pub fn is_codex_approval_method(method: &str) -> bool {
     )
 }
 
+/// What a runtime-side item did, in the operator's terms: the command line Codex runs or the
+/// files it changes. `None` for Studio tool calls, which the feed already names.
+fn runtime_item_detail(kind: &str, item: &Value) -> Option<String> {
+    let text = match kind {
+        "commandExecution" => match item.get("command")? {
+            Value::String(s) => s.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => return None,
+        },
+        "fileChange" => item
+            .get("changes")?
+            .as_array()?
+            .iter()
+            .filter_map(|c| c.get("path").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => return None,
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut short: String = text.chars().take(160).collect();
+    if short.len() < text.len() {
+        short.push('…');
+    }
+    Some(short)
+}
+
 pub fn parse_codex_notification(frame: &Value) -> Option<BridgeEvent> {
     let method = frame.get("method").and_then(Value::as_str)?;
     let params = frame.get("params").unwrap_or(&Value::Null);
@@ -401,7 +463,7 @@ pub fn parse_codex_notification(frame: &Value) -> Option<BridgeEvent> {
         "item/started" => {
             let item = params.get("item").unwrap_or(params);
             let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-            if kind == "mcpToolCall" || kind == "commandExecution" {
+            if kind == "mcpToolCall" || kind == "commandExecution" || kind == "fileChange" {
                 let call_id = item.get("id").and_then(Value::as_str).unwrap_or("call").to_owned();
                 let name = item
                     .get("tool")
@@ -412,7 +474,7 @@ pub fn parse_codex_notification(frame: &Value) -> Option<BridgeEvent> {
                 return Some(BridgeEvent::ToolStarted {
                     call_id,
                     name,
-                    detail: "running".into(),
+                    detail: runtime_item_detail(kind, item).unwrap_or_else(|| "running".into()),
                 });
             }
             None
@@ -434,7 +496,7 @@ pub fn parse_codex_notification(frame: &Value) -> Option<BridgeEvent> {
                         .to_owned();
                     Some(BridgeEvent::AssistantMessage { turn_id, text })
                 }
-                "mcpToolCall" | "commandExecution" => {
+                "mcpToolCall" | "commandExecution" | "fileChange" => {
                     let call_id = item.get("id").and_then(Value::as_str).unwrap_or("call").to_owned();
                     let name = item
                         .get("tool")
@@ -442,12 +504,17 @@ pub fn parse_codex_notification(frame: &Value) -> Option<BridgeEvent> {
                         .and_then(Value::as_str)
                         .unwrap_or(kind)
                         .to_owned();
-                    let ok = item.get("status").and_then(Value::as_str) != Some("failed");
+                    // How it ended, in the runtime's own word: completed, failed or declined.
+                    let status = item.get("status").and_then(Value::as_str);
+                    let ok = !matches!(status, Some("failed" | "declined"));
                     Some(BridgeEvent::ToolCompleted {
                         call_id,
                         name,
                         ok,
-                        detail: if ok { "ok".into() } else { "failed".into() },
+                        detail: match status {
+                            Some(s) if !ok => s.to_owned(),
+                            _ => "ok".into(),
+                        },
                     })
                 }
                 _ => None,
