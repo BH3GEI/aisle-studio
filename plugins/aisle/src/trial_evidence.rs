@@ -1076,6 +1076,21 @@ impl TrialEvidence {
     }
 }
 impl TrialEvidenceRef {
+    /// The trial selected in the catalog, for the agent: its list label, then facts about it.
+    pub fn selected_trial_brief(&self) -> Option<(String, Vec<(&'static str, String)>)> {
+        let s = self.borrow()?;
+        let entry = s.entry().ok()?;
+        Some((
+            entry.label(),
+            vec![
+                ("run_id", entry.id().to_owned()),
+                ("batch", entry.batch_name.clone()),
+                ("scene", entry.scene_name.clone()),
+                ("instruction", entry.instruction.clone()),
+                ("status", entry.row["status"].as_str().unwrap_or_default().to_owned()),
+            ],
+        ))
+    }
     pub fn selected_scene_name(&self) -> Option<String> {
         let s = self.borrow()?;
         let entry = s.entry().ok()?;

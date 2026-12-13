@@ -1,3 +1,4 @@
+mod agent_context;
 mod agent_onboarding;
 mod agent_panel;
 mod approval_modal;
@@ -83,9 +84,10 @@ fn chat_from_feed(feed: &[AgentFeedItem]) -> Vec<ChatItem> {
     feed[start..]
         .iter()
         .map(|item| match item {
-            AgentFeedItem::User { text } => ChatItem::Message {
+            // A user row has no speaker of its own: the slot keeps where it was sent from.
+            AgentFeedItem::User { text, context } => ChatItem::Message {
                 role: "user".into(),
-                speaker: None,
+                speaker: (!context.is_empty()).then(|| context.clone()),
                 text: text.clone(),
                 turn_id: String::new(),
             },
@@ -131,8 +133,8 @@ fn feed_from_chat(items: &[ChatItem]) -> Vec<AgentFeedItem> {
     items
         .iter()
         .filter_map(|item| match item {
-            ChatItem::Message { role, text, .. } if role == "user" => {
-                Some(AgentFeedItem::User { text: text.clone() })
+            ChatItem::Message { role, speaker, text, .. } if role == "user" => {
+                Some(AgentFeedItem::User { text: text.clone(), context: speaker.clone().unwrap_or_default() })
             }
             ChatItem::Message { speaker, text, .. } => Some(AgentFeedItem::Assistant {
                 speaker: speaker.clone().unwrap_or_else(|| "Studio Agent".into()),
@@ -2574,12 +2576,95 @@ impl App {
         }));
     }
 
-    fn submit_agent_prompt(&mut self, _cx: &mut Cx, prompt: String) {
+    /// The page the operator is on and what is selected there. A request carries it to the agent
+    /// and the panel shows it, so both read "this" the same way.
+    fn agent_focus(&self, cx: &mut Cx) -> agent_context::Focus {
+        let page = self.pages.selected().unwrap_or("aisle_robot").to_owned();
+        let mut focus = agent_context::Focus::new(&page);
+        match page.as_str() {
+            "aisle_robot" => {
+                // The joint labels keep their last text after the Joints view is left.
+                if self.ui.widget(cx, ids!(aisle_robot.joint_card)).visible() {
+                    let joint = self.ui.label(cx, ids!(aisle_robot.joint_name)).text();
+                    let limits = self.ui.label(cx, ids!(aisle_robot.joint_detail)).text();
+                    focus = focus.subject("joint", &joint);
+                    if focus.subject.is_some() {
+                        focus = focus.fact("joint_limits", &limits);
+                    }
+                }
+            }
+            "aisle_scene" => {
+                if let Some(bus) = &self.control_bus {
+                    // Read on every frame for the context line: no copy of the scene or its assets.
+                    let brief = bus.scene.lock().unwrap_or_else(|e| e.into_inner()).selection_brief();
+                    focus = focus
+                        .fact("scene", &brief.scene_name)
+                        .fact("object_count", &brief.object_count.to_string());
+                    if let Some(object) = brief.selected {
+                        let [x, y, z] = object.position_m;
+                        focus = focus
+                            .subject("object", &object.name)
+                            .fact("position_m", &format!("[{x:.3}, {y:.3}, {z:.3}]"))
+                            .fact("yaw_deg", &format!("{:.1}", object.yaw_deg))
+                            .fact("asset", object.asset_name.as_deref().unwrap_or_default());
+                    }
+                }
+            }
+            "aisle_task" => {
+                focus = focus.fact(
+                    "view",
+                    match self.task_view {
+                        TaskView::Scene => "scene binding",
+                        TaskView::Controller => "controller",
+                        TaskView::Skills => "skills",
+                    },
+                );
+                // A failed lookup leaves its message where the scene name goes, and no instruction.
+                if let Some((scene, instruction)) = self.bound_status.as_ref().filter(|(_, task)| !task.trim().is_empty()) {
+                    focus = focus.subject("task", instruction).fact("bound_to_scene", scene);
+                }
+                if let Some(w) = self.backend.aisle() {
+                    focus = focus.fact("controller_ready", if w.prepared.is_some() { "yes" } else { "no" });
+                }
+            }
+            "aisle_run" => {
+                if let Some(w) = self.backend.aisle() {
+                    focus = focus
+                        .fact("controller_ready", if w.prepared.is_some() { "yes" } else { "no" })
+                        .fact("simulation_running", if w.running_local_trial() { "yes" } else { "no" });
+                }
+            }
+            _ => {
+                // Evidence shows either the trial catalog or the last run.
+                let catalog = self.ui.widget(cx, ids!(aisle_evidence.ev_catalog)).visible();
+                let trial = catalog
+                    .then(|| self.ui.trial_evidence(cx, ids!(aisle_evidence.ev_catalog)).selected_trial_brief())
+                    .flatten();
+                if let Some((label, facts)) = trial {
+                    focus = focus.subject("trial", &label);
+                    for (key, value) in facts {
+                        focus = focus.fact(key, &value);
+                    }
+                } else if catalog {
+                    focus = focus.fact("view", "experiment trials");
+                } else if self.backend.aisle().is_some_and(|w| w.evidence.as_object().is_some_and(|o| !o.is_empty())) {
+                    // Nothing to select here: the page shows the last run, which the request's
+                    // `last_run` state describes.
+                    focus = focus.fact("showing", "the last run");
+                }
+            }
+        }
+        focus
+    }
+
+    fn submit_agent_prompt(&mut self, cx: &mut Cx, prompt: String) {
         self.agent_open_override = Some(true);
         self.sync_bus_profile();
         let turn_id = format!("turn-{}", self.agent_feed.len() + 1);
         self.chat_model.push_user(&turn_id, &prompt);
-        self.agent_feed.push(AgentFeedItem::User { text: prompt.clone() });
+        // Taken before anything below navigates: the page the operator asked from.
+        let focus = self.agent_focus(cx);
+        self.agent_feed.push(AgentFeedItem::User { text: prompt.clone(), context: focus.caption() });
         let lower = prompt.to_lowercase();
 
         // Offline local fallbacks ONLY when no coding agent is connected.
@@ -2675,7 +2760,8 @@ impl App {
             });
         }
         let model = profile.model_or_profile.clone();
-        let page = self.pages.selected().unwrap_or("aisle_robot").to_owned();
+        let page = focus.page.clone();
+        let focus_block = focus.prompt_block();
         let (robot, urdf_rel) = self.backend.aisle().map_or(
             ("Adora Nano", "data/adora_nano/adora_nano.urdf"),
             |w| match w.robot {
@@ -2816,6 +2902,7 @@ impl App {
              AISLE_ACTION: {{\"op\":\"highlight_joint\",\"joint\":\"left_j2_pitch\"}}\n\
              AISLE_ACTION: {{\"op\":\"diagnose_evidence\"}}\n\
              AISLE_ACTION: {{\"op\":\"hardware_preflight\",\"endpoint\":\"en0@0\"}}\n\n\
+             {focus_block}\n\n\
              User request: {prompt}"
         );
 
@@ -2828,7 +2915,7 @@ impl App {
         self.turn_dispatched_actions.clear();
         self.agent_feed.push(AgentFeedItem::Tool {
             name: format!("{} (native bridge)", runtime.display_name()),
-            detail: format!("{model} · {page} · no MCP"),
+            detail: format!("{model} · {} · no MCP", focus.caption()),
             warn: false,
         });
         std::thread::Builder::new()
@@ -3742,10 +3829,14 @@ impl App {
             } else {
                 i18n::text(self.language, "Offline · Setup")
             };
+            // The same selection a message sent now would carry to the agent. It comes right after
+            // the page: the side dock cuts this line off after some thirty characters.
+            let subject = self.agent_focus(cx).subject.map(|s| format!(" · {s}")).unwrap_or_default();
             let context_text = format!(
-                "{}: {} · {}",
+                "{}: {}{} · {}",
                 i18n::text(self.language, "Context"),
                 stage_name,
+                subject,
                 robot_name
             );
             let policy_text = self.policy_label(self.agent_profile.policy);
