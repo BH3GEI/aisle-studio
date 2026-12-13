@@ -778,7 +778,7 @@ for line in sys.stdin:
     };
     let args = cfg.build_args();
     assert_eq!(args[0], "app-server");
-    assert!(!args.iter().any(|a| a.contains("exec") || a.contains("yolo")));
+    assert!(!args.iter().any(|a| matches!(a.as_str(), "exec" | "--yolo" | "--dangerously-bypass-approvals-and-sandbox")));
 
     let mut codex = CodexAppServerSession::spawn(&cfg, None).expect("spawn mock codex");
     codex.initialize().expect("codex initialize");
@@ -829,6 +829,7 @@ print(json.dumps({"type":"result","session_id":"cl-1","is_error":False}), flush=
         mcp_bridge_args: vec!["--standalone-echo".into()],
         model: Some("claude-sonnet-4-6".into()),
         resume_session_id: None,
+        bypass_permissions: false,
         ack_timeout_ms: CLAUDE_MIN_ACK_MS,
     };
     let creds = BridgeCredentials::generate(dir.join("none.sock"), "s1", 1);
@@ -870,6 +871,7 @@ print(json.dumps({"jsonrpc":"2.0","method":"projection/envelope","params":{"kind
     let oup_cfg = OctosLaunchConfig {
         binary: mock_octos_oup,
         mode: OctosMode::OupStdio,
+        solo_full_access: false,
         cwd: dir.clone(),
         instance_data_dir: Some(dir.join("octos-inst")),
         provider: None,
@@ -892,6 +894,7 @@ print(json.dumps({"jsonrpc":"2.0","method":"projection/envelope","params":{"kind
     let acp_cfg = OctosLaunchConfig {
         binary: mock_octos_hang,
         mode: OctosMode::AcpCodingFull,
+        solo_full_access: false,
         cwd: dir.clone(),
         instance_data_dir: None,
         provider: Some("deepseek".into()),
@@ -939,6 +942,7 @@ fn live_installed_cli_protocol_handshakes_verify_codex_octos_and_probes() {
         let oup_cfg = OctosLaunchConfig {
             binary: octos_bin.clone(),
             mode: OctosMode::OupStdio,
+            solo_full_access: false,
             cwd: dir.clone(),
             instance_data_dir: Some(dir.join("octos-oup-live")),
             provider: None,
@@ -953,6 +957,7 @@ fn live_installed_cli_protocol_handshakes_verify_codex_octos_and_probes() {
         let acp_cfg = OctosLaunchConfig {
             binary: octos_bin,
             mode: OctosMode::AcpCodingFull,
+            solo_full_access: false,
             cwd: dir.clone(),
             instance_data_dir: None,
             provider: None,
@@ -974,13 +979,11 @@ fn native_hagency_qualification_without_mcp_verifies_account_and_models() {
     for rt in RuntimeKind::ALL {
         let q = dorobot_agent_bridge::qualify_runtime(rt, &dir);
         eprintln!(
-            "[qualify {:?}] installed={} auth_verified={} account={:?} models={} detail={:?}",
+            "[qualify {:?}] installed={} auth_verified={} models={}",
             rt,
             q.installed,
             q.auth_verified,
-            q.account_label,
-            q.live_models.len(),
-            q.auth_detail
+            q.live_models.len()
         );
         if rt == RuntimeKind::Codex && q.installed {
             let cfg = CodexLaunchConfig::native(
@@ -1023,6 +1026,7 @@ fn live_native_turns_codex_and_claude_stream_and_emit_aisle_action() {
         let profile = dorobot_agent_bridge::LocalAgentProfile {
             runtime: RuntimeKind::Codex,
             model_or_profile: default_model,
+            yolo_runtimes: Default::default(),
             reasoning_effort: "low".into(),
             policy: AgentPolicy::PreviewFirst,
             custom_workspace: None,
@@ -1052,6 +1056,7 @@ fn live_native_turns_codex_and_claude_stream_and_emit_aisle_action() {
         let profile = dorobot_agent_bridge::LocalAgentProfile {
             runtime: RuntimeKind::ClaudeCode,
             model_or_profile: String::new(),
+            yolo_runtimes: Default::default(),
             reasoning_effort: "low".into(),
             policy: AgentPolicy::PreviewFirst,
             custom_workspace: None,

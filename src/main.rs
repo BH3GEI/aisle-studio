@@ -6,23 +6,23 @@ mod approval_modal;
 use agent_onboarding::{AgentOnboardingPaneWidgetRefExt, OnboardingAction};
 use agent_panel::{AgentFeedItem, AgentPaneAction, AgentPaneWidgetRefExt};
 use approval_modal::{ApprovalModalAction, ApprovalModalWidgetRefExt, PendingApprovalView};
-use dorobot_agent_bridge::{
-    probe_all_runtimes, serve_env_mcp_stdio, write_owner_only_file, AgentControllable, AgentError,
-    AgentOrigin, AgentPolicy, ApprovalState, BridgeCredentials, BridgeEvent, ChatItem, ChatModel,
-    HostSecurityDispatcher, PreviewStatus, SafetyTier, ToolRunStatus,
-    LocalAgentProfile, ProviderProbe, RuntimeKind,
-};
 #[cfg(unix)]
 use dorobot_agent_bridge::ControlSocketServer;
+use dorobot_agent_bridge::{
+    probe_all_runtimes, serve_env_mcp_stdio, types::AccountPreference, write_owner_only_file,
+    AgentControllable, AgentError, AgentOrigin, AgentPolicy, ApprovalState, BridgeCredentials,
+    BridgeEvent, ChatItem, ChatModel, HostSecurityDispatcher, LocalAgentProfile, PreviewStatus,
+    ProviderProbe, RuntimeKind, SafetyTier, ToolRunStatus,
+};
 use dorobot_plugin_aisle::{
-    scene_editor::SceneEditorPaneWidgetRefExt,
-    task_binding::TaskBindingWidgetRefExt,
-    trial_evidence::TrialEvidenceWidgetRefExt,
-    AislePlugin,
+    scene_editor::SceneEditorPaneWidgetRefExt, task_binding::TaskBindingWidgetRefExt,
+    trial_evidence::TrialEvidenceWidgetRefExt, AislePlugin,
 };
 use dorobot_studio_core::{
     api::{
-        aisle::{Action as AisleAction, Planner as AislePlanner, Robot, REFERENCE as AISLE_REFERENCE},
+        aisle::{
+            Action as AisleAction, Planner as AislePlanner, Robot, REFERENCE as AISLE_REFERENCE,
+        },
         files::FileBackend,
         Backend, Intent, Screen,
     },
@@ -198,15 +198,21 @@ fn agent_profile_path() -> std::path::PathBuf {
     dorobot_studio_core::runtime::user_data().join("agent_profile.json")
 }
 
-fn load_agent_profile(probes: &[ProviderProbe]) -> LocalAgentProfile {
+fn load_agent_profile(probes: &[ProviderProbe]) -> (LocalAgentProfile, AccountPreference) {
     if let Ok(bytes) = std::fs::read(agent_profile_path()) {
-        if let Ok(profile) = serde_json::from_slice::<LocalAgentProfile>(&bytes) {
-            return profile;
+        if let Ok(mut profile) = serde_json::from_slice::<LocalAgentProfile>(&bytes) {
+            let preference = if profile.connected {
+                AccountPreference::Selected
+            } else {
+                AccountPreference::Disconnected
+            };
+            profile.connected = false;
+            return (profile, preference);
         }
     }
     // Auto-select the first locally installed CLI runtime (Codex -> Claude -> Octos)
     // matching Hagency Desktop's local-first onboarding model.
-    let first_installed = [RuntimeKind::Codex, RuntimeKind::ClaudeCode, RuntimeKind::Octos]
+    let first_installed = RuntimeKind::ALL
         .into_iter()
         .find(|rt| probes.iter().any(|p| p.runtime == *rt && p.installed));
     let runtime = first_installed.unwrap_or(RuntimeKind::Codex);
@@ -215,14 +221,15 @@ fn load_agent_profile(probes: &[ProviderProbe]) -> LocalAgentProfile {
         .first()
         .map(|(id, _)| id.clone())
         .unwrap_or_else(|| "gpt-5.4".into());
-    LocalAgentProfile {
-        runtime,
-        model_or_profile: default_model,
-        reasoning_effort: "medium".into(),
-        policy: AgentPolicy::PreviewFirst,
-        custom_workspace: None,
-        connected: first_installed.is_some(),
-    }
+    (
+        LocalAgentProfile {
+            runtime,
+            model_or_profile: default_model,
+            connected: false,
+            ..LocalAgentProfile::default()
+        },
+        AccountPreference::FirstVerified,
+    )
 }
 
 fn save_agent_profile(profile: &LocalAgentProfile) -> std::io::Result<()> {
@@ -235,10 +242,11 @@ fn save_agent_profile(profile: &LocalAgentProfile) -> std::io::Result<()> {
 }
 
 /// How the runtime of a turn is confined, as it is written to the audit log.
-fn turn_sandbox_label(runtime: RuntimeKind, policy: AgentPolicy) -> &'static str {
+fn turn_sandbox_label(runtime: RuntimeKind, policy: AgentPolicy, yolo: bool) -> &'static str {
     match runtime {
-        RuntimeKind::Codex if policy.unrestricted_runtime() => "no sandbox",
+        RuntimeKind::Codex if policy.unrestricted_runtime() || yolo => "no sandbox",
         RuntimeKind::Codex => "read-only sandbox",
+        _ if yolo => "YOLO (bypass permissions)",
         _ => "runtime's own sandbox",
     }
 }
@@ -475,6 +483,8 @@ struct App {
     #[rust]
     agent_profile: LocalAgentProfile,
     #[rust]
+    account_preference: AccountPreference,
+    #[rust]
     provider_probes: Vec<ProviderProbe>,
     #[rust]
     agent_feed: Vec<AgentFeedItem>,
@@ -487,12 +497,12 @@ struct App {
     /// The agent turn in flight: the switch that ends it, and whether its thread has finished.
     #[rust]
     turn_live: Option<(dorobot_agent_bridge::TurnStop, Arc<std::sync::atomic::AtomicBool>)>,
-    /// The policy and runtime the last turn was started under: they decided its sandbox, and
-    /// they are what its audit entries state, whatever is saved in Agent setup meanwhile.
+    /// The policy, runtime, and YOLO mode the last turn was started under: they decided its
+    /// sandbox, and they are what its audit entries state, whatever is saved in Agent setup meanwhile.
     #[rust]
-    turn_started_under: Option<(AgentPolicy, RuntimeKind)>,
+    turn_started_under: Option<(AgentPolicy, RuntimeKind, bool)>,
     #[rust]
-    qual_rx: Option<mpsc::Receiver<ProviderProbe>>,
+    account_checks: Vec<(RuntimeKind, mpsc::Receiver<ProviderProbe>)>,
     #[rust]
     agent_streaming_active: bool,
     #[rust]
@@ -693,12 +703,8 @@ impl App {
             .apply(cx, &self.ui, self.language, &protected);
         let static_dropdowns: &[(&[LiveId], &[&str])] = &[
             (
-                ids!(agent_onboarding.ob_runtime),
-                &[
-                    "Codex (OpenAI Codex CLI)",
-                    "Claude Code (Anthropic CLI)",
-                    "Octos (Local Octos Profiles)",
-                ],
+                ids!(agent_onboarding.ob_permissions),
+                &["Standard", "YOLO · Bypass permissions"],
             ),
             (
                 ids!(agent_onboarding.ob_policy),
@@ -997,6 +1003,7 @@ impl App {
         draft.connected
             || draft.policy != self.agent_profile.policy
             || draft.custom_workspace != self.agent_profile.custom_workspace
+            || draft.yolo_runtimes != self.agent_profile.yolo_runtimes
     }
 
     fn policy_label(&self, policy: AgentPolicy) -> String {
@@ -1488,9 +1495,13 @@ impl App {
     /// Writes what the runtime of the current turn did to the audit log, under the policy the
     /// turn was started with.
     fn audit_turn_event(&self, name: &str, outcome: &str) -> bool {
-        let (policy, runtime) = self
-            .turn_started_under
-            .unwrap_or((self.agent_profile.policy, self.agent_profile.runtime));
+        let (policy, runtime, _) = self.turn_started_under.unwrap_or((
+            self.agent_profile.policy,
+            self.agent_profile.runtime,
+            self.agent_profile
+                .yolo_runtimes
+                .contains(&self.agent_profile.runtime),
+        ));
         self.security_dispatcher.as_ref().is_some_and(|disp| {
             disp.audit_runtime_event(&format!("{}.{name}", runtime.default_binary()), outcome, policy)
         })
@@ -2744,15 +2755,17 @@ impl App {
         self.stop_agent_turn("a new request was sent");
         let mut profile = self.agent_profile.clone();
         let runtime = profile.runtime;
-        self.turn_started_under = Some((profile.policy, runtime));
+        let yolo = profile.yolo_runtimes.contains(&runtime);
+        self.turn_started_under = Some((profile.policy, runtime, yolo));
         let logged = self.audit_turn_event(
             "turn",
-            &format!("started ({})", turn_sandbox_label(runtime, profile.policy)),
+            &format!("started ({})", turn_sandbox_label(runtime, profile.policy, yolo)),
         );
-        if !logged && profile.policy.unrestricted_runtime() {
+        if !logged && (profile.policy.unrestricted_runtime() || yolo) {
             // No record, no unsandboxed runtime: this turn is confined like the default policy.
             profile.policy = AgentPolicy::default();
-            self.turn_started_under = Some((profile.policy, runtime));
+            profile.yolo_runtimes.remove(&runtime);
+            self.turn_started_under = Some((profile.policy, runtime, false));
             self.agent_feed.push(AgentFeedItem::Tool {
                 name: "Safety policy".into(),
                 detail: "The audit log could not be written, so this turn runs in the read-only sandbox.".into(),
@@ -2961,21 +2974,74 @@ impl App {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir())
             .unwrap_or_else(dorobot_studio_core::runtime::root);
-        let (tx, rx) = mpsc::channel::<ProviderProbe>();
-        self.qual_rx = Some(rx);
-        std::thread::Builder::new()
-            .name("aisle-native-qualify".into())
-            .spawn(move || {
-                for rt in runtimes {
-                    let probe = dorobot_agent_bridge::qualify_runtime(rt, &cwd);
-                    if tx.send(probe).is_err() {
-                        break;
-                    }
+        for rt in runtimes {
+            if self
+                .account_checks
+                .iter()
+                .any(|(pending, _)| *pending == rt)
+            {
+                continue;
+            }
+            let (tx, rx) = mpsc::channel();
+            let cwd = cwd.clone();
+            if std::thread::Builder::new()
+                .name(format!("aisle-check-{}", rt.default_binary()))
+                .spawn(move || {
+                    let _ = tx.send(dorobot_agent_bridge::qualify_runtime(rt, &cwd));
                     SignalToUI::set_ui_signal();
+                })
+                .is_ok()
+            {
+                self.account_checks.push((rt, rx));
+            } else if let Some(p) = self.provider_probes.iter_mut().find(|p| p.runtime == rt) {
+                p.auth_detail = Some("Local account check could not start.".into());
+            }
+        }
+    }
+
+    fn reuse_verified_account(&mut self) {
+        let was_first = self.account_preference == AccountPreference::FirstVerified;
+        let target = self
+            .account_preference
+            .verified_runtime(self.agent_profile.runtime, &self.provider_probes);
+        self.agent_profile.connected = target.is_some();
+        if let Some(rt) = target {
+            let models = agent_onboarding::runtime_models(rt, &self.provider_probes);
+            let live_catalog = self
+                .provider_probes
+                .iter()
+                .any(|p| p.runtime == rt && !p.live_models.is_empty());
+            if rt != self.agent_profile.runtime
+                || (live_catalog
+                    && !models
+                        .iter()
+                        .any(|(id, _)| id == &self.agent_profile.model_or_profile))
+            {
+                if let Some((id, _)) = models.first() {
+                    self.agent_profile.model_or_profile = id.clone();
                 }
-            })
-            .ok();
+            }
+            self.agent_profile.runtime = rt;
+            self.account_preference = AccountPreference::Selected;
+            if let Some(draft) = self.onboarding_draft.as_mut() {
+                if was_first || draft.runtime == rt {
+                    draft.runtime = rt;
+                    draft.connected = true;
+                    if live_catalog
+                        && !models
+                            .iter()
+                            .any(|(id, _)| id == &draft.model_or_profile)
+                    {
+                        if let Some((id, _)) = models.first() {
+                            draft.model_or_profile = id.clone();
+                        }
+                    }
+                }
+            }
+        }
+        self.sync_bus_profile();
     }
 
     fn execute_native_agent_actions(&mut self, cx: &mut Cx) {
@@ -3464,31 +3530,35 @@ impl App {
 
     fn poll_agent_bridge(&mut self) -> bool {
         let mut changed = false;
-        if let Some(rx) = &self.qual_rx {
-            while let Ok(probe) = rx.try_recv() {
-                changed = true;
-                if let Some(slot) = self
-                    .provider_probes
-                    .iter_mut()
-                    .find(|p| p.runtime == probe.runtime)
-                {
-                    *slot = probe.clone();
-                } else {
-                    self.provider_probes.push(probe.clone());
-                }
-                if probe.runtime == self.agent_profile.runtime {
-                    if !probe.live_models.is_empty()
-                        && !probe
-                            .live_models
-                            .iter()
-                            .any(|(id, _)| id == &self.agent_profile.model_or_profile)
-                    {
-                        self.agent_profile.model_or_profile = probe.live_models[0].0.clone();
+        let mut completed_probes = Vec::new();
+        self.account_checks.retain(|(rt, rx)| {
+            let result = rx.try_recv();
+            if matches!(result, Err(mpsc::TryRecvError::Empty)) {
+                return true;
+            }
+            match result {
+                Ok(probe) => {
+                    if let Some(slot) = self.provider_probes.iter_mut().find(|p| p.runtime == *rt) {
+                        *slot = probe.clone();
+                    } else {
+                        self.provider_probes.push(probe.clone());
                     }
-                    // A verified account is ready to connect. Connecting it stays the
-                    // operator's click: saving a policy or re-checking never does it.
+                    completed_probes.push(probe);
                 }
-                let saved = (self.agent_profile.runtime, self.agent_profile.connected);
+                Err(_) => {
+                    if let Some(slot) = self.provider_probes.iter_mut().find(|p| p.runtime == *rt) {
+                        slot.auth_verified = false;
+                        slot.auth_detail = Some("Local account check did not finish.".into());
+                    }
+                }
+            }
+            changed = true;
+            false
+        });
+        if changed {
+            self.reuse_verified_account();
+            let saved = (self.agent_profile.runtime, self.agent_profile.connected);
+            for probe in &completed_probes {
                 if let Some(draft) = self.onboarding_draft.as_mut() {
                     if probe.runtime == draft.runtime {
                         if !probe.live_models.is_empty()
@@ -3609,12 +3679,16 @@ impl App {
                         // What the runtime set out to do on this computer, outside the Studio
                         // tools: a command, a file change, a tool of its own. Whether it went
                         // through is in the entries that follow (a host decision, the end).
-                        let (policy, runtime) = self
-                            .turn_started_under
-                            .unwrap_or((self.agent_profile.policy, self.agent_profile.runtime));
+                        let (policy, runtime, yolo) = self.turn_started_under.unwrap_or((
+                            self.agent_profile.policy,
+                            self.agent_profile.runtime,
+                            self.agent_profile
+                                .yolo_runtimes
+                                .contains(&self.agent_profile.runtime),
+                        ));
                         self.audit_turn_event(
                             &name,
-                            &format!("requested ({}): {detail}", turn_sandbox_label(runtime, policy)),
+                            &format!("requested ({}): {detail}", turn_sandbox_label(runtime, policy, yolo)),
                         );
                         self.agent_feed.push(AgentFeedItem::Tool {
                             name,
@@ -4854,10 +4928,11 @@ impl MatchEvent for App {
             .expect("Mount navigation");
         self.apply_tab_symbols(cx);
         self.provider_probes = probe_all_runtimes();
-        let has_saved_profile = agent_profile_path().is_file();
-        self.agent_profile = load_agent_profile(&self.provider_probes);
+        (self.agent_profile, self.account_preference) = load_agent_profile(&self.provider_probes);
         // Hagency-style first-run onboarding on interactive desktop launches when no saved profile exists.
-        if !has_saved_profile && std::env::var_os("DOROBOT_UX_REPORT").is_none() {
+        if self.account_preference == AccountPreference::FirstVerified
+            && std::env::var_os("DOROBOT_UX_REPORT").is_none()
+        {
             self.agent_profile.connected = false;
             self.set_onboarding_open(true);
         }
@@ -4994,8 +5069,23 @@ impl MatchEvent for App {
                 self.sync(cx);
                 return;
             }
+            OnboardingAction::SelectYolo(enabled) => {
+                let draft = self.setup_profile_mut();
+                let rt = draft.runtime;
+                if enabled {
+                    draft.yolo_runtimes.insert(rt);
+                } else {
+                    draft.yolo_runtimes.remove(&rt);
+                }
+                self.sync(cx);
+                return;
+            }
             OnboardingAction::ConnectLocal => {
                 let rt = self.setup_profile().runtime;
+                self.account_preference = AccountPreference::Selected;
+                if self.account_checks.iter().any(|(pending, _)| *pending == rt) {
+                    return;
+                }
                 let verified = self
                     .provider_probes
                     .iter()
@@ -5065,6 +5155,7 @@ impl MatchEvent for App {
                 return;
             }
             OnboardingAction::DisconnectLocal => {
+                self.account_preference = AccountPreference::Disconnected;
                 self.setup_profile_mut().connected = false;
                 self.agent_profile.connected = false;
                 self.stop_agent_turn("the agent was disconnected");
@@ -5083,18 +5174,37 @@ impl MatchEvent for App {
                 }
                 let before = self.agent_profile.policy;
                 let runtime_before = self.agent_profile.runtime;
+                let yolo_before = self.agent_profile.yolo_runtimes.clone();
                 if let Some(draft) = self.onboarding_draft.take() {
                     self.agent_profile = draft;
                 }
+                if self.agent_profile.connected {
+                    self.account_preference = AccountPreference::Selected;
+                }
                 let after = self.agent_profile.policy;
-                if after != before || self.agent_profile.runtime != runtime_before {
+                let yolo_changed = self.agent_profile.yolo_runtimes != yolo_before;
+                if after != before || self.agent_profile.runtime != runtime_before || yolo_changed {
                     // A turn keeps the sandbox it was started with, so it does not outlive the
-                    // policy (or the agent) it was started under.
+                    // policy, permissions, or agent it was started under.
                     self.stop_agent_turn("the safety policy or the agent changed");
                 }
                 self.store_agent_profile();
                 // In force at once, for the in-app agent and for tool clients alike.
                 self.sync_bus_profile();
+                if yolo_changed {
+                    let rt = self.agent_profile.runtime;
+                    let enabled = self.agent_profile.yolo_runtimes.contains(&rt);
+                    if let Some(disp) = &self.security_dispatcher {
+                        disp.audit_operator_event(
+                            "operator.set_runtime_permissions",
+                            &format!(
+                                "{}:{}",
+                                rt.default_binary(),
+                                if enabled { "yolo" } else { "standard" }
+                            ),
+                        );
+                    }
+                }
                 if after != before {
                     if let Some(disp) = &self.security_dispatcher {
                         disp.audit_operator_event(
