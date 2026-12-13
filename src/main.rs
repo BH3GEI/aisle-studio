@@ -4982,6 +4982,16 @@ impl MatchEvent for App {
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        // Typing a message, each IME composition step included, changes nothing else on
+        // screen until it is sent. A full sync per keystroke made Chinese input lag.
+        let chat_input = self.ui.text_input(cx, ids!(agent_pane.chat_input)).widget_uid();
+        if !actions.is_empty()
+            && actions
+                .iter()
+                .all(|a| a.as_widget_action().is_some_and(|a| a.widget_uid == chat_input))
+        {
+            return;
+        }
         if self.ui.button(cx, ids!(shell_stop_all)).clicked(actions) {
             self.stop_agent_work();
             if let Some(bus) = &self.control_bus {
