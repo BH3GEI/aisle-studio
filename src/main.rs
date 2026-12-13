@@ -1840,8 +1840,8 @@ impl App {
             .as_array()
             .map(|a| {
                 [
-                    a.first().and_then(serde_json::Value::as_f64).unwrap_or(0.22).clamp(0.02, 4.0),
-                    a.get(1).and_then(serde_json::Value::as_f64).unwrap_or(0.22).clamp(0.02, 4.0),
+                    a.first().and_then(serde_json::Value::as_f64).unwrap_or(0.22).clamp(0.02, 12.0),
+                    a.get(1).and_then(serde_json::Value::as_f64).unwrap_or(0.22).clamp(0.02, 12.0),
                     a.get(2).and_then(serde_json::Value::as_f64).unwrap_or(0.65).clamp(0.02, 3.0),
                 ]
             })
@@ -2060,6 +2060,31 @@ impl App {
             warn: false,
         });
         Ok("Cleared Nexus 3D scene.".into())
+    }
+
+    fn agent_resize_room(&mut self, cx: &mut Cx, act: &serde_json::Value) -> Result<String, String> {
+        let disp = self
+            .security_dispatcher
+            .clone()
+            .ok_or_else(|| "Control bus not initialized".to_string())?;
+        let (_, rev) = disp
+            .dispatch_tool("scene.get_state", &serde_json::json!({}), None, None)
+            .map_err(|e| e.to_string())?;
+        let (room, _) = disp
+            .dispatch_tool(
+                "scene.resize_room",
+                &serde_json::json!({
+                    "width_m": act["width_m"],
+                    "depth_m": act["depth_m"],
+                    "expected_state_rev": rev,
+                }),
+                Some(rev),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = self.sync_scene_export_to_ui(cx);
+        let [w, d] = [&room["room_m"][0], &room["room_m"][1]].map(|v| v.as_f64().unwrap_or_default());
+        Ok(format!("Resized the room to {w:.2} × {d:.2} m."))
     }
 
     fn agent_set_environment(&mut self, act: &serde_json::Value) -> String {
@@ -2834,11 +2859,19 @@ impl App {
             .as_ref()
             .map(|(lbl, instr)| format!("bound_task={{scene:{lbl:?}, instruction:{instr:?}}}"))
             .unwrap_or_else(|| "bound_task=none".into());
-        let (graspable_summary, surface_summary) = if let Some(bus) = &self.control_bus {
+        let (graspable_summary, surface_summary, room_summary) = if let Some(bus) = &self.control_bus {
             let store = bus.scene.lock().unwrap_or_else(|e| e.into_inner());
             let exp = store.export_for_ui();
             let mut g_names = Vec::new();
             let mut s_names = Vec::new();
+            let [w, d] = exp.scene.room_m;
+            let objects: Vec<String> = exp
+                .scene
+                .instances
+                .iter()
+                .map(|i| format!("{} @ ({:.2}, {:.2}, {:.2})", i.name, i.position_m[0], i.position_m[1], i.position_m[2]))
+                .collect();
+            let room = format!("room_m=[{w:.2}, {d:.2}] (floor centred on the origin), scene_objects={objects:?}");
             for inst in &exp.scene.instances {
                 if let Some(a) = exp.pinned.get(&inst.asset) {
                     if a.physics.graspable.value && a.physics.movable.value {
@@ -2851,9 +2884,9 @@ impl App {
                     }
                 }
             }
-            (format!("{g_names:?}"), format!("{s_names:?}"))
+            (format!("{g_names:?}"), format!("{s_names:?}"), room)
         } else {
-            ("[]".to_owned(), "[]".to_owned())
+            ("[]".to_owned(), "[]".to_owned(), "room_m=unknown".to_owned())
         };
 
         let cwd = profile
@@ -2885,7 +2918,7 @@ impl App {
              (AI-driven Simulation & Learning Environment — a local Rust robotics workbench with local Nexus 3D multibody physics for URDF robots). \
              Current studio state: page={page}, task_view={task_view_name}, robot={robot}, urdf={urdf_rel}, {bound_summary}, \
              saved_scenes={saved_scene_names:?}, saved_tasks={saved_task_names:?}, \
-             graspable_objects={graspable_summary}, placement_surfaces={surface_summary}, {scene_summary}, {sim_summary}. \
+             graspable_objects={graspable_summary}, placement_surfaces={surface_summary}, {room_summary}, {scene_summary}, {sim_summary}. \
              Do NOT ask unnecessary clarifying questions; respond in concise plain prose (no Markdown tables, no **asterisks**, no code fences).{access_note}\n\
              CRITICAL DISTINCTION — ROBOT TASK DEFINITION vs SCENE LAYOUT EDITING:\n\
              - When the user describes a ROBOT BEHAVIOR / GOAL (especially on page=aisle_task), \
@@ -2896,6 +2929,10 @@ impl App {
                3) Only emit start_simulation if the user explicitly asked to run/start the simulation now; otherwise stop after prepare_task.\n\
              - Use move_object ONLY when the user explicitly asks to edit/reposition props or obstacles in the scene layout.\n\
              - Tasks and Scenes both support full CRUD (create, edit/save revision, select, delete) with unique names.\n\
+             BUILDING A ROOM: positions are metres from the room centre, +Z up; the floor spans ±width/2 in X and ±depth/2 in Y.\n\
+             - First size the room with resize_room to fit its purpose at real scale (for example a bedroom about 4 x 3.5 m, a meeting room about 6 x 4 m). If the request does not say what the room is for, choose a common purpose that fits and say which.\n\
+             - Enclose it with walls: add_object boxes about 0.1 m thick and 2.5 m high along the room edges, just inside the floor, with movable and graspable false.\n\
+             - Furnish it with real-world sizes, leaving the robot room to move.\n\
              Action directives (emit on their own lines using exact JSON syntax):\n\
              AISLE_ACTION: {{\"op\":\"select_robot\",\"robot\":\"Nano\"}}\n\
              AISLE_ACTION: {{\"op\":\"bind_task\",\"name\":\"Task title\",\"instruction\":\"Describe the robot goal\",\"target_objects\":[\"Object A\"],\"target_surfaces\":[\"Surface B\"],\"criteria\":[\"Success check\"]}}\n\
@@ -2909,6 +2946,7 @@ impl App {
              AISLE_ACTION: {{\"op\":\"move_object\",\"target\":\"Object name\",\"position_m\":[1.2,0.0,0.0],\"yaw_deg\":0}}\n\
              AISLE_ACTION: {{\"op\":\"remove_object\",\"target\":\"Object name\"}}\n\
              AISLE_ACTION: {{\"op\":\"clear_scene\"}}\n\
+             AISLE_ACTION: {{\"op\":\"resize_room\",\"width_m\":6.0,\"depth_m\":4.0}}\n\
              AISLE_ACTION: {{\"op\":\"set_environment\",\"gravity_z\":-9.81,\"friction\":0.75,\"fixture\":\"standard\"}}\n\
              AISLE_ACTION: {{\"op\":\"start_simulation\"}}\n\
              AISLE_ACTION: {{\"op\":\"repair_and_rerun\"}}\n\
@@ -3314,6 +3352,24 @@ impl App {
                         Err(err) => {
                             self.agent_feed.push(AgentFeedItem::Tool {
                                 name: "nexus.remove_object()".into(),
+                                detail: err,
+                                warn: true,
+                            });
+                        }
+                    }
+                }
+                "resize_room" => {
+                    self.navigate("aisle_scene");
+                    match self.agent_resize_room(cx, &act) {
+                        Ok(summary) => {
+                            self.agent_feed.push(AgentFeedItem::Preview {
+                                summary,
+                                applied: true,
+                            });
+                        }
+                        Err(err) => {
+                            self.agent_feed.push(AgentFeedItem::Tool {
+                                name: "nexus.resize_room()".into(),
                                 detail: err,
                                 warn: true,
                             });
