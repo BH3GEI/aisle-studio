@@ -470,6 +470,7 @@ impl SceneEditorPane {
             .text_input(cx, ids!(mesh_value))
             .set_text(cx, &d.amounts[d.operation]);
         let instance = d.instance.clone();
+        let unplaced = instance.is_none() && !d.library_edit;
         if self.model.is_none() {
             self.workspace.object_tool = Some(self.workspace.tool);
         }
@@ -483,7 +484,12 @@ impl SceneEditorPane {
         self.drag = None;
         self.model_sync(cx);
         if let Some(id) = instance { self.reveal_edited_geometry(cx, id); }
-        self.show_shortcuts(cx);
+        // A new mesh is not in the scene yet, and nothing in the outliner says so.
+        if unplaced {
+            self.note(cx, "New mesh · Apply mesh places it in the scene, Discard drops it");
+        } else {
+            self.show_shortcuts(cx);
+        }
     }
     fn mesh_shelf_tools() -> [(&'static [LiveId], usize); 4] {
         [

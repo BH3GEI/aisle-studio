@@ -755,6 +755,7 @@
   "New collection name": "新集合名称",
   "New collection…": "新建集合…",
   "New mesh": "新建网格",
+  "New mesh · Apply mesh places it in the scene, Discard drops it": "新建网格 · 点「应用网格」放入场景，点「丢弃」则不保留",
   "New mesh · Revision {0}": "新建网格 · 版本 {0}",
   "New recording": "新建录制",
   "New version ready": "新版本已就绪",
