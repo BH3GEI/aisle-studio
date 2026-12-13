@@ -681,11 +681,12 @@ impl AgentPaneRef {
         // in EN or zh-CN; surface the active agent profile cleanly in the context strip instead.
         inner.view.widget(cx, ids!(profile_pill)).set_visible(cx, dock_bottom);
         // Page and selection first, the agent after them: when the narrow dock has to cut the
-        // line, what the next message is about stays readable.
+        // line, what the next message is about stays readable. Offline goes first instead, so
+        // the cut never hides why a message would get no answer.
         let side_ctx = if connected {
             format!("{context_text} · ● {profile_badge}")
         } else {
-            context_text.to_owned()
+            format!("○ {profile_badge} · {context_text}")
         };
         inner.view.label(cx, ids!(ctx_label)).set_text(cx, &side_ctx);
         inner.view.label(cx, ids!(policy_label)).set_text(cx, policy_text);
