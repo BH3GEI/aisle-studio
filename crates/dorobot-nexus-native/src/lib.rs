@@ -1300,7 +1300,10 @@ pub fn run_native_simulation(req: &NativeSimRequest) -> io::Result<NativeSimOutc
         &mut world.bodies,
         &mut world.colliders,
         &mut world.multibody_joints,
-        UrdfMultibodyOptions::DISABLE_SELF_CONTACTS,
+        // Keep multibody self-contacts enabled so non-adjacent arm links cannot tunnel
+        // through the chassis or head. Rapier still filters colliders directly attached
+        // by a joint (`enable_joint_collisions = false`).
+        UrdfMultibodyOptions::empty(),
     );
 
     // Build parent-child body index edges using exact post-insert world body indices

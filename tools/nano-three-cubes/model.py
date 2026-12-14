@@ -12,6 +12,15 @@ MODEL = Path(__file__).resolve().parents[2] / "data/adora_nano/adora_nano.urdf"
 # This is offset from the wrist axis, not the empty tool-mount origin.
 GRIP_POINT = np.array([0.00971944, 0.00235211, -0.108])
 
+# 几何防自碰撞限位，待 Nano 实机标定
+# (Geometric anti-self-collision limits; pending Nano hardware calibration).
+# Joint bounds are loaded from the URDF and enforced in FK/IK. Unlike the former
+# +/-150 deg box, these bounds exclude chassis intrusion near J2 +1.83 rad and
+# the J3 > +1.35 rad fold-back branch. See collision.NanoClearance for the
+# runtime non-adjacent link (>= 5 mm) and tabletop (+15 mm) clearance checks.
+ELBOW_UP_SEED = np.array([0.25, 1.45, -0.55, 0.50])
+ELBOW_UP_READY = np.array([0.15, 1.35, -0.85, 0.65])
+
 
 def vector(element, key, default="0 0 0"):
     return np.fromstring(element.get(key, default), sep=" ")
@@ -59,7 +68,15 @@ class Kinematics:
             n for n in self.names if n.startswith("left_j") and "gripper" not in n
         ]
 
+    def check_limits(self, q):
+        values = dict(zip(self.names, q)) if not isinstance(q, dict) else q
+        for name, value in values.items():
+            low, high = self.limits[name]
+            if not np.isfinite(value) or not low - 1e-9 <= value <= high + 1e-9:
+                raise ValueError(f"Joint {name}={value:.4f} outside [{low:.4f}, {high:.4f}]")
+
     def fk(self, q):
+        self.check_limits(q)
         values = dict(zip(self.names, q)) if not isinstance(q, dict) else q
         result = {"base_link": np.eye(4)}
         pending = self.joints.copy()
@@ -85,8 +102,9 @@ class Kinematics:
         t = self.fk(q)["left_wrist_housing"]
         return t[:3, 3] + t[:3, :3] @ GRIP_POINT, t[:3, :3]
 
-    def solve(self, pos, initial, down=True, attempts=8):
+    def solve(self, pos, initial, down=True, attempts=8, clearance=None, table=None, min_clearance=0.005):
         initial = np.asarray(initial, dtype=float)
+        self.check_limits(initial)
         indices = [self.names.index(n) for n in self.arm]
         lower, upper = np.array([self.limits[n] for n in self.arm]).T
         # Hold wrist roll: otherwise the five-DOF solve can rotate the narrow
@@ -107,8 +125,16 @@ class Kinematics:
             )
 
         rng = np.random.default_rng(3)
-        best = None
-        for seed in [initial[indices], *rng.uniform(lower, upper, (attempts - 1, 5))]:
+        elbow_up = initial[indices].copy()
+        elbow_up[:4] = ELBOW_UP_SEED
+        seeds = [initial[indices], np.clip(elbow_up, lower, upper)]
+        if clearance is not None:
+            # On the current branch, stay near the previous pose first so the
+            # arm does not jump across the chassis mid-trajectory.
+            seeds.insert(1, initial[indices])
+        seeds += list(rng.uniform(lower, upper, (max(0, attempts - len(seeds)), 5)))
+        candidates = []
+        for seed in seeds:
             sol = least_squares(
                 residual,
                 np.clip(seed, lower + 1e-7, upper - 1e-7),
@@ -118,15 +144,27 @@ class Kinematics:
                 xtol=1e-9,
                 gtol=1e-9,
             )
+            if np.linalg.norm(sol.fun) >= 1e-5:
+                continue
+            q = initial.copy()
+            q[indices] = sol.x
+            if clearance is not None:
+                signed, details = clearance.evaluate(self.fk(q), table=table)
+                if signed < min_clearance:
+                    continue
             score = np.linalg.norm(sol.fun) + 0.0001 * np.linalg.norm(
                 sol.x - initial[indices]
             )
-            if best is None or score < best[0]:
-                best = score, sol.x
-            if np.linalg.norm(sol.fun) < 1e-5:
+            candidates.append((score, sol.x))
+            if clearance is None:
                 break
+        if not candidates:
+            raise ValueError(
+                f"Unreachable or collision-unsafe target {pos.tolist()}"
+            )
+        _, best_x = min(candidates, key=lambda item: item[0])
         q = initial.copy()
-        q[indices] = best[1]
+        q[indices] = best_x
         p, r = self.grip(q)
         if np.linalg.norm(p - pos) > 0.005 or (
             down and np.linalg.norm(r[:, 2] - [0, 0, 1]) > 0.04

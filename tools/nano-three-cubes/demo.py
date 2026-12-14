@@ -19,12 +19,23 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from model import GRIP_POINT, MODEL, Kinematics
+from model import ELBOW_UP_READY, GRIP_POINT, MODEL, Kinematics
+from collision import MIN_LINK_CLEARANCE_M, NanoClearance, TableSpec
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "aisle-validation"))
 from nano_cameras import create_rig
 from nano_living_stream import PreviewHub
 from nano_visuals import register_visuals
+
+
+class WorldClearance:
+    """Adapt base-local IK link poses to world frame for clearance checks."""
+
+    def __init__(self, demo):
+        self.demo = demo
+
+    def evaluate(self, poses, table=None):
+        return self.demo.clearance.evaluate(self.demo.to_world(poses), table=table)
 
 
 class Demo:
@@ -93,7 +104,7 @@ class Demo:
                 color=[0.15, 0.29, 0.32, 1],
             )
         self.table_center = np.array([0.55, 0.30])
-        self.table_top = 0.38
+        self.table_top = 0.30
         add(
             "coffee_table",
             [0.90, 0.65, 0.045],
@@ -106,8 +117,8 @@ class Demo:
             for y in [0.06, 0.54]:
                 add(
                     "table_leg",
-                    [0.055, 0.055, 0.335],
-                    [x, y, 0.1675],
+                    [0.055, 0.055, 0.255],
+                    [x, y, 0.1275],
                     fixed=True,
                     color=[0.17, 0.12, 0.09, 1],
                 )
@@ -118,19 +129,32 @@ class Demo:
             fixed=True,
             color=[0.55, 0.37, 0.21, 1],
         )
+        # Low pickup pedestals keep cubes above the geometric anti-self-collision
+        # floor of the arm (~0.16 m grip height) while remaining well below the table.
+        self.stand_top = 0.20
+        self.pedestals = {}
+        for name, y in (("red", 0.0), ("green", -0.55), ("blue", -1.10)):
+            self.pedestals[name] = add(
+                f"{name}_stand",
+                [0.06, 0.06, self.stand_top],
+                [-0.75, y, self.stand_top / 2],
+                fixed=True,
+                friction=0.9,
+                color=[0.42, 0.34, 0.26, 1],
+            )
         self.cubes = {
             name: add(
                 name,
                 [0.04] * 3,
-                [-0.65, y, 0.025],
+                [-0.75, y, self.stand_top + 0.02],
                 friction=1.0,
                 density=300,
                 color=color,
             )
             for name, y, color in (
-                ("red", -0.5, [0.9, 0.12, 0.07, 1]),
-                ("green", -0.95, [0.15, 0.8, 0.22, 1]),
-                ("blue", -1.35, [0.12, 0.35, 0.95, 1]),
+                ("red", 0.0, [0.9, 0.12, 0.07, 1]),
+                ("green", -0.55, [0.15, 0.8, 0.22, 1]),
+                ("blue", -1.10, [0.12, 0.35, 0.95, 1]),
             )
         }
         self.active = "red"
@@ -157,7 +181,9 @@ class Demo:
             )
         for name, parent, child, axis, origin in (
             ("demo_base_x", "demo_world", "demo_x_carriage", "1 0 0", "0 0 0"),
-            ("demo_base_y", "demo_x_carriage", "base_link", "0 1 0", "0 0 0.0843"),
+            # 0.03429 m = wheel joint z (+0.01671 m) minus 0.051 m wheel radius.
+            # Grounding the wheels at base_z=0.0343 m removes the 50 mm hover gap.
+            ("demo_base_y", "demo_x_carriage", "base_link", "0 1 0", "0 0 0.0343"),
         ):
             joint = ET.SubElement(root, "joint", name=name, type="prismatic")
             ET.SubElement(joint, "parent", link=parent)
@@ -183,16 +209,41 @@ class Demo:
         self.scene.robots.append(self.robot)
         self.rig, self.camera_specs = create_rig(self.scene, self.robot, (320, 240))
         self.camera = self.scene.add_camera(
-            (960, 720), 52, pos=(3.0, -4.1, 3.0), lookat=(-0.1, 0.25, 0.32)
+            # Elevation = atan2(2.05, hypot(2.7, 3.85)) = 23.6 deg (<= 25 deg).
+            (960, 720), 52, pos=(2.6, -3.6, 2.35), lookat=(-0.1, 0.25, 0.30)
         )
         self.close_camera = self.scene.add_camera(
             (640, 480), 44, pos=(0.5, -1.8, 0.95), lookat=(-0.5, -0.4, 0.2)
         )
         self.scene.build()
+        # Enforce the URDF actuator effort limits (1.86 N·m arm/head/wheel, 1.0 N·m
+        # gripper); Nexus otherwise leaves imported robot max_force unbounded.
+        effort_by_joint = {
+            j.get("name"): float(j.find("limit").get("effort", "1.86"))
+            for j in root.findall("joint")
+            if j.find("limit") is not None and j.get("type") != "fixed"
+        }
+        for joint in self.robot.joints:
+            if (
+                joint.name in effort_by_joint
+                and joint.n_dofs
+                and not joint.name.startswith("demo_base_")
+            ):
+                native.max_force[joint.dofs_idx_local[0]] = min(
+                    1.86, effort_by_joint[joint.name]
+                )
         for side in ("left", "right"):
             dof = self.robot.get_joint(f"{side}_j6_gripper").dofs_idx_local
             self.robot.set_dofs_kp([5.0], dof)
             self.robot.set_dofs_kv([0.25], dof)
+        # The planar translation joints carry base transport; let the grounded
+        # wheels roll passively so stiff wheel position drives do not inject
+        # scrubbing impulses into the chassis at the lowered ride height.
+        wheel_dofs = [
+            self.robot.get_joint(f"wheel_{i}_joint").dofs_idx_local[0]
+            for i in (1, 2, 3)
+        ]
+        self.robot.set_dofs_kp([0.0, 0.0, 0.0], wheel_dofs)
         self.base_indices = [
             self.robot.get_joint(f"demo_base_{axis}").dofs_idx_local[0]
             for axis in ("x", "y")
@@ -207,9 +258,20 @@ class Demo:
         ]
         self.indices = [native.index(n) for n in self.model.names]
         self.q = np.zeros(17)
+        # Start in a collision-free elbow-up ready pose instead of the folded
+        # all-zero posture (which leaves ~1 mm forearm-to-wrist clearance).
+        for joint_name, angle in zip(self.model.arm[:4], ELBOW_UP_READY):
+            self.q[self.model.names.index(joint_name)] = angle
         self.q[self.model.names.index("left_j6_gripper")] = -0.25
         self.base = np.array([-1.35, -0.9, 0.0])
-        self.base_z = 0.0843
+        self.base_z = 0.0343
+        self.clearance = NanoClearance()
+        self.world_clearance = WorldClearance(self)
+        self.table_spec = TableSpec(
+            center_xy=tuple(self.table_center), size_xy=(0.90, 0.65), top_z=self.table_top
+        )
+        self.min_link_clearance = np.inf
+        self.min_table_clearance = np.inf
         self.robot.set_qpos(self.to_native(self.q))
         self.tick = 0
         self.phase = "inspect"
@@ -243,6 +305,12 @@ class Demo:
             "cube_names": list(self.cubes),
             "joint_names": self.model.names,
             "table_top_m": self.table_top,
+            "stand_top_m": self.stand_top,
+            "base_z_m": self.base_z,
+            "wheel_bottom_z_m": round(self.base_z + 0.01671 - 0.051, 6),
+            "navigation_radius_m": 0.340,
+            "max_arm_effort_nm": 1.86,
+            "geometric_limits_note": "几何防自碰撞限位，待 Nano 实机标定",
             "source_hashes": {
                 name: hashlib.sha256(
                     Path(__file__).with_name(name).read_bytes()
@@ -344,6 +412,22 @@ class Demo:
         self.video.write(frame)
         self.last_frame = frame
         state = self.status()
+        _, clear_details = self.clearance.evaluate(
+            self.world_fk(state["q"]), table=self.table_spec
+        )
+        state["min_link_clearance_m"] = round(clear_details["min_link_clearance_m"], 5)
+        state["min_table_clearance_m"] = (
+            round(clear_details["min_table_clearance_m"], 5)
+            if clear_details["min_table_clearance_m"] is not None
+            else None
+        )
+        self.min_link_clearance = min(
+            self.min_link_clearance, clear_details["min_link_clearance_m"]
+        )
+        if clear_details["min_table_clearance_m"] is not None:
+            self.min_table_clearance = min(
+                self.min_table_clearance, clear_details["min_table_clearance_m"]
+            )
         self.rows.append(state)
         # Atomic preview files for a read-only live viewer/Studio adapter.
         cv2.imwrite(str(self.output / "live.tmp.png"), frame)
@@ -402,18 +486,43 @@ class Demo:
             str(self.output / f"{name}-close.png"), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
         )
 
+    def to_world(self, poses):
+        r = Rotation.from_euler("z", self.base[2]).as_matrix()
+        t = np.eye(4)
+        t[:3, :3] = r
+        t[:3, 3] = [self.base[0], self.base[1], self.base_z]
+        return {name: t @ pose for name, pose in poses.items()}
+
+    def world_fk(self, q):
+        return self.to_world(self.model.fk(q))
+
+    def check_pose_safe(self, q):
+        self.model.check_limits(q)
+        signed, details = self.clearance.evaluate(
+            self.world_fk(q), table=self.table_spec
+        )
+        if signed < MIN_LINK_CLEARANCE_M - 1e-4:
+            raise ValueError(
+                f"Unsafe arm pose rejected: link/table clearance "
+                f"{details['min_link_clearance_m']:.4f} m ({details['worst_pair']}), "
+                f"table {details['min_table_clearance_m']}"
+            )
+        return details
+
     def move_arm(self, target, seconds=2.0):
         target = np.asarray(target, dtype=float)
-        for n, q in zip(self.model.names, target):
-            low, high = self.model.limits[n]
-            if not np.isfinite(q) or not low <= q <= high:
-                raise ValueError(f"Invalid target for {n}: {q}")
+        self.model.check_limits(target)
         start = self.q.copy()
         steps = max(1, round(seconds * 100))
+        plan = []
         for i in range(steps):
             f = (i + 1) / steps
             blend = f * f * (3 - 2 * f)
-            self.q = start + blend * (target - start)
+            q = start + blend * (target - start)
+            self.check_pose_safe(q)
+            plan.append(q)
+        for q in plan:
+            self.q = q
             self.step(1)
         self.step(50)
 
@@ -433,11 +542,15 @@ class Demo:
             (-1.9, 1.1, 0.45, 0.5),
         ]
         obstacles += [
+            (p.get_pos()[0], p.get_pos()[1], 0.06, 0.06)
+            for p in self.pedestals.values()
+        ]
+        obstacles += [
             (*b.get_pos()[:2], 0.04, 0.04)
             for b in self.cubes.values()
-            if b.get_pos()[2] < 0.06
+            if b.get_pos()[2] < 0.30
         ]
-        radius = 0.26
+        radius = 0.340
         for f in np.linspace(0, 1, max(2, math.ceil(distance / 0.01))):
             p = start + f * (goal - start)
             if not (
@@ -485,7 +598,12 @@ class Demo:
             r = Rotation.from_euler("z", self.base[2]).as_matrix()
             local = r.T @ (world - [*self.base[:2], self.base_z])
             target = self.model.solve(
-                local, self.q, command.get("down", True), attempts=20
+                local,
+                self.q,
+                command.get("down", True),
+                attempts=24,
+                clearance=self.world_clearance,
+                table=self.table_spec,
             )
             if command.get("cartesian", False):
                 start, _ = self.model.grip(self.q)
@@ -497,7 +615,9 @@ class Demo:
                         start + f * (local - start),
                         seed,
                         command.get("down", True),
-                        attempts=1,
+                        attempts=2,
+                        clearance=self.world_clearance,
+                        table=self.table_spec,
                     )
                     plan.append(seed)
                 for q in plan:

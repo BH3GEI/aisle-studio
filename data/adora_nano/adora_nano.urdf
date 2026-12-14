@@ -27,6 +27,10 @@
   <material name="rubber_black">
     <color rgba="0.03 0.03 0.03 1"/>
   </material>
+  <!-- Brighter wheel tread so grounded wheels remain visible against dark chassis covers. -->
+  <material name="wheel_rubber">
+    <color rgba="0.22 0.23 0.25 1"/>
+  </material>
   <material name="arm_orange">
     <color rgba="1.0 0.30 0.035 1"/>
   </material>
@@ -115,7 +119,7 @@
       <geometry>
         <mesh filename="meshes/visual/wheel_1.stl"/>
       </geometry>
-      <material name="servo_black"/>
+      <material name="wheel_rubber"/>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0"/>
@@ -135,7 +139,7 @@
       <geometry>
         <mesh filename="meshes/visual/wheel_2.stl"/>
       </geometry>
-      <material name="servo_black"/>
+      <material name="wheel_rubber"/>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0"/>
@@ -155,7 +159,7 @@
       <geometry>
         <mesh filename="meshes/visual/wheel_3.stl"/>
       </geometry>
-      <material name="servo_black"/>
+      <material name="wheel_rubber"/>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0"/>
@@ -1091,12 +1095,19 @@
     <child link="head_mount"/>
     <origin xyz="0.075 0 0.3724" rpy="0 0 0"/>
   </joint>
+  <!--
+    几何防自碰撞限位，待 Nano 实机标定。
+    Geometric anti-self-collision limits; pending Nano hardware calibration.
+    These bounds remove the large self-collision region of the former +/-150 deg box
+    (including chassis intrusion near J2 +1.83 rad and elbow fold-back at J3 > +1.35 rad).
+    Runtime planners additionally enforce non-adjacent link clearance >= 5 mm.
+  -->
   <joint name="head_pan_joint" type="revolute">
     <parent link="head_mount"/>
     <child link="head_pan"/>
     <origin xyz="0 0 0" rpy="0 0 0"/>
     <axis xyz="0 0 1"/>
-    <limit lower="-2.61799387799" upper="2.61799387799" effort="1.86" velocity="5.45"/>
+    <limit lower="-1.5707963" upper="1.5707963" effort="1.86" velocity="5.45"/>
     <dynamics damping="0.341834862385" friction="0.02"/>
   </joint>
   <joint name="head_tilt_joint" type="revolute">
@@ -1117,7 +1128,7 @@
     <child link="left_upper_arm" />
     <origin xyz="0 0 0" rpy="0 0 0" />
     <axis xyz="0 0 -1" />
-    <limit lower="-2.61799387799" upper="2.61799387799" effort="1.86" velocity="5.45" />
+    <limit lower="-1.45" upper="1.45" effort="1.86" velocity="5.45" />
     <dynamics damping="0.341834862385" friction="0.02" />
   </joint>
   <joint name="left_j2_pitch" type="revolute">
@@ -1125,7 +1136,7 @@
     <child link="left_forearm" />
     <origin xyz="0.0415107 0 -0.07155" rpy="1.5707963 0.2426688 -3.0685345" />
     <axis xyz="0 0 -1" />
-    <limit lower="-2.61799387799" upper="2.61799387799" effort="1.86" velocity="5.45" />
+    <limit lower="-1.95" upper="1.75" effort="1.86" velocity="5.45" />
     <dynamics damping="0.341834862385" friction="0.02" />
   </joint>
   <joint name="left_j3_pitch" type="revolute">
@@ -1133,7 +1144,7 @@
     <child link="left_wrist_pitch" />
     <origin xyz="0.1364994 0 2.5e-05" rpy="0 0 -2.8989239" />
     <axis xyz="0 0 -1" />
-    <limit lower="-2.61799387799" upper="2.61799387799" effort="1.86" velocity="5.45" />
+    <limit lower="-1.85" upper="1.35" effort="1.86" velocity="5.45" />
     <dynamics damping="0.341834862385" friction="0.02" />
   </joint>
   <joint name="left_j4_pitch" type="revolute">
@@ -1141,7 +1152,7 @@
     <child link="left_wrist_roll" />
     <origin xyz="0.1571 0 -2.5e-05" rpy="0 0 0" />
     <axis xyz="0 0 -1" />
-    <limit lower="-2.61799387799" upper="2.61799387799" effort="1.86" velocity="5.45" />
+    <limit lower="-2.20" upper="2.20" effort="1.86" velocity="5.45" />
     <dynamics damping="0.341834862385" friction="0.02" />
   </joint>
   <joint name="left_j5_roll" type="revolute">
@@ -1149,7 +1160,7 @@
     <child link="left_wrist_housing" />
     <origin xyz="0.0504 0 0.003" rpy="-1.5707963 1.3333611 1.5707963" />
     <axis xyz="0 0 -1" />
-    <limit lower="-2.61799387799" upper="2.61799387799" effort="1.86" velocity="5.45" />
+    <limit lower="-1.57" upper="1.57" effort="1.86" velocity="5.45" />
     <dynamics damping="0.341834862385" friction="0.02" />
   </joint>
   <joint name="left_tool_mount_fixed" type="fixed">
@@ -1172,7 +1183,7 @@
     <child link="right_upper_arm"/>
     <origin xyz="0 0 0" rpy="0 0 0"/>
     <axis xyz="0 0 1"/>
-    <limit lower="-2.61799387799" upper="2.61799387799" effort="1.86" velocity="5.45"/>
+    <limit lower="-1.45" upper="1.45" effort="1.86" velocity="5.45"/>
     <dynamics damping="0.341834862385" friction="0.02"/>
   </joint>
   <joint name="right_j2_pitch" type="revolute">
@@ -1180,7 +1191,7 @@
     <child link="right_forearm"/>
     <origin xyz="0.0415107 0 -0.07155" rpy="-1.5707963 0.2426688 3.0685345"/>
     <axis xyz="0 0 1"/>
-    <limit lower="-2.61799387799" upper="2.61799387799" effort="1.86" velocity="5.45"/>
+    <limit lower="-1.95" upper="1.75" effort="1.86" velocity="5.45"/>
     <dynamics damping="0.341834862385" friction="0.02"/>
   </joint>
   <joint name="right_j3_pitch" type="revolute">
@@ -1188,7 +1199,7 @@
     <child link="right_wrist_pitch"/>
     <origin xyz="0.1364994 0 2.5e-05" rpy="0 0 2.8989239"/>
     <axis xyz="0 0 1"/>
-    <limit lower="-2.61799387799" upper="2.61799387799" effort="1.86" velocity="5.45"/>
+    <limit lower="-1.85" upper="1.35" effort="1.86" velocity="5.45"/>
     <dynamics damping="0.341834862385" friction="0.02"/>
   </joint>
   <joint name="right_j4_pitch" type="revolute">
@@ -1196,7 +1207,7 @@
     <child link="right_wrist_roll"/>
     <origin xyz="0.1571 0 -2.5e-05" rpy="0 0 0"/>
     <axis xyz="0 0 1"/>
-    <limit lower="-2.61799387799" upper="2.61799387799" effort="1.86" velocity="5.45"/>
+    <limit lower="-2.20" upper="2.20" effort="1.86" velocity="5.45"/>
     <dynamics damping="0.341834862385" friction="0.02"/>
   </joint>
   <joint name="right_j5_roll" type="revolute">
@@ -1204,7 +1215,7 @@
     <child link="right_wrist_housing"/>
     <origin xyz="0.0504 0 0.003" rpy="1.5707963 1.3333611 -1.5707963"/>
     <axis xyz="0 0 1"/>
-    <limit lower="-2.61799387799" upper="2.61799387799" effort="1.86" velocity="5.45"/>
+    <limit lower="-1.57" upper="1.57" effort="1.86" velocity="5.45"/>
     <dynamics damping="0.341834862385" friction="0.02"/>
   </joint>
   <joint name="right_tool_mount_fixed" type="fixed">
