@@ -18,10 +18,13 @@ remains parked.
   grounded wheels roll passively (`kp = 0`) instead of fighting the floor with
   stiff wheel position drives.
 - **Geometric anti-self-collision limits (几何防自碰撞限位，待 Nano 实机标定):**
-  the URDF and MJCF replace the former ±150° arm/head-pan box with bounds that
-  exclude the large self-collision region, including chassis intrusion near
-  `J2 = +1.83 rad` and wrist fold-back above `J3 = +1.35 rad`. These bounds are
-  a geometric safety envelope, not a hardware calibration. Arm/head/wheel
+  `model.apply_geometric_safe_limits` clamps the arm and head-pan limits inside
+  this demo (`Kinematics` and the generated `nano-planar.urdf`) to exclude the
+  large self-collision region—including chassis intrusion near `J2 = +1.83 rad`
+  and wrist fold-back above `J3 = +1.35 rad`—while keeping the shared
+  `data/adora_nano/adora_nano.urdf` limits untouched for AISLE Studio's
+  ground-grasp, tall-table, push-IK, and stow routines. These bounds are a
+  geometric safety envelope, not a hardware calibration. Arm/head/wheel
   actuator efforts are clamped to the URDF limit of `1.86 N·m` (`1.0 N·m` for
   the gripper).
 - **Runtime anti-penetration checks (`collision.py`):** before any joint or
@@ -29,8 +32,9 @@ remains parked.
   non-adjacent convex collision hulls (clearance ≥ 5 mm, excluding the
   shoulder bracket's inherent CAD hull overlap and directly joint-connected
   links) and against the tabletop footprint (lowest arm/finger point inside the
-  table projection ≥ tabletop + 15 mm). The native Rust backend also keeps
-  multibody self-contacts enabled (`UrdfMultibodyOptions::empty()`).
+  table projection ≥ tabletop + 15 mm). The native Rust backend keeps
+  `UrdfMultibodyOptions::DISABLE_SELF_CONTACTS` because of that inherent
+  non-adjacent shoulder CAD overlap, relying on planner/clearance gates instead.
 - **Scene dimensions:** the coffee table top is at `0.30 m`, and the three
   pickup cubes start on `0.20 m` pedestals (cube centres at `0.22 m`), above
   the ~`0.16 m` vertical-grasp floor of the bounded arm. Navigation inflates

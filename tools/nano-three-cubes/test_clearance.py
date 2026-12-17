@@ -15,7 +15,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from collision import NanoClearance, TableSpec  # noqa: E402
-from model import Kinematics, MODEL  # noqa: E402
+from model import (  # noqa: E402
+    GEOMETRIC_SAFE_LIMITS_NOTE,
+    Kinematics,
+    MODEL,
+    apply_geometric_safe_limits,
+)
 from verify import verify  # noqa: E402
 
 EXPECTED_ARM_LIMITS = {
@@ -36,14 +41,21 @@ class NanoClearanceTest(unittest.TestCase):
         cls.clearance = NanoClearance()
 
     def test_geometric_safe_limits_documented_and_symmetric(self):
-        self.assertIn("几何防自碰撞限位，待 Nano 实机标定", self.urdf_text)
+        self.assertEqual(GEOMETRIC_SAFE_LIMITS_NOTE, "几何防自碰撞限位，待 Nano 实机标定")
+        bounded_root = apply_geometric_safe_limits(ET.parse(MODEL).getroot())
         for side in ("left", "right"):
             for suffix, (low, high) in EXPECTED_ARM_LIMITS.items():
-                limit = self.root.find(f"joint[@name='{side}_{suffix}']/limit")
+                joint_name = f"{side}_{suffix}"
+                self.assertAlmostEqual(self.km.limits[joint_name][0], low, places=5)
+                self.assertAlmostEqual(self.km.limits[joint_name][1], high, places=5)
+                limit = bounded_root.find(f"joint[@name='{joint_name}']/limit")
                 self.assertIsNotNone(limit)
                 self.assertAlmostEqual(float(limit.get("lower")), low, places=5)
                 self.assertAlmostEqual(float(limit.get("upper")), high, places=5)
                 self.assertLessEqual(float(limit.get("effort")), 1.86)
+        head_pan = bounded_root.find("joint[@name='head_pan_joint']/limit")
+        self.assertAlmostEqual(float(head_pan.get("lower")), -1.5707963, places=5)
+        self.assertAlmostEqual(float(head_pan.get("upper")), 1.5707963, places=5)
 
     def test_wheel_material_and_grounding(self):
         rgba = self.root.find("material[@name='wheel_rubber']/color").get("rgba")
@@ -91,7 +103,8 @@ class NanoClearanceTest(unittest.TestCase):
         names = self.km.names
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "nano-planar.urdf").write_text(MODEL.read_text())
+            planar_root = apply_geometric_safe_limits(ET.parse(MODEL).getroot())
+            ET.ElementTree(planar_root).write(root / "nano-planar.urdf", encoding="unicode")
             (root / "manifest.json").write_text(json.dumps({
                 "joint_names": names,
                 "cube_names": ["red", "green", "blue"],

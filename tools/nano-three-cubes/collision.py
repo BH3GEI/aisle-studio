@@ -3,10 +3,11 @@
 几何防自碰撞限位，待 Nano 实机标定
 (Geometric anti-self-collision limits; pending Nano hardware calibration).
 
-The URDF carries conservative joint bounds that remove large self-collision
-regions of the former +/-150 deg box. This module enforces the runtime layer:
-non-adjacent link clearance >= 5 mm and, inside the table footprint, arm
-clearance >= tabletop + 15 mm. No mesh attachment or pose writes are involved.
+The demo's scoped `model.apply_geometric_safe_limits` / `nano-planar.urdf` carry
+conservative joint bounds that remove large self-collision regions of the +/-150 deg
+box without breaking AISLE Studio's shared URDF envelope. This module enforces the
+runtime layer: non-adjacent link clearance >= 5 mm and, inside the table footprint,
+arm clearance >= tabletop + 15 mm. No mesh attachment or pose writes are involved.
 """
 
 from dataclasses import dataclass

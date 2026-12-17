@@ -14,12 +14,44 @@ GRIP_POINT = np.array([0.00971944, 0.00235211, -0.108])
 
 # 几何防自碰撞限位，待 Nano 实机标定
 # (Geometric anti-self-collision limits; pending Nano hardware calibration).
-# Joint bounds are loaded from the URDF and enforced in FK/IK. Unlike the former
-# +/-150 deg box, these bounds exclude chassis intrusion near J2 +1.83 rad and
-# the J3 > +1.35 rad fold-back branch. See collision.NanoClearance for the
+# Applied inside tools/nano-three-cubes (Kinematics + generated nano-planar.urdf)
+# so the shared data/adora_nano/adora_nano.urdf keeps its full kinematic envelope
+# for Studio ground-grasp, tall-table placement, push-IK, and stow postures.
+# Unlike the +/-150 deg box, these bounds exclude chassis intrusion near J2 +1.83 rad
+# and the J3 > +1.35 rad fold-back branch. See collision.NanoClearance for the
 # runtime non-adjacent link (>= 5 mm) and tabletop (+15 mm) clearance checks.
+GEOMETRIC_SAFE_LIMITS_NOTE = "几何防自碰撞限位，待 Nano 实机标定"
+GEOMETRIC_SAFE_LIMITS = {
+    "head_pan_joint": (-1.5707963, 1.5707963),
+    "left_j1_yaw": (-1.45, 1.45),
+    "left_j2_pitch": (-1.95, 1.75),
+    "left_j3_pitch": (-1.85, 1.35),
+    "left_j4_pitch": (-2.20, 2.20),
+    "left_j5_roll": (-1.57, 1.57),
+    "right_j1_yaw": (-1.45, 1.45),
+    "right_j2_pitch": (-1.95, 1.75),
+    "right_j3_pitch": (-1.85, 1.35),
+    "right_j4_pitch": (-2.20, 2.20),
+    "right_j5_roll": (-1.57, 1.57),
+}
 ELBOW_UP_SEED = np.array([0.25, 1.45, -0.55, 0.50])
 ELBOW_UP_READY = np.array([0.15, 1.35, -0.85, 0.65])
+
+
+def apply_geometric_safe_limits(root):
+    """Clamp arm and head-pan joint limits in a parsed URDF ElementTree."""
+    for joint in root.findall("joint"):
+        bounds = GEOMETRIC_SAFE_LIMITS.get(joint.get("name"))
+        if bounds is None:
+            continue
+        limit = joint.find("limit")
+        if limit is None:
+            continue
+        low = max(float(limit.get("lower")), bounds[0])
+        high = min(float(limit.get("upper")), bounds[1])
+        limit.set("lower", f"{low:g}")
+        limit.set("upper", f"{high:g}")
+    return root
 
 
 def vector(element, key, default="0 0 0"):
@@ -32,7 +64,7 @@ class UnreachableGrasp(ValueError):
 
 class Kinematics:
     def __init__(self, path=MODEL):
-        self.root = ET.parse(path).getroot()
+        self.root = apply_geometric_safe_limits(ET.parse(path).getroot())
         self.joints = []
         self.names = []
         self.limits = {}

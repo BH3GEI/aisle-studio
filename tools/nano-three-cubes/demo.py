@@ -19,7 +19,13 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from model import ELBOW_UP_READY, GRIP_POINT, MODEL, Kinematics
+from model import (
+    ELBOW_UP_READY,
+    GRIP_POINT,
+    MODEL,
+    Kinematics,
+    apply_geometric_safe_limits,
+)
 from collision import MIN_LINK_CLEARANCE_M, NanoClearance, TableSpec
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "aisle-validation"))
@@ -162,7 +168,7 @@ class Demo:
         # A reduced planar base with two actuated translation joints. Moving
         # a fixed root directly loses its transport velocity in contact
         # dynamics; these joints carry velocity through the multibody solver.
-        root = ET.parse(MODEL).getroot()
+        root = apply_geometric_safe_limits(ET.parse(MODEL).getroot())
         for mesh in root.findall(".//mesh"):
             mesh.set("filename", str((MODEL.parent / mesh.get("filename")).resolve()))
         for name in ("demo_world", "demo_x_carriage"):

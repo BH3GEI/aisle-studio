@@ -1,4 +1,3 @@
-<!-- 几何防自碰撞限位，待 Nano 实机标定 (Geometric anti-self-collision limits; pending Nano hardware calibration). -->
 <mujoco model="adora_nano">
   <compiler angle="radian" />
   <asset>
@@ -147,7 +146,7 @@
         <geom pos="1.17961e-16 7.91356e-18 9.15934e-16" quat="1 0 0 0" type="mesh" rgba="0.72 0.73 0.76 1" mesh="head_mount_c4" />
         <body name="head_pan">
           <inertial pos="-0.001433 -0.000303 0.024895" quat="0.211833 0.689649 0.309436 0.619484" mass="0.09208" diaginertia="2.9744e-05 2.88399e-05 2.39831e-05" />
-          <joint name="head_pan_joint" range="-1.5707963 1.5707963" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" />
+          <joint name="head_pan_joint" range="-2.61799 2.61799" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" />
           <geom quat="1 0 0 0" type="mesh" rgba="0.72 0.73 0.76 1" mesh="head_pan_c1" />
           <geom quat="1 0 0 0" type="mesh" rgba="0.72 0.73 0.76 1" mesh="head_pan_c2" />
           <geom quat="1 0 0 0" type="mesh" rgba="0.72 0.73 0.76 1" mesh="head_pan_c3" />
@@ -172,7 +171,7 @@
         <geom pos="2.56739e-16 -5.72459e-17 -2.81893e-18" quat="1 0 0 0" type="mesh" rgba="0.17 0.17 0.19 1" mesh="left_shoulder_cad_update_c8" />
         <body name="left_upper_arm">
           <inertial pos="0.05423 0.004119 -0.021681" quat="0.672025 -0.291569 0.272817 -0.623651" mass="0.159904" diaginertia="0.000628921 0.000535425 0.000159294" />
-          <joint name="left_j1_yaw" range="-1.45 1.45" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" axis="0 0 -1" />
+          <joint name="left_j1_yaw" range="-2.61799 2.61799" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" axis="0 0 -1" />
           <geom type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_upper_arm_cad_update_c1" />
           <geom pos="-1.80411e-16 -1.34441e-17 3.19189e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_upper_arm_cad_update_c2" />
           <geom quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_upper_arm_cad_update_c3" />
@@ -183,21 +182,21 @@
           <geom pos="-2.56739e-16 -6.28837e-18 2.91434e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_upper_arm_cad_update_c8" />
           <body name="left_forearm" pos="0.0415107 0 -0.07155" quat="-0.0598946 0.111163 -0.698314 -0.704566">
             <inertial pos="0.098403 0.015126 0.003102" quat="0.539184 -0.478887 0.520452 -0.457249" mass="0.156565" diaginertia="0.000416287 0.000412894 9.13079e-05" />
-            <joint name="left_j2_pitch" range="-1.95 1.75" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" axis="0 0 -1" />
+            <joint name="left_j2_pitch" range="-2.61799 2.61799" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" axis="0 0 -1" />
             <geom pos="-4.30211e-16 -5.20417e-17 -2.0383e-17" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_forearm_c1" />
             <geom pos="-7.21645e-16 -1.35525e-20 -1.11022e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_forearm_c2" />
             <geom quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_forearm_c3" />
             <geom quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_forearm_c4" />
             <body name="left_wrist_pitch" pos="0.136499 0 2.5e-05" quat="0.121037 0 0 -0.992648">
               <inertial pos="0.103019 1.4e-05 0.003185" quat="0.501585 -0.503379 0.495119 -0.499879" mass="0.147015" diaginertia="0.000468872 0.000434172 5.53196e-05" />
-              <joint name="left_j3_pitch" range="-1.85 1.35" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" axis="0 0 -1" />
+              <joint name="left_j3_pitch" range="-2.61799 2.61799" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" axis="0 0 -1" />
               <geom pos="-4.30211e-16 4.48927e-18 -1.60462e-17" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_wrist_pitch_c1" />
               <geom pos="-8.32667e-16 -3.99207e-18 -1.04083e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_wrist_pitch_c2" />
               <geom pos="-3.67761e-16 -6.07153e-17 -1.66533e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_wrist_pitch_c3" />
               <geom quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_wrist_pitch_c4" />
               <body name="left_wrist_roll" pos="0.1571 0 -2.5e-05">
                 <inertial pos="0.037286 -0.000166 -0.003603" quat="0.328404 -0.626112 0.626967 -0.32718" mass="0.119929" diaginertia="0.000104763 6.79657e-05 5.18991e-05" />
-                <joint name="left_j4_pitch" range="-2.20 2.20" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" axis="0 0 -1" />
+                <joint name="left_j4_pitch" range="-2.61799 2.61799" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" axis="0 0 -1" />
                 <geom type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_wrist_roll_cad_update_c1" />
                 <geom quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_wrist_roll_cad_update_c2" />
                 <geom pos="-2.35922e-16 6.50521e-18 -3.05311e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_wrist_roll_cad_update_c3" />
@@ -208,7 +207,7 @@
                 <geom pos="4.33681e-17 -3.81639e-17 -2.63678e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_wrist_roll_cad_update_c8" />
                 <body name="left_wrist_housing" pos="0.0504 0 0.003" quat="0.083749 -0.70213 -0.083749 0.70213">
                   <inertial pos="-0.002691 -0.000501 -0.041087" quat="0.0630672 -0.736331 -0.0666634 -0.670369" mass="0.14092" diaginertia="9.8702e-05 9.46219e-05 5.62791e-05" />
-                  <joint name="left_j5_roll" range="-1.57 1.57" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" axis="0 0 -1" />
+                  <joint name="left_j5_roll" range="-2.61799 2.61799" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" axis="0 0 -1" />
                   <geom pos="1.66533e-16 9.19403e-17 4.02456e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_wrist_housing_cad_update_c1" />
                   <geom pos="-9.02056e-17 7.45931e-17 2.63678e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_wrist_housing_cad_update_c2" />
                   <geom quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="left_wrist_housing_cad_update_c3" />
@@ -252,7 +251,7 @@
         <geom pos="2.56739e-16 5.72459e-17 -2.81893e-18" quat="1 0 0 0" type="mesh" rgba="0.17 0.17 0.19 1" mesh="right_shoulder_cad_update_c8" />
         <body name="right_upper_arm">
           <inertial pos="0.05423 -0.004119 -0.021681" quat="0.672025 0.291569 0.272817 0.623651" mass="0.159904" diaginertia="0.000628921 0.000535425 0.000159294" />
-          <joint name="right_j1_yaw" range="-1.45 1.45" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" />
+          <joint name="right_j1_yaw" range="-2.61799 2.61799" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" />
           <geom type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_upper_arm_cad_update_c1" />
           <geom pos="-1.80411e-16 1.34441e-17 3.19189e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_upper_arm_cad_update_c2" />
           <geom quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_upper_arm_cad_update_c3" />
@@ -263,21 +262,21 @@
           <geom pos="-2.56739e-16 6.28837e-18 2.91434e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_upper_arm_cad_update_c8" />
           <body name="right_forearm" pos="0.0415107 0 -0.07155" quat="-0.0598946 -0.111163 -0.698314 0.704566">
             <inertial pos="0.098403 -0.015126 0.003102" quat="0.539184 0.478887 0.520452 0.457249" mass="0.156565" diaginertia="0.000416287 0.000412894 9.13079e-05" />
-            <joint name="right_j2_pitch" range="-1.95 1.75" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" />
+            <joint name="right_j2_pitch" range="-2.61799 2.61799" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" />
             <geom pos="-4.30211e-16 5.20417e-17 -2.0383e-17" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_forearm_c1" />
             <geom pos="-7.21645e-16 1.35525e-20 -1.11022e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_forearm_c2" />
             <geom quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_forearm_c3" />
             <geom quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_forearm_c4" />
             <body name="right_wrist_pitch" pos="0.136499 0 2.5e-05" quat="0.121037 0 0 0.992648">
               <inertial pos="0.103019 -1.4e-05 0.003185" quat="0.501585 0.503379 0.495119 0.499879" mass="0.147015" diaginertia="0.000468872 0.000434172 5.53196e-05" />
-              <joint name="right_j3_pitch" range="-1.85 1.35" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" />
+              <joint name="right_j3_pitch" range="-2.61799 2.61799" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" />
               <geom pos="-4.30211e-16 -4.48927e-18 -1.60462e-17" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_wrist_pitch_c1" />
               <geom pos="-8.32667e-16 3.99207e-18 -1.04083e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_wrist_pitch_c2" />
               <geom pos="-3.67761e-16 6.07153e-17 -1.66533e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_wrist_pitch_c3" />
               <geom quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_wrist_pitch_c4" />
               <body name="right_wrist_roll" pos="0.1571 0 -2.5e-05">
                 <inertial pos="0.037286 0.000166 -0.003603" quat="0.328404 0.626112 0.626967 0.32718" mass="0.119929" diaginertia="0.000104763 6.79657e-05 5.18991e-05" />
-                <joint name="right_j4_pitch" range="-2.20 2.20" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" />
+                <joint name="right_j4_pitch" range="-2.61799 2.61799" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" />
                 <geom type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_wrist_roll_cad_update_c1" />
                 <geom quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_wrist_roll_cad_update_c2" />
                 <geom pos="-2.35922e-16 -6.50521e-18 -3.05311e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_wrist_roll_cad_update_c3" />
@@ -288,7 +287,7 @@
                 <geom pos="4.33681e-17 3.81639e-17 -2.63678e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_wrist_roll_cad_update_c8" />
                 <body name="right_wrist_housing" pos="0.0504 0 0.003" quat="0.083749 0.70213 -0.083749 -0.70213">
                   <inertial pos="-0.002691 0.000501 -0.041087" quat="0.0630672 0.736331 -0.0666634 0.670369" mass="0.14092" diaginertia="9.8702e-05 9.46219e-05 5.62791e-05" />
-                  <joint name="right_j5_roll" range="-1.57 1.57" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" />
+                  <joint name="right_j5_roll" range="-2.61799 2.61799" actuatorfrcrange="-1.86 1.86" damping="0.341835" frictionloss="0.02" />
                   <geom pos="1.66533e-16 -9.19403e-17 4.02456e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_wrist_housing_cad_update_c1" />
                   <geom pos="-9.02056e-17 -7.45931e-17 2.63678e-16" quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_wrist_housing_cad_update_c2" />
                   <geom quat="1 0 0 0" type="mesh" rgba="0.62 0.64 0.68 1" mesh="right_wrist_housing_cad_update_c3" />
