@@ -479,8 +479,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_38_tidybot_presets_build_valid_tessellated_survey_assets() {
-        assert_eq!(BUILTIN_OBJECT_LIBRARY.len(), 38);
+    fn all_tidybot_presets_build_valid_tessellated_survey_assets() {
+        assert_eq!(BUILTIN_OBJECT_LIBRARY.len(), 40);
         for preset in BUILTIN_OBJECT_LIBRARY {
             let asset = build_survey_asset(preset);
             assert!(

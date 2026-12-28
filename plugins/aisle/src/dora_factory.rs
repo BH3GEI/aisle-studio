@@ -1109,6 +1109,131 @@ impl DoraFactoryPane {
         self.view.redraw(cx);
     }
 
+    fn localize_controls(&self, cx: &mut Cx, zh: bool) {
+        for (id, cn, en) in [
+            (
+                ids!(fleet_title) as &[LiveId],
+                "RSI 实验队列与历史记录",
+                "RSI queue and history",
+            ),
+            (
+                ids!(hdr_name),
+                "实验 / 策略 / 轮次",
+                "Experiment / strategy / round",
+            ),
+            (ids!(hdr_rate), "通过率", "Pass rate"),
+            (ids!(hdr_status), "状态", "Status"),
+            (ids!(hdr_act), "操作", "Actions"),
+            (ids!(bld_tpl_lbl), "模板", "Templates"),
+            (ids!(bld_tpl_0), "标准稳健 ±2cm", "Standard ±2 cm"),
+            (ids!(bld_tpl_1), "强泛化课程 ±4cm", "Curriculum ±4 cm"),
+            (ids!(bld_tpl_2), "深度推理 xhigh", "Reasoning · xhigh"),
+            (ids!(bld_save_draft), "保存草稿", "Save draft"),
+            (ids!(bld_save_tpl), "存为模板", "Save template"),
+            (ids!(bld_launch_btn), "✦ 启动 RSI 实验", "✦ Launch RSI"),
+            (
+                ids!(bld_c1_title),
+                "① 基本信息与任务范围",
+                "① Experiment and scope",
+            ),
+            (ids!(bld_name_lbl), "实验名称", "Name"),
+            (ids!(bld_sc_lbl), "添加场景", "Scenario"),
+            (ids!(bld_add_sc_btn), "+ 加入所选场景", "+ Add scenario"),
+            (ids!(bld_clear_sc_btn), "清空", "Clear"),
+            (ids!(bld_origin_lbl), "进化起点", "Start from"),
+            (ids!(bld_c2_title), "② 外环进化引擎", "② Evolution strategy"),
+            (ids!(bld_arch_lbl), "架构", "Architecture"),
+            (ids!(bld_agent_lbl), "代理", "Agent"),
+            (ids!(bld_effort_lbl), "推理", "Reasoning"),
+            (ids!(bld_perc_lbl), "视觉", "Vision"),
+            (ids!(bld_target_lbl), "载体", "Target"),
+            (ids!(bld_distill_lbl), "蒸馏", "Distill"),
+            (ids!(bld_rounds_lbl), "轮次", "Rounds"),
+            (ids!(bld_exp_r_lbl), "探索", "Explore"),
+            (
+                ids!(bld_c3_title),
+                "③ 验收门禁与扰动标准",
+                "③ Verification gate",
+            ),
+            (ids!(bld_trials_lbl), "局数", "Trials"),
+            (ids!(bld_ratio_lbl), "阈值%", "Pass %"),
+            (ids!(bld_eval_lbl), "独立验收官", "Evaluator"),
+            (
+                ids!(bld_hard_const),
+                "硬约束: 碰撞 = 0 · 倾角 < 5°",
+                "0 collisions · tilt < 5°",
+            ),
+            (
+                ids!(bld_c4_title),
+                "④ 并发算力与入库策略",
+                "④ Execution and storage",
+            ),
+            (ids!(bld_workers_lbl), "并发", "Workers"),
+            (ids!(bld_copy_cli_btn), "复制", "Copy"),
+            (ids!(det_clone_btn), "✎ 克隆修改", "✎ Clone"),
+            (ids!(det_open_sim_btn), "仿真管理 ↗", "Sim Manager ↗"),
+            (ids!(det_run_btn), "▶ 启动进化", "▶ Launch evolution"),
+            (ids!(det_stop_btn), "■ 停止", "■ Stop"),
+            (
+                ids!(det_pipe_title),
+                "进化流水线 & 轮次×扰动矩阵",
+                "Rounds and perturbations",
+            ),
+            (
+                ids!(det_matrix_hint),
+                "点击试验格看详情",
+                "Select a trial to inspect",
+            ),
+            (ids!(mh_r), "轮次", "Round"),
+            (ids!(mh_t1), "T1 标称", "T1 Base"),
+            (ids!(mh_t2), "T2 扰动", "T2 Test"),
+            (ids!(mh_t3), "T3 扰动", "T3 Test"),
+            (ids!(mh_t4), "T4 扰动", "T4 Test"),
+            (ids!(mh_t5), "T5 扰动", "T5 Test"),
+            (ids!(mh_pr), "通过率", "Pass %"),
+            (
+                ids!(det_diag_title),
+                "失败归因与单局诊断",
+                "Trial diagnosis",
+            ),
+            (ids!(det_tune_clone), "✎ 调参克隆", "✎ Clone and edit"),
+            (ids!(det_retest_btn), "▶ 复测技能", "▶ Retest skill"),
+            (ids!(det_pip_title), "3D 抽检小窗", "3D preview"),
+            (ids!(det_pip_open_sim), "仿真管理 ↗", "Sim Manager ↗"),
+        ] {
+            self.view
+                .widget(cx, id)
+                .set_text(cx, if zh { cn } else { en });
+        }
+        for (id, cn, en) in [
+            (
+                ids!(bld_arch) as &[LiveId],
+                &["L2 零编译组合 (DAG)", "L1 源码编译 (Rust)"][..],
+                &["L2 graph (DAG)", "L1 source (Rust)"][..],
+            ),
+            (
+                ids!(bld_perc),
+                &["Rust 视觉", "VLM 干跑", "VLM 实时"],
+                &["Rust vision", "VLM dry run", "VLM live"],
+            ),
+            (
+                ids!(bld_target),
+                &["Nexus 仿真", "实机 Mock", "真机"],
+                &["Nexus simulation", "Mock hardware", "Hardware"],
+            ),
+            (
+                ids!(bld_evaluator),
+                &["Octos 只读验收", "Codex 只读验收", "关闭验收官"],
+                &["Octos read-only", "Codex read-only", "Disabled"],
+            ),
+        ] {
+            let labels = if zh { cn } else { en };
+            self.view
+                .drop_down(cx, id)
+                .set_labels(cx, labels.iter().map(|s| s.to_string()).collect());
+        }
+    }
+
     fn sync_builder_inputs_from_spec(&mut self, cx: &mut Cx) {
         let Some(spec) = self.draft_spec.as_ref() else {
             return;
@@ -1468,6 +1593,7 @@ impl DoraFactoryPane {
         let lang_rev = i18n::language_revision();
         if self.lang_rev != lang_rev {
             self.lang_rev = lang_rev;
+            self.localize_controls(cx, zh);
             self.reload_snapshot();
         }
 
@@ -1800,7 +1926,7 @@ impl DoraFactoryPane {
                 )
             } else {
                 format!(
-                    "{} trials · {} failed",
+                    "Trials {} · Failed {}",
                     self.snapshot.total_executed_trials, self.snapshot.total_failed_trials
                 )
             },
@@ -1821,7 +1947,7 @@ impl DoraFactoryPane {
                 &if zh {
                     format!("占比 {cnt}/{} 次失败试验", self.snapshot.total_failed_trials)
                 } else {
-                    format!("{cnt}/{} failed trials", self.snapshot.total_failed_trials)
+                    format!("Failed trials {cnt}/{}", self.snapshot.total_failed_trials)
                 },
             );
         } else {
@@ -1981,7 +2107,7 @@ impl DoraFactoryPane {
             &if zh {
                 format!("共 {} 次失败", self.snapshot.total_failed_trials)
             } else {
-                format!("{} failed trials", self.snapshot.total_failed_trials)
+                format!("Failed trials {}", self.snapshot.total_failed_trials)
             },
         );
         let no_fails = self.snapshot.global_failures.is_empty();
@@ -2096,9 +2222,10 @@ impl DoraFactoryPane {
                 .map(|sid| {
                     if let Some(sc) = self.catalog.iter().find(|c| &c.id == sid) {
                         format!(
-                            "✓ {} ({} 物体)",
+                            "✓ {} ({} {})",
                             friendly_scenario_title(&sc.id, &sc.title, zh),
-                            sc.object_count
+                            sc.object_count,
+                            if zh { "物体" } else { "objects" }
                         )
                     } else {
                         format!("? {sid}")
@@ -2272,7 +2399,8 @@ impl DoraFactoryPane {
             )
         } else {
             format!(
-                "每轮固定 ±{:.1}cm / ±{:.1}°",
+                "{} ±{:.1} cm / ±{:.1}°",
+                if zh { "每轮固定" } else { "Fixed" },
                 spec.perturb_xy_m * 100.0,
                 spec.perturb_yaw_deg
             )
@@ -2301,7 +2429,7 @@ impl DoraFactoryPane {
             )
         } else {
             format!(
-                "Max trials: {} scenarios × {} rounds × {} trials = {}\nEst. with early-stop: {}–{} · Freeze ≥{}/{} ({:.0}%)\nWorkers: up to {} · {}/4 slots idle (:8766–:8769)\nHarness: Evaluator={} · ARP={} · Substep={} · StudentGen={}\nJudge: {}/{} ready · Perturb: {}",
+                "Scenarios {} × Rounds {} × Trials {} = {}\nEst. with early-stop: {}–{} · Freeze ≥{}/{} ({:.0}%)\nWorkers: up to {} · {}/4 slots idle (:8766–:8769)\nHarness: Evaluator={} · ARP={} · Substep={} · StudentGen={}\nJudge: {}/{} ready · Perturb: {}",
                 val.scenario_count,
                 spec.max_rounds,
                 spec.gate_trials,
@@ -2416,15 +2544,18 @@ impl DoraFactoryPane {
         self.view.label(cx, ids!(det_meta)).set_text(
             cx,
             &format!(
-                "{} · {} ({}) · Gate {} 局/{:.0}% · ±{:.1}cm / ±{:.1}° · {} 轮{}{}{}",
+                "{} · {} ({}) · {} {} {}/{:.0}% · ±{:.1} cm / ±{:.1}° · {} {}{}{}{}",
                 exp.spec.architecture.to_ascii_uppercase(),
                 exp.spec.outer_agent,
                 exp.spec.reasoning_effort,
+                if zh { "门禁" } else { "Gate" },
                 exp.spec.gate_trials,
+                if zh { "局" } else { "trials" },
                 exp.spec.gate_ratio * 100.0,
                 exp.spec.perturb_xy_m * 100.0,
                 exp.spec.perturb_yaw_deg,
                 exp.rounds.len(),
+                if zh { "轮" } else { "rounds" },
                 eval_badge_inline,
                 arp_badge_inline,
                 student_badge_inline,
@@ -2688,34 +2819,56 @@ impl DoraFactoryPane {
             let dt = if cell.passed { 1.0 } else { 3.0 };
             script_apply_eval!(cx, db, { draw_text +: { light: #(light) tone: #(dt) } });
             let mut body = format!(
-                "扰动条件：{} · 步数 {} ({:.1}s) · 耗时 {:.1}s\n碰撞：{} · 峰值倾角：{:.2}° · 退出码：{}\n",
+                "{} · {} {} ({:.1}s) · {} {:.1}s\n{} {} · {} {:.2}° · {} {}\n",
                 cell.perturb_label,
+                if zh { "步数" } else { "Steps" },
                 cell.ticks,
                 cell.sim_time_s,
+                if zh { "耗时" } else { "Wall time" },
                 cell.wall_time_s,
+                if zh { "碰撞" } else { "Contacts" },
                 cell.contacts_count,
+                if zh { "峰值倾角" } else { "Peak tilt" },
                 cell.peak_tilt_deg,
+                if zh { "退出码" } else { "Exit code" },
                 cell.dora_rc
             );
             if let Some(cat) = cell.failure_category {
-                body.push_str(&format!("\n失败归因：{}\n", cat.label(zh)));
+                body.push_str(&format!(
+                    "\n{} · {}\n",
+                    if zh { "失败归因" } else { "Cause" },
+                    cat.label(zh)
+                ));
             }
             if !cell.failed_checks.is_empty() {
-                body.push_str("\n未通过项：\n");
+                body.push_str(if zh {
+                    "\n未通过项：\n"
+                } else {
+                    "\nFailed checks\n"
+                });
                 for fc in &cell.failed_checks {
                     body.push_str(&format!("  ✕ {fc}\n"));
                 }
             } else if cell.passed {
-                body.push_str("\n✓ 该局全部裁判条件通过。\n");
+                body.push_str(if zh {
+                    "\n✓ 该局全部裁判条件通过。\n"
+                } else {
+                    "\n✓ All checks passed.\n"
+                });
             }
             if !cell.log_tail.is_empty() {
-                let short_tail: String = cell.log_tail.lines().take(6).collect::<Vec<_>>().join("\n");
-                body.push_str(&format!("\n关键日志摘录：\n{short_tail}"));
+                let short_tail: String =
+                    cell.log_tail.lines().take(6).collect::<Vec<_>>().join("\n");
+                body.push_str(&format!(
+                    "\n{}\n{short_tail}",
+                    if zh { "日志摘录" } else { "Log excerpt" }
+                ));
             }
             if let Some(ev) = r.evaluator.as_ref().or(exp.latest_evaluator.as_ref()) {
                 let sc = ev.score.map(|n| format!(" ({n}/100)")).unwrap_or_default();
                 body.push_str(&format!(
-                    "\n\n独立验收官 [{}]: {}{sc}\n{}",
+                    "\n\n{} [{}] · {}{sc}\n{}",
+                    if zh { "独立验收官" } else { "Evaluator" },
                     ev.evaluator_agent,
                     ev.verdict,
                     ev.critique.chars().take(360).collect::<String>()
@@ -2724,8 +2877,11 @@ impl DoraFactoryPane {
             self.view.label(cx, ids!(det_diag_body)).set_text(cx, &body);
         } else {
             let diag_badge = format!(
-                "{} 局 / {} 失败",
-                exp.total_executed_trials, exp.total_failed_trials
+                "{} {} / {} {}",
+                exp.total_executed_trials,
+                if zh { "局" } else { "trials" },
+                exp.total_failed_trials,
+                if zh { "失败" } else { "failed" }
             );
             self.view
                 .label(cx, ids!(det_diag_badge))
@@ -2733,23 +2889,33 @@ impl DoraFactoryPane {
             let mut body = String::new();
             if let Some(top) = exp.top_failure {
                 body.push_str(&format!(
-                    "首要失败瓶颈：{}\n",
+                    "{} · {}\n",
+                    if zh {
+                        "首要失败瓶颈"
+                    } else {
+                        "Main failure"
+                    },
                     top.label(zh)
                 ));
-                let advice = match top {
-                    FailureCategory::PathBlocked => {
+                let advice = match (top,zh) {
+                    (FailureCategory::PathBlocked,false) => "Clone the experiment and try a curriculum or higher reasoning effort to plan around obstacles.",
+                    (FailureCategory::GraspOrManip,false) => "Reduce the perturbation or allow another round to refine the grasp and placement.",
+                    (FailureCategory::SafetyCollisionOrTilt,false) => "Review the obstacles and allow more clearance.",
+                    (FailureCategory::TimeoutOrRuntime,false) => "Check the simulator port, timeout and run log.",
+                    (FailureCategory::OtherCheck,false) => "Select a failed trial to see its checks and log.",
+                    (FailureCategory::PathBlocked,true) => {
                         "调优建议：在「实验定义」克隆此实验，提高推理深度至 High/XHigh 或开启课程式渐进扰动，引导 L2 编排优先推开阻挡物再放置目标。"
                     }
-                    FailureCategory::GraspOrManip => {
+                    (FailureCategory::GraspOrManip,true) => {
                         "调优建议：降低单步扰动幅度或增加最大进化轮次（4→5），让外环 Agent 校准抓取接近姿态与放桌偏移。"
                     }
-                    FailureCategory::SafetyCollisionOrTilt => {
+                    (FailureCategory::SafetyCollisionOrTilt,true) => {
                         "调优建议：检查场景障碍列表是否遗漏未动地面物体，适当提高推理深度让路径留出更大安全净空。"
                     }
-                    FailureCategory::TimeoutOrRuntime => {
+                    (FailureCategory::TimeoutOrRuntime,true) => {
                         "调优建议：检查物理引擎端口状态与场景超时预算，并查看运行日志排查超时步骤。"
                     }
-                    FailureCategory::OtherCheck => {
+                    (FailureCategory::OtherCheck,true) => {
                         "调优建议：点击左侧矩阵中任意红色失败格，查看具体未通过的裁判谓词与日志。"
                     }
                 };
@@ -2758,14 +2924,23 @@ impl DoraFactoryPane {
                 exp.status,
                 RsiExperimentStatus::Frozen | RsiExperimentStatus::Passed
             ) {
-                body.push_str("✓ 本实验已达到门禁要求，所有策略产物均已校验通过。可点击「✎ 调整策略并克隆」提高扰动强度做泛化压测。\n");
+                body.push_str(if zh {
+                    "✓ 已通过。可克隆实验并增加扰动强度。\n"
+                } else {
+                    "✓ Passed. Clone this experiment to try stronger perturbations.\n"
+                });
             } else {
-                body.push_str("点击左侧矩阵任意试验格可查看该局的详细扰动参数、失败裁判项与日志，或在下方展开 3D 抽检小窗。\n");
+                body.push_str(if zh {"点击试验格查看扰动、失败项与日志，或展开 3D 预览。\n"} else {"Select a trial to see its perturbation, failed checks and logs, or expand the 3D preview.\n"});
             }
             if let Some(ev) = &exp.latest_evaluator {
                 let sc = ev.score.map(|n| format!(" ({n}/100)")).unwrap_or_default();
                 body.push_str(&format!(
-                    "\n独立只读验收官 [{}]: {}{sc}\n{}\n",
+                    "\n{} [{}] · {}{sc}\n{}\n",
+                    if zh {
+                        "独立只读验收官"
+                    } else {
+                        "Evaluator"
+                    },
                     ev.evaluator_agent,
                     ev.verdict,
                     ev.critique.chars().take(360).collect::<String>()
@@ -2773,16 +2948,30 @@ impl DoraFactoryPane {
             }
             if let Some(sg) = &exp.student_generalization {
                 body.push_str(&format!(
-                    "\nStudent 泛化门禁 [{}]: {}/{} ({:.0}%) · {}\n",
+                    "\n{} [{}] · {}/{} ({:.0}%) · {}\n",
+                    if zh {
+                        "学生泛化门禁"
+                    } else {
+                        "Student gate"
+                    },
                     sg.student_runtime,
                     sg.passed_variants,
                     sg.total_variants,
                     sg.pass_rate * 100.0,
-                    if sg.offline_ready { "✓ 脱网就绪" } else { "⚠ 仍需优化" }
+                    match (sg.offline_ready, zh) {
+                        (true, true) => "✓ 脱网就绪",
+                        (true, false) => "✓ Offline ready",
+                        (false, true) => "⚠ 仍需优化",
+                        (false, false) => "⚠ Needs work",
+                    }
                 ));
             }
             if !exp.plan_diff_lines.is_empty() {
-                body.push_str("\n最近编排变更：\n");
+                body.push_str(if zh {
+                    "\n最近编排变更：\n"
+                } else {
+                    "\nLatest plan changes\n"
+                });
                 for l in exp.plan_diff_lines.iter().take(4) {
                     body.push_str(&format!("  {l}\n"));
                 }
@@ -2791,9 +2980,15 @@ impl DoraFactoryPane {
         }
 
         // Collapsible Compact 3D Spot-Check Window (strictly secondary!)
-        self.view
-            .button(cx, ids!(det_pip_toggle))
-            .set_text(cx, if self.pip_open { "收起 ▴" } else { "展开 ▾" });
+        self.view.button(cx, ids!(det_pip_toggle)).set_text(
+            cx,
+            match (self.pip_open, zh) {
+                (true, true) => "收起 ▴",
+                (true, false) => "Hide ▴",
+                (false, true) => "展开 ▾",
+                (false, false) => "Show ▾",
+            },
+        );
         self.view
             .widget(cx, ids!(det_pip_body))
             .set_visible(cx, self.pip_open);
@@ -2841,7 +3036,8 @@ impl DoraFactoryPane {
                     self.replay_cursor
                         .advance(Instant::now(), (1000 / fps as u64).max(16));
                     let caption = format!(
-                        "帧 {}/{} · {} fps",
+                        "{} {}/{} · {} fps",
+                        if zh { "帧" } else { "Frame" },
                         self.replay_cursor.index + 1,
                         rv.frame_count(),
                         fps
@@ -2916,51 +3112,61 @@ impl DoraFactoryPane {
         let norm_arena = arena_url
             .map(|u| u.trim().trim_end_matches('/').to_owned())
             .filter(|u| !u.is_empty());
-        let mut matched_factory_pids: Vec<u32> = Vec::new();
-        let mut orphan_dora_pids: Vec<u32> = Vec::new();
+        let workspace = self.aisle_root().join("dora_skill_factory");
+        let workspace_str = workspace.to_string_lossy().into_owned();
+        // Only explicit external-job controls reach this path. Other workspaces
+        // and unrelated processes on a shared simulation host are out of scope.
+        let mut matched = false;
         if let Ok(out) = std::process::Command::new("ps")
-            .args(["-axo", "pid=,ppid=,command="])
+            .args(["-axo", "pid=,command="])
             .output()
         {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let mut parts = line.trim().splitn(3, char::is_whitespace);
-                let Some(pid) = parts.next().and_then(|s| s.trim().parse::<u32>().ok()) else {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let Some((pid, cmd)) = line.trim().split_once(char::is_whitespace) else {
                     continue;
                 };
-                let Some(ppid) = parts.next().and_then(|s| s.trim().parse::<u32>().ok()) else {
+                let Ok(pid) = pid.parse::<u32>() else {
                     continue;
                 };
-                let cmd = parts.next().unwrap_or("").trim();
-                if cmd.contains("dora_skill_factory") {
-                    let ok_exp = exp_id.is_none_or(|e| cmd.contains(e));
-                    let ok_sc = scenario_id.is_none_or(|s| cmd.contains(s));
-                    let ok_arena = norm_arena.as_deref().is_none_or(|a| cmd.contains(a));
-                    if ok_exp && ok_sc && ok_arena {
-                        matched_factory_pids.push(pid);
-                    }
-                } else if ppid == 1
-                    && (cmd.contains("nano_dora_node")
-                        || (cmd.contains("/dora ") && cmd.contains("dataflow")))
+                let tokens: Vec<&str> = cmd.split_whitespace().collect();
+                let Some(exe) = tokens.first() else {
+                    continue;
+                };
+                if std::path::Path::new(exe)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    != Some("dora_skill_factory")
                 {
-                    orphan_dora_pids.push(pid);
+                    continue;
                 }
-            }
-        }
-        for pid in &matched_factory_pids {
-            crate::rsi_worker_pool::kill_process_tree(*pid);
-        }
-        if matched_factory_pids.is_empty() && exp_id.is_none() && scenario_id.is_none() {
-            for pid in &orphan_dora_pids {
-                crate::rsi_worker_pool::kill_process_tree(*pid);
+                let flag_val = |flag: &str| -> Option<&str> {
+                    tokens
+                        .windows(2)
+                        .find(|w| w[0] == flag)
+                        .map(|w| w[1])
+                };
+                let ws_ok = flag_val("--workspace-dir")
+                    .is_some_and(|w| w.trim_end_matches('/') == workspace_str.trim_end_matches('/'));
+                let arena_ok = norm_arena.as_ref().is_none_or(|url| {
+                    flag_val("--arena")
+                        .is_some_and(|a| a.trim_end_matches('/') == url.as_str())
+                });
+                if !ws_ok
+                    || !arena_ok
+                    || exp_id.is_some_and(|e| !tokens.iter().any(|&v| v == e))
+                    || scenario_id.is_some_and(|s| !tokens.iter().any(|&v| v == s))
+                {
+                    continue;
+                }
+                crate::rsi_worker_pool::kill_process_tree(pid);
+                matched = true;
             }
         }
         if let Some(url) = norm_arena.as_deref() {
             crate::rsi_worker_pool::send_arena_stop(url);
-        } else if exp_id.is_none() && scenario_id.is_none() {
-            for port in crate::rsi_worker_pool::WORKER_PORTS {
-                crate::rsi_worker_pool::send_arena_stop(&format!("http://127.0.0.1:{port}"));
-            }
+        }
+        if !matched {
+            return;
         }
 
         // Mark matching live `*_rsi_status.json` files as stopped so UI immediately clears `● 进化中`.
@@ -3524,6 +3730,12 @@ impl DoraFactoryPane {
                     MetalReplayAction::Scrubber(ReplayScrubberAction::StepForward) => {
                         self.replay_cursor.step_forward();
                     }
+                    MetalReplayAction::Scrubber(ReplayScrubberAction::CycleSpeed) => {
+                        self.replay_cursor.cycle_speed(Instant::now());
+                    }
+                    MetalReplayAction::Scrubber(ReplayScrubberAction::ToggleLoop) => {
+                        self.replay_cursor.toggle_loop();
+                    }
                     _ => {}
                 }
             }
@@ -3566,6 +3778,16 @@ impl DoraFactoryPaneRef {
     pub fn active_worker_count(&self) -> usize {
         self.borrow()
             .map_or(0, |i| i.worker_pool.active_count())
+    }
+
+    pub fn running_arena_url(&self) -> Option<String> {
+        self.borrow().and_then(|i| {
+            i.worker_pool
+                .slots
+                .iter()
+                .find(|s| s.is_busy())
+                .map(|s| s.arena_url.clone())
+        })
     }
 
     pub fn running_scenario_id(&self) -> Option<String> {
@@ -3638,20 +3860,19 @@ impl DoraFactoryPaneRef {
     pub fn stop_active_job(&self) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.worker_pool.stop_all();
-            inner.stop_external_workers(None, None, None);
             inner.reload_snapshot();
         }
     }
 
     pub fn stop_active_or_external(&self, arena_url: &str) {
         if let Some(mut inner) = self.borrow_mut() {
-            let trimmed = arena_url.trim();
-            inner.worker_pool.stop_all();
-            inner.stop_external_workers(
-                None,
-                None,
-                (!trimmed.is_empty()).then_some(trimmed),
-            );
+            if inner.worker_pool.slots.iter().any(|s| s.is_busy())
+                || !inner.worker_pool.queue.is_empty()
+            {
+                inner.worker_pool.stop_all();
+            } else if !arena_url.trim().is_empty() {
+                inner.stop_external_workers(None, None, Some(arena_url));
+            }
             inner.reload_snapshot();
         }
     }

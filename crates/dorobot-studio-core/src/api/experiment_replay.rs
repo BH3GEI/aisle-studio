@@ -34,6 +34,28 @@ impl Entry {
     pub fn id(&self) -> &str {
         self.row["run_id"].as_str().unwrap_or("")
     }
+    /// Native batches each use rep-0001, rep-0002, etc. A row ID alone is
+    /// insufficient to restore the selected trial or resolve its parent.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.batch.display(), self.id())
+    }
+
+    pub fn parent<'a>(&self, entries: &'a [Self]) -> Option<&'a Self> {
+        let run = self.row["parent_run_id"].as_str()?;
+        let mut possible = entries.iter().filter(|p| {
+            p.id() == run
+                && self.row["parent_batch_id"].as_str().is_none_or(|b| {
+                    p.row["batch_id"].as_str() == Some(b)
+                        || p.batch.file_name().and_then(|v| v.to_str()) == Some(b)
+                })
+                && self.row["parent_result_sha256"]
+                    .as_str()
+                    .is_none_or(|sha| p.row["outcome"]["result_sha256"].as_str() == Some(sha))
+        });
+        let found = possible.next()?;
+        possible.next().is_none().then_some(found)
+    }
+
     /// The trial's folder: `trials/<run id>` in a worker batch, `<run id>` beside `batch.json`
     /// in a batch simulated by the native engine.
     pub fn trial(&self) -> PathBuf {
@@ -110,14 +132,48 @@ pub fn catalog(root: &Path) -> Result<Vec<Entry>> {
             .as_array()
             .context("Missing trial index")?
         {
+            let title = match row["retry_of"].as_str() {
+                Some(id) => format!("{name} · {} · Retry of {id}", row["repetition"]),
+                None => format!("{name} · {}", row["repetition"]),
+            };
             let mut e = Entry {
                 batch: batch.clone(),
                 batch_name: name.into(),
                 scene_name: task["scene"]["name"].as_str().unwrap_or("").into(),
                 instruction: task["instruction"].as_str().unwrap_or("").into(),
                 row: row.clone(),
-                notes: json!({"name":format!("{} · {}",name,row["repetition"]),"notes":"","tags":[],"fields":{},"revision":0}),
+                notes: json!({"name":title,"notes":"","tags":[],"fields":{},"revision":0}),
             };
+            // Older native archives only carried lineage on the batch.
+            // Never overwrite a row-level retry's lineage with the batch grandparent's hash.
+            let has_row_parent =
+                e.row["retry_of"].is_string() || e.row["parent_run_id"].is_string();
+            for (key, value) in [
+                ("batch_id", &job["batch_id"]),
+                ("created", &job["created"]),
+            ] {
+                if e.row[key].is_null() && !value.is_null() {
+                    e.row[key] = value.clone();
+                }
+            }
+            if !has_row_parent {
+                for (key, value) in [
+                    ("parent_batch_id", &job["parent"]["batch_id"]),
+                    ("parent_run_id", &job["parent"]["run_id"]),
+                    (
+                        "parent_result_sha256",
+                        &job["parent"]["measured_result_sha256"],
+                    ),
+                ] {
+                    if e.row[key].is_null() && !value.is_null() {
+                        e.row[key] = value.clone();
+                    }
+                }
+            }
+            if e.row["scene"].is_null() && task["scene"]["revision"].is_u64() {
+                e.row["scene"] =
+                    json!({"id":task["scene"]["id"],"revision":task["scene"]["revision"]});
+            }
             if let Some(p) = e.revisions()?.last() {
                 e.notes = read(p)?;
             }
@@ -379,16 +435,40 @@ mod tests {
                 rec["video_steps"],
                 "{id} tick index"
             );
+            assert!(!clip.steps.is_empty(), "{id} recorded no frames");
+            // Compare the exact frames Studio decodes to the captured poses.
+            // A rendered legacy recording still has to pass the pixel checks.
+            let gpu = clip.gpu_frames_path.as_deref().map(|path| {
+                let (frames, fps) = dorobot_nexus_native::load_gpu_replay_frames(path).unwrap();
+                let doc: dorobot_nexus_native::GpuReplayDocument =
+                    serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(frames.len(), clip.camera_frames, "{id}");
+                assert_eq!(rec["fps"], fps, "{id}");
+                (frames, doc.frames)
+            });
+            let images = dir.join("camera").is_dir();
+            assert!(images || gpu.is_some(), "{id} missing recording");
             for (i, &tick) in clip.steps.clone().iter().enumerate() {
-                let scrubbed = clip.rgb(i, "operator").unwrap();
-                let expected = image::open(dir.join(format!("camera/{i:06}.png")))
-                    .unwrap()
-                    .into_rgb8();
-                assert_eq!(scrubbed.dimensions(), (640, 400), "{id} frame {i}");
-                assert!(
-                    scrubbed.as_raw() == expected.as_raw(),
-                    "{id} returned a different image at frame {i}"
-                );
+                if let Some((frames, raw)) = &gpu {
+                    let frame = &frames[i];
+                    assert_eq!(frame.step as u64, tick, "{id} at frame {i}");
+                    assert_eq!(frame.base_pos, raw[i].base_pos);
+                    assert_eq!(frame.base_quat, raw[i].base_quat);
+                    assert_eq!(frame.link_poses, raw[i].link_poses);
+                    assert_eq!(frame.dynamic_poses, raw[i].dynamic_poses);
+                    assert!(!frame.link_poses.is_empty(), "{id} at frame {i}");
+                }
+                if images {
+                    let scrubbed = clip.rgb(i, "operator").unwrap();
+                    let expected = image::open(dir.join(format!("camera/{i:06}.png")))
+                        .unwrap()
+                        .into_rgb8();
+                    assert_eq!(scrubbed.dimensions(), (640, 400), "{id} frame {i}");
+                    assert!(
+                        scrubbed.as_raw() == expected.as_raw(),
+                        "{id} returned a different image at frame {i}"
+                    );
+                }
                 clip.trace_at(tick).unwrap();
             }
             println!("{id}: {} frames decoded", clip.steps.len());

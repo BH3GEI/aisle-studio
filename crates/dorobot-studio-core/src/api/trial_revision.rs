@@ -1,6 +1,7 @@
 //! Pure-Rust trial annotation, derived variant authoring, and rerun batch builder replacing
 //! `tools/aisle_workbench/trial_revision.py` and `experiment_job.py` in Evidence.
 
+use super::native_batch;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -41,9 +42,34 @@ fn unique_id() -> String {
     format!("{nanos:x}-{rnd:08x}")
 }
 
+fn safe_id(id: &str) -> bool {
+    !id.is_empty() && !matches!(id, "." | "..") && !id.contains(['/', '\\'])
+}
+
+fn task_source(batch: &Path, controller: &Path) -> io::Result<Option<PathBuf>> {
+    let root = batch.parent().and_then(Path::parent).unwrap_or(batch);
+    native_batch::bound_task_source(root, controller).map_err(io::Error::other)
+}
+
+fn check_hash(expected: &Value, actual: &str) -> io::Result<()> {
+    if expected
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && s != actual)
+    {
+        return Err(io::Error::other("The selected trial inputs have changed"));
+    }
+    Ok(())
+}
+
 fn locate_source_trial(batch_dir: &Path, run_id: &str) -> io::Result<(Value, Value, PathBuf)> {
-    let job = read_json(&batch_dir.join("batch.json"))?;
-    let row = job["repetitions"]
+    if !safe_id(run_id) {
+        return Err(io::Error::other("Invalid trial id"));
+    }
+    let mut job = read_json(&batch_dir.join("batch.json"))?;
+    if !job["batch_id"].is_string() {
+        job["batch_id"] = json!(batch_dir.file_name().and_then(|n| n.to_str()));
+    }
+    let mut row = job["repetitions"]
         .as_array()
         .and_then(|arr| arr.iter().find(|r| r["run_id"].as_str() == Some(run_id)))
         .cloned()
@@ -52,13 +78,41 @@ fn locate_source_trial(batch_dir: &Path, run_id: &str) -> io::Result<(Value, Val
     if !matches!(status, "completed" | "failed" | "stopped" | "succeeded" | "passed") {
         return Err(io::Error::other("Select a finished trial"));
     }
-    let trial_dir = row["trial_dir"]
-        .as_str()
-        .map(|rel| {
-            let p = PathBuf::from(rel);
-            if p.is_absolute() { p } else { batch_dir.join(p) }
-        })
-        .unwrap_or_else(|| batch_dir.join("trials").join(run_id));
+    let trial_dir = if row["trial_dir"].is_string() {
+        crate::api::native_batch::trial_dir(batch_dir, &row).map_err(io::Error::other)?
+    } else {
+        let native = batch_dir.join(run_id);
+        let chosen = if native.is_dir() {
+            native
+        } else {
+            batch_dir.join("trials").join(run_id)
+        };
+        if chosen.is_symlink() || batch_dir.join("trials").is_symlink() {
+            return Err(io::Error::other("Trial directory must be inside the batch"));
+        }
+        chosen
+    };
+    for k in ["controller_sha256", "task_sha256"] {
+        if row[k].is_null() {
+            row[k] = job[k].clone();
+        }
+    }
+    for (name, key) in [
+        ("sampled-layout.json", "sample_sha256"),
+        ("result.json", "result_sha256"),
+    ] {
+        let file = trial_dir.join(name);
+        if file.is_file() {
+            let sha = dorobot_nexus_native::sha256_file(&file)?;
+            let field = if name == "result.json" {
+                &mut row["outcome"][key]
+            } else {
+                &mut row[key]
+            };
+            check_hash(field, &sha)?;
+            *field = json!(sha);
+        }
+    }
     Ok((job, row, trial_dir))
 }
 
@@ -124,6 +178,23 @@ pub fn save_variant(batch_dir: &Path, run_id: &str, data: &Value) -> io::Result<
     }
 
     let mut cfg = job["configuration"].clone();
+    // Derived batches start fresh at repetition 1; never inherit stale per-repetition
+    // overrides from parent rows, and always preserve the source row's effective recording flags.
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.remove("overrides");
+    }
+    if row["recording"].is_object() {
+        cfg["recording"] = row["recording"].clone();
+    }
+    if data["seeds"]
+        .as_array()
+        .is_some_and(|a| a.len() > 10000 || a.iter().any(|s| !s.is_u64()))
+        || (!data["seeds"].is_null() && !data["seeds"].is_array())
+        || (!data["pose_edits"].is_null() && !data["pose_edits"].is_object())
+        || (!data["parameters"].is_null() && !data["parameters"].is_array())
+    {
+        return Err(io::Error::other("Invalid seeds, pose edits or parameters"));
+    }
     cfg["name"] = json!(name);
     cfg["seed_mode"] = json!("explicit");
     let seed = data["seed"]
@@ -140,7 +211,17 @@ pub fn save_variant(batch_dir: &Path, run_id: &str, data: &Value) -> io::Result<
     if let Some(edits) = data["pose_edits"].as_object() {
         let mut pe = cfg["pose_edits"].as_object().cloned().unwrap_or_default();
         for (k, v) in edits {
-            pe.insert(k.clone(), v.clone());
+            let axes = v
+                .as_object()
+                .filter(|m| !m.is_empty())
+                .ok_or_else(|| io::Error::other("Missing pose coordinates"))?;
+            let prev = pe.entry(k.clone()).or_insert_with(|| json!({}));
+            if !prev.is_object() {
+                *prev = json!({});
+            }
+            for (axis, value) in axes {
+                prev[axis] = value.clone();
+            }
         }
         cfg["pose_edits"] = Value::Object(pe);
     }
@@ -154,22 +235,46 @@ pub fn save_variant(batch_dir: &Path, run_id: &str, data: &Value) -> io::Result<
         }
         cfg["recording"] = Value::Object(r);
     }
+    if let Some(rec) = cfg["recording"].as_object().cloned() {
+        if let Some(v) = rec.get("robot_trace").and_then(Value::as_bool) {
+            cfg["record_robot_trace"] = json!(v);
+        }
+        if let Some(v) = rec.get("agent_history").and_then(Value::as_bool) {
+            cfg["record_agent_history"] = json!(v);
+        }
+    }
     if let Some(rc) = data["record_cameras"].as_bool() {
         cfg["record_cameras"] = json!(rc);
     }
 
-    let inputs = batch_dir.join("controller");
+    let original = native_batch::controller_file(batch_dir);
     let ctrl_path = data["prepared_controller"]
         .as_str()
         .map(PathBuf::from)
-        .unwrap_or_else(|| inputs.join("controller.json"));
+        .unwrap_or_else(|| original.clone());
     let ctrl_sha = dorobot_nexus_native::sha256_file(&ctrl_path)?;
-    let task_path = ctrl_path.with_file_name("bound-task.json");
-    let task_sha = if task_path.is_file() {
-        dorobot_nexus_native::sha256_file(&task_path)?
-    } else {
-        row["task_sha256"].as_str().unwrap_or("").to_owned()
-    };
+    check_hash(&data["prepared_sha256"], &ctrl_sha)?;
+    let task_path = task_source(batch_dir, &ctrl_path)?;
+    let task_sha = task_path
+        .as_deref()
+        .map(dorobot_nexus_native::sha256_file)
+        .transpose()?
+        .unwrap_or_default();
+    if ctrl_path == original {
+        check_hash(&row["controller_sha256"], &ctrl_sha)?;
+        check_hash(&row["task_sha256"], &task_sha)?;
+    } else if row["task_sha256"].as_str().is_some_and(|s| !s.is_empty()) && task_path.is_none() {
+        return Err(io::Error::other(
+            "The replacement controller is missing a scene binding",
+        ));
+    }
+    cfg["controller_sha256"] = json!(ctrl_sha);
+    cfg["task_sha256"] = json!(task_sha);
+    let task = task_path.as_deref().map(read_json).transpose()?;
+    for seed in &seeds {
+        dorobot_nexus_native::sample_trial_layout(task.as_ref(), &cfg, *seed)
+            .map_err(io::Error::other)?;
+    }
 
     let vid = unique_id();
     let parent = json!({
@@ -194,12 +299,12 @@ pub fn save_variant(batch_dir: &Path, run_id: &str, data: &Value) -> io::Result<
 
     let vdir = batch_dir.join("variants").join(run_id);
     fs::create_dir_all(&vdir)?;
-    if ctrl_path != inputs.join("controller.json") {
+    if ctrl_path != original {
         let frozen = vdir.join(&vid);
         fs::create_dir_all(&frozen)?;
         fs::copy(&ctrl_path, frozen.join("controller.json"))?;
-        if task_path.is_file() {
-            fs::copy(&task_path, frozen.join("bound-task.json"))?;
+        if let Some(path) = task_path {
+            fs::copy(path, frozen.join("bound-task.json"))?;
         }
     }
     write_atomic(&vdir.join(format!("{vid}.json")), &variant)?;
@@ -215,12 +320,33 @@ pub fn create_derived_batch(
 ) -> io::Result<(PathBuf, PathBuf, Option<PathBuf>, Vec<(String, u64)>)> {
     let (job, row, _) = locate_source_trial(batch_dir, run_id)?;
     let mut cfg = job["configuration"].clone();
-    let mut ctrl_src = batch_dir.join("controller/controller.json");
-    let mut task_src = batch_dir.join("controller/bound-task.json");
+    let mut ctrl_src = native_batch::controller_file(batch_dir);
+    let mut expected_ctrl = row["controller_sha256"].clone();
+    let mut expected_task = row["task_sha256"].clone();
 
     if let Some(vid) = variant_id {
-        let vdoc = read_json(&batch_dir.join("variants").join(run_id).join(format!("{vid}.json")))?;
+        if !safe_id(vid) {
+            return Err(io::Error::other("Invalid variant id"));
+        }
+        let vdoc = read_json(
+            &batch_dir
+                .join("variants")
+                .join(run_id)
+                .join(format!("{vid}.json")),
+        )?;
+        if vdoc["parent"]["run_id"] != run_id || vdoc["parent"]["batch_id"] != job["batch_id"] {
+            return Err(io::Error::other("Variant does not belong to this trial"));
+        }
+        for key in ["sample_sha256", "controller_sha256", "task_sha256"] {
+            check_hash(&vdoc["parent"][key], row[key].as_str().unwrap_or(""))?;
+        }
+        check_hash(
+            &vdoc["parent"]["measured_result_sha256"],
+            row["outcome"]["result_sha256"].as_str().unwrap_or(""),
+        )?;
         cfg = vdoc["configuration"].clone();
+        expected_ctrl = vdoc["controller_sha256"].clone();
+        expected_task = vdoc["task_sha256"].clone();
         let alt_ctrl = batch_dir
             .join("variants")
             .join(run_id)
@@ -228,19 +354,49 @@ pub fn create_derived_batch(
             .join("controller.json");
         if alt_ctrl.is_file() {
             ctrl_src = alt_ctrl;
-            let alt_task = ctrl_src.with_file_name("bound-task.json");
-            if alt_task.is_file() {
-                task_src = alt_task;
-            }
         }
     } else {
-        let base_name = cfg["name"].as_str().unwrap_or("Derived");
+        let base_name = cfg["name"].as_str().unwrap_or("Derived").to_owned();
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.remove("overrides");
+        }
         cfg["name"] = json!(format!("{base_name} · original rerun"));
         cfg["seeds"] = json!([row["seed"].as_u64().unwrap_or(0)]);
         cfg["repeat_count"] = json!(1);
+        cfg["seed_mode"] = json!("explicit");
+        if row["recording"].is_object() {
+            cfg["recording"] = row["recording"].clone();
+            if let Some(v) = row["recording"]["robot_trace"].as_bool() {
+                cfg["record_robot_trace"] = json!(v);
+            }
+            if let Some(v) = row["recording"]["agent_history"].as_bool() {
+                cfg["record_agent_history"] = json!(v);
+            }
+        }
     }
 
+    check_hash(
+        &expected_ctrl,
+        &dorobot_nexus_native::sha256_file(&ctrl_src)?,
+    )?;
+    let task_src = task_source(batch_dir, &ctrl_src)?;
+    let task_sha = task_src
+        .as_deref()
+        .map(dorobot_nexus_native::sha256_file)
+        .transpose()?
+        .unwrap_or_default();
+    check_hash(&expected_task, &task_sha)?;
+    let ctrl = read_json(&ctrl_src)?;
+    let seeds = native_batch::seeds(&cfg).map_err(io::Error::other)?;
+    let task = task_src.as_deref().map(read_json).transpose()?;
+    let layouts = seeds
+        .iter()
+        .map(|&s| dorobot_nexus_native::sample_trial_layout(task.as_ref(), &cfg, s))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(io::Error::other)?;
+
     let batches_root = batch_dir.parent().unwrap_or(batch_dir);
+    let created = native_batch::stamp();
     let new_batch_id = format!("derived-{}", unique_id());
     let new_batch_dir = batches_root.join(&new_batch_id);
     let new_ctrl_dir = new_batch_dir.join("controller");
@@ -250,7 +406,14 @@ pub fn create_derived_batch(
 
     let new_ctrl = new_ctrl_dir.join("controller.json");
     fs::copy(&ctrl_src, &new_ctrl)?;
-    let new_task = if task_src.is_file() {
+    fs::create_dir_all(new_batch_dir.join("requests"))?;
+    if batch_dir.join("nexus-env.json").is_file() {
+        fs::copy(
+            batch_dir.join("nexus-env.json"),
+            new_batch_dir.join("nexus-env.json"),
+        )?;
+    }
+    let new_task = if let Some(task_src) = task_src {
         let dst = new_ctrl_dir.join("bound-task.json");
         fs::copy(&task_src, &dst)?;
         Some(dst)
@@ -259,16 +422,13 @@ pub fn create_derived_batch(
     };
 
     let ctrl_sha = dorobot_nexus_native::sha256_file(&new_ctrl)?;
+    check_hash(&expected_ctrl, &ctrl_sha)?;
     let task_sha = new_task
-        .as_ref()
-        .and_then(|p| dorobot_nexus_native::sha256_file(p).ok())
+        .as_deref()
+        .map(dorobot_nexus_native::sha256_file)
+        .transpose()?
         .unwrap_or_default();
-
-    let seeds: Vec<u64> = cfg["seeds"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_u64()).collect())
-        .filter(|v: &Vec<u64>| !v.is_empty())
-        .unwrap_or_else(|| vec![row["seed"].as_u64().unwrap_or(0)]);
+    check_hash(&expected_task, &task_sha)?;
 
     let mut reps = Vec::new();
     let mut run_seeds = Vec::new();
@@ -279,8 +439,18 @@ pub fn create_derived_batch(
         let rep = json!({
             "run_id": rid,
             "index": idx + 1,
+            "created": created,
+            "scene": task.as_ref().map(|t| json!({"id":t["scene"]["id"],"revision":t["scene"]["revision"]})),
+            "parent_run_id":run_id,
+            "parent_batch_id":job["batch_id"],
+            "parent_result_sha256":row["outcome"]["result_sha256"],
+            "variant_id":variant_id,
             "seed": seed,
-            "status": "running",
+            "status": "planned",
+            "robot": ctrl["robot"],
+            "repetition": idx + 1,
+            "sampled_values": layouts[idx]["values"],
+            "placements": layouts[idx]["placements"],
             "trial_dir": format!("trials/{rid}"),
             "controller_sha256": ctrl_sha,
             "task_sha256": task_sha,
@@ -293,13 +463,21 @@ pub fn create_derived_batch(
 
     let batch_doc = json!({
         "batch_id": new_batch_id,
-        "created": now_unix_string(),
-        "status": "running",
+        "created": created,
+        "engine": "nexus3d-native",
+        "robot": ctrl["robot"],
+        "fixture": job["fixture"],
+        "urdf_path": if ctrl["robot"] == job["robot"] { job["urdf_path"].clone() } else { Value::Null },
+        "status": "planned",
+        "controller_sha256": ctrl_sha,
+        "task_sha256": task_sha,
         "configuration": cfg,
         "parent": {
             "batch_id": job["batch_id"],
             "run_id": run_id,
             "variant_id": variant_id,
+            "sample_sha256": row["sample_sha256"],
+            "measured_result_sha256": row["outcome"]["result_sha256"],
         },
         "repetitions": reps,
     });

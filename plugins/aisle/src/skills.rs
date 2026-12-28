@@ -611,7 +611,10 @@ impl Panel {
             (ids!(skill_clear), selected.is_some()),
             (
                 ids!(skill_evolve_rsi),
-                w.robot == Robot::Nano && entry.as_ref().and_then(|e| e.dora_scenario_id()).is_some(),
+                w.robot == Robot::Nano
+                    && entry
+                        .as_ref()
+                        .is_some_and(|e| e.is_verified_example() && e.dora_scenario_id().is_some()),
             ),
             (ids!(skill_refresh), true),
         ] {

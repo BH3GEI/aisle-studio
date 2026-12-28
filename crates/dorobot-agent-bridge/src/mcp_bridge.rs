@@ -59,7 +59,38 @@ pub trait ToolHandler: Send + Sync {
         arguments: &Value,
         expected_state_rev: Option<u64>,
     ) -> Result<(Value, u64), AgentError>;
+    /// The host allocates the ID before execution so a scene revision or
+    /// recorded trial can refer back to the same audit entry.
+    fn execute_transaction(
+        &self,
+        spec: &ToolSpec,
+        arguments: &Value,
+        expected_state_rev: Option<u64>,
+        _tx_id: &str,
+    ) -> Result<(Value, u64), AgentError> {
+        self.execute(spec, arguments, expected_state_rev)
+    }
+    fn audit_snapshot(&self, _page: &str) -> Option<Value> {
+        None
+    }
     fn current_state_rev(&self, target_page: &str) -> u64;
+    fn configured_batch_count(&self) -> u64 {
+        1
+    }
+}
+
+struct CommandAudit {
+    tx_id: String,
+    args_sha256: String,
+    before_hash: Option<String>,
+    after_hash: Option<String>,
+}
+
+fn digest_json(value: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut canonical = value.clone();
+    canonical.sort_all_objects();
+    format!("{:x}", Sha256::digest(canonical.to_string().as_bytes()))
 }
 
 pub type ApprovalHook = Arc<dyn Fn(&PendingApproval, &ToolSpec) + Send + Sync>;
@@ -121,6 +152,11 @@ impl HostSecurityDispatcher {
             .collect()
     }
 
+    fn transaction_id(&self) -> String {
+        let seq = self.next_tx.fetch_add(1, Ordering::Relaxed);
+        format!("tx-{}-{}-{seq:06}", now_unix_ms(), std::process::id())
+    }
+
     fn record_audit(
         &self,
         page: &str,
@@ -132,7 +168,17 @@ impl HostSecurityDispatcher {
         outcome: &str,
     ) -> bool {
         let policy = *self.policy.lock().unwrap_or_else(|e| e.into_inner());
-        self.record_audit_under(page, op, tier, approval_id, rev_before, rev_after, outcome, policy)
+        self.record_audit_under(
+            page,
+            op,
+            tier,
+            approval_id,
+            rev_before,
+            rev_after,
+            outcome,
+            policy,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -146,6 +192,7 @@ impl HostSecurityDispatcher {
         rev_after: u64,
         outcome: &str,
         policy: AgentPolicy,
+        command: Option<CommandAudit>,
     ) -> bool {
         let Some(path) = self
             .audit_path
@@ -155,16 +202,19 @@ impl HostSecurityDispatcher {
         else {
             return false;
         };
-        let tx_num = self
-            .next_tx
-            .fetch_add(1, Ordering::Relaxed);
         let origin = self
             .origin
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let rec = AuditRecord {
-            tx_id: format!("tx-{tx_num:06}"),
+            tx_id: command
+                .as_ref()
+                .map(|c| c.tx_id.clone())
+                .unwrap_or_else(|| self.transaction_id()),
+            args_sha256: command.as_ref().map(|c| c.args_sha256.clone()),
+            before_hash: command.as_ref().and_then(|c| c.before_hash.clone()),
+            after_hash: command.and_then(|c| c.after_hash),
             timestamp_ms: now_unix_ms(),
             origin,
             page: page.to_owned(),
@@ -179,6 +229,43 @@ impl HostSecurityDispatcher {
         append_audit_record(&path, &rec).is_ok()
     }
 
+    /// Gate events make no change to the target document. Take one snapshot
+    /// so an unrelated UI edit cannot look like a change caused by a denial.
+    fn record_gate_event(&self, tool: &str, args: &Value, approval: Option<&str>, outcome: &str) {
+        let Some(spec) = self.registry.get(tool) else {
+            self.record_audit(
+                "host",
+                tool,
+                SafetyTier::RequiresHumanApproval,
+                approval,
+                0,
+                0,
+                outcome,
+            );
+            return;
+        };
+        let page = &spec.target_page;
+        let revision = self.handler.current_state_rev(page);
+        let digest = self.handler.audit_snapshot(page).as_ref().map(digest_json);
+        let policy = *self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        self.record_audit_under(
+            page,
+            &spec.name,
+            spec.safety_tier,
+            approval,
+            revision,
+            revision,
+            outcome,
+            policy,
+            Some(CommandAudit {
+                tx_id: self.transaction_id(),
+                args_sha256: digest_json(args),
+                before_hash: digest.clone(),
+                after_hash: digest,
+            }),
+        );
+    }
+
     /// Records the operator's decision on a pending approval and writes it to the audit log.
     /// Returns the request when the decision was accepted (not unknown, not past its deadline).
     pub fn decide_approval(&self, approval_id: &str, approved: bool) -> Option<PendingApproval> {
@@ -188,17 +275,12 @@ impl HostSecurityDispatcher {
             (accepted, gate.get(approval_id))
         };
         let entry = entry?;
-        let page = self
-            .registry
-            .get(&entry.tool)
-            .map_or_else(|| "host".to_owned(), |s| s.target_page.clone());
-        let rev = self.handler.current_state_rev(&page);
         let outcome = match (accepted, approved) {
             (true, true) => "approved_by_operator",
             (true, false) => "denied_by_operator",
             (false, _) => "approval_expired",
         };
-        self.record_audit(&page, &entry.tool, SafetyTier::RequiresHumanApproval, Some(approval_id), rev, rev, outcome);
+        self.record_gate_event(&entry.tool, &entry.args, Some(approval_id), outcome);
         accepted.then_some(entry)
     }
 
@@ -207,7 +289,17 @@ impl HostSecurityDispatcher {
     /// policy the turn was started under, which is what decided its sandbox. Returns whether the
     /// entry reached the log.
     pub fn audit_runtime_event(&self, op: &str, outcome: &str, policy: AgentPolicy) -> bool {
-        self.record_audit_under("runtime", op, SafetyTier::RequiresHumanApproval, None, 0, 0, outcome, policy)
+        self.record_audit_under(
+            "runtime",
+            op,
+            SafetyTier::RequiresHumanApproval,
+            None,
+            0,
+            0,
+            outcome,
+            policy,
+            None,
+        )
     }
 
     /// Writes one audit entry for a request of the agent that the Studio itself refused or
@@ -267,9 +359,39 @@ impl HostSecurityDispatcher {
         let spec = match self.registry.authorize_call(tool, arguments, policy) {
             Ok(s) => s,
             Err(err) => {
-                self.record_audit("host", tool, SafetyTier::RequiresHumanApproval, approval_id, 0, 0, &format!("rejected:{err}"));
+                self.record_gate_event(tool, arguments, approval_id, &format!("rejected:{err}"));
                 return Err(err);
             }
+        };
+        if !arguments.is_object() {
+            let err = AgentError::InvalidArgs("Tool arguments must be a JSON object".into());
+            self.record_gate_event(&spec.name, arguments, approval_id, "invalid_args");
+            return Err(err);
+        }
+        // Pin the number of repetitions before applying the compute budget. The
+        // worker must receive this exact count even if the UI changes its config.
+        let normalized;
+        let arguments = if spec.name == "run.start_batch" {
+            let mut args = arguments.clone();
+            let seeds = args["seeds"].as_array().map(|a| a.len() as u64);
+            let count = args["trial_count"]
+                .as_u64()
+                .or(seeds)
+                .unwrap_or_else(|| self.handler.configured_batch_count());
+            if count == 0
+                || seeds.is_some_and(|n| n != count)
+                || (args.get("trial_count").is_some() && !args["trial_count"].is_u64())
+            {
+                self.record_gate_event(&spec.name, arguments, approval_id, "invalid_batch_size");
+                return Err(AgentError::InvalidArgs(
+                    "Batch size must be positive and match the seed list".into(),
+                ));
+            }
+            args["trial_count"] = json!(count);
+            normalized = args;
+            &normalized
+        } else {
+            arguments
         };
         let current_rev = self.handler.current_state_rev(&spec.target_page);
 
@@ -286,7 +408,7 @@ impl HostSecurityDispatcher {
                     expected: supplied,
                     current: current_rev,
                 };
-                self.record_audit(&spec.target_page, tool, spec.safety_tier, approval_id, current_rev, current_rev, "conflict_stale_revision");
+                self.record_gate_event(tool, arguments, approval_id, "conflict_stale_revision");
                 return Err(err);
             }
         }
@@ -327,7 +449,7 @@ impl HostSecurityDispatcher {
             if let Err(err) = consume_res {
                 // Escalate over-budget compute calls to human approval if not already approved.
                 if !self.redeem_approval(approval_id, &spec.name, arguments) {
-                    self.record_audit(&spec.target_page, tool, spec.safety_tier, approval_id, current_rev, current_rev, "compute_budget_exceeded");
+                    self.record_gate_event(tool, arguments, approval_id, "compute_budget_exceeded");
                     return Err(err);
                 }
             }
@@ -357,14 +479,57 @@ impl HostSecurityDispatcher {
             ) {
                 hook(p, spec);
             }
-            self.record_audit(&spec.target_page, tool, spec.safety_tier, Some(&id), current_rev, current_rev, "approval_required");
+            self.record_gate_event(tool, arguments, Some(&id), "approval_required");
             return Err(AgentError::ApprovalRequired {
                 tool: spec.name.clone(),
                 approval_id: id,
             });
         }
 
-        let mut res = self.handler.execute(spec, arguments, expected_state_rev);
+        let audited = spec.safety_tier != SafetyTier::ReadOnly
+            || matches!(
+                spec.name.as_str(),
+                "shell.stop_all" | "robot.highlight_joints"
+            );
+        let tx_id = self.transaction_id();
+        let snapshot = || {
+            self.handler
+                .audit_snapshot(&spec.target_page)
+                .as_ref()
+                .map(digest_json)
+        };
+        let before_hash = if audited { snapshot() } else { None };
+        let mut res = self
+            .handler
+            .execute_transaction(spec, arguments, expected_state_rev, &tx_id);
+        if audited {
+            let (rev_after, outcome) = match &res {
+                Ok((value, rev)) if value["status"] == "preview_staged" => {
+                    (*rev, "preview_staged".into())
+                }
+                Ok((_, rev)) => (*rev, "committed".into()),
+                Err(err) => (
+                    self.handler.current_state_rev(&spec.target_page),
+                    format!("error:{err}"),
+                ),
+            };
+            self.record_audit_under(
+                &spec.target_page,
+                &spec.name,
+                spec.safety_tier,
+                approval_id,
+                current_rev,
+                rev_after,
+                &outcome,
+                policy,
+                Some(CommandAudit {
+                    tx_id,
+                    args_sha256: digest_json(arguments),
+                    before_hash,
+                    after_hash: snapshot(),
+                }),
+            );
+        }
         if let (Ok((ref mut val, _)), Some((rem, turn_max, per_call_max))) =
             (&mut res, budget_snapshot)
         {
@@ -378,28 +543,6 @@ impl HostSecurityDispatcher {
                     }),
                 );
             }
-        }
-        if spec.safety_tier != SafetyTier::ReadOnly {
-            let _ = match &res {
-                Ok((_, new_rev)) => self.record_audit(
-                    &spec.target_page,
-                    tool,
-                    spec.safety_tier,
-                    approval_id,
-                    current_rev,
-                    *new_rev,
-                    "committed",
-                ),
-                Err(err) => self.record_audit(
-                    &spec.target_page,
-                    tool,
-                    spec.safety_tier,
-                    approval_id,
-                    current_rev,
-                    current_rev,
-                    &format!("error:{err}"),
-                ),
-            };
         }
         res
     }
@@ -424,12 +567,12 @@ impl HostSecurityDispatcher {
             waiting
         };
         for entry in &waiting {
-            let page = self
-                .registry
-                .get(&entry.tool)
-                .map_or_else(|| "host".to_owned(), |s| s.target_page.clone());
-            let rev = self.handler.current_state_rev(&page);
-            self.record_audit(&page, &entry.tool, SafetyTier::RequiresHumanApproval, Some(&entry.id), rev, rev, "withdrawn_by_stop_all");
+            self.record_gate_event(
+                &entry.tool,
+                &entry.args,
+                Some(&entry.id),
+                "withdrawn_by_stop_all",
+            );
         }
         self.compute_guard
             .lock()
@@ -825,15 +968,46 @@ where
             }),
             "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
             "tools/list" => {
-                let res = dispatch(SocketRequestKind::ListTools);
+                // Older socket servers still work and never advertise page 2.
+                const MORE: &str = "aisle-workflow-v1";
+                let res = match params.get("cursor") {
+                    None | Some(Value::Null) => dispatch(SocketRequestKind::ListTools),
+                    Some(Value::String(cursor)) if cursor == MORE => {
+                        dispatch(SocketRequestKind::CallTool {
+                            tool: "shell.list_tools".into(),
+                            arguments: json!({"additional_only":true}),
+                            expected_state_rev: None,
+                            approval_id: None,
+                        })
+                    }
+                    _ => SocketResponse {
+                        ok: false,
+                        result: None,
+                        state_rev: None,
+                        error: Some(AgentError::InvalidArgs("Unknown tools/list cursor".into())),
+                    },
+                };
                 if res.ok {
                     let mut payload = res.result.unwrap_or_else(|| json!({"tools": []}));
+                    if payload["tools"]
+                        .as_array()
+                        .is_some_and(|tools| tools.iter().any(|t| t["name"] == "shell.list_tools"))
+                    {
+                        payload["nextCursor"] = json!(MORE);
+                    }
                     // Rewrite tool names to MCP-compliant `[A-Za-z0-9_-]` wire names (e.g.
                     // `scene.patch` -> `scene_patch`) so Antigravity/Gemini/Claude register all
                     // Studio tools instead of silently filtering dotted names.
                     if let Some(arr) = payload.get_mut("tools").and_then(Value::as_array_mut) {
                         for entry in arr {
-                            if let Some(name) = entry.get("name").and_then(Value::as_str).map(str::to_owned) {
+                            if let Some(fields) = entry.as_object_mut() {
+                                for key in ["target_page", "wire_name", "safety_tier"] {
+                                    fields.remove(key);
+                                }
+                            }
+                            if let Some(name) =
+                                entry.get("name").and_then(Value::as_str).map(str::to_owned)
+                            {
                                 let wire = mcp_wire_tool_name(&name);
                                 if wire != name {
                                     entry["name"] = Value::String(wire);
@@ -865,6 +1039,7 @@ where
                     .to_owned();
                 let arguments = params
                     .get("arguments")
+                    .filter(|v| !v.is_null())
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 let expected_state_rev = arguments
@@ -1074,7 +1249,7 @@ fn infer_state_tool_for_rev(tool: &str) -> Option<&'static str> {
 }
 
 /// Direct native CLI over AISLE Studio's local `0600` Unix control socket (`aisle-studio --ctl ...`).
-/// Supports `help`, `status`, `list [--names]`, and `call <tool> [json_args | -]`.
+/// Supports `help`, `status`, `list [--names] [--all]`, and `call <tool> [json_args | -]`.
 pub fn run_native_ctl_cli(args: &[String], metadata_paths: &[PathBuf]) -> Result<i32, String> {
     #[cfg(not(unix))]
     {
@@ -1090,7 +1265,7 @@ pub fn run_native_ctl_cli(args: &[String], metadata_paths: &[PathBuf]) -> Result
                  \n\
                  Usage:\n\
                    aisle-studio --ctl status\n\
-                   aisle-studio --ctl list [--names]\n\
+                   aisle-studio --ctl list [--names] [--all]\n\
                    aisle-studio --ctl call <tool> [json_args | -]\n\
                  \n\
                  Examples:\n\
@@ -1136,8 +1311,17 @@ pub fn run_native_ctl_cli(args: &[String], metadata_paths: &[PathBuf]) -> Result
             }
             "list" => {
                 let names_only = args.iter().any(|a| a == "--names");
-                let resp = call_host_socket(&creds, SocketRequestKind::ListTools)
-                    .map_err(|e| e.to_string())?;
+                let query = if args.iter().any(|a| a == "--all") {
+                    SocketRequestKind::CallTool {
+                        tool: "shell.list_tools".into(),
+                        arguments: json!({}),
+                        expected_state_rev: None,
+                        approval_id: None,
+                    }
+                } else {
+                    SocketRequestKind::ListTools
+                };
+                let resp = call_host_socket(&creds, query).map_err(|e| e.to_string())?;
                 if !resp.ok {
                     eprintln!(
                         "error: {}",

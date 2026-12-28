@@ -21,6 +21,7 @@ use dorobot_studio_core::{
 use dorobot_studio_plugin::*;
 use makepad_urdf_player::robot_view::RobotViewWidgetExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum MetalReplayAction {
@@ -125,7 +126,7 @@ pub struct MetalReplayView {
     #[rust]
     gpu_state: LiveGpuState,
     #[rust]
-    gpu_frames: Vec<LiveSceneFrame>,
+    gpu_frames: Arc<Vec<LiveSceneFrame>>,
     #[rust]
     gpu_fps: u32,
     #[rust]
@@ -194,7 +195,13 @@ impl MetalReplayView {
             self.view.button(cx, id).set_text(cx, if zh { cn } else { en });
             frame::sync_nav_button(cx, &self.view.widget(cx, id), active_win == w, light);
         }
-        let hint = if zh {
+        let hint = if self.compact_cam_labels {
+            if zh {
+                "拖拽旋转 · 缩放"
+            } else {
+                "Drag orbit · zoom"
+            }
+        } else if zh {
             "Metal 3D · 拖拽旋转 / 滚轮缩放"
         } else {
             "Metal 3D · drag to orbit / scroll to zoom"
@@ -214,8 +221,11 @@ impl MetalReplayView {
             if let Some(dir) = urdf.parent() {
                 if self.gpu_model.request(Some((urdf.clone(), dir.to_path_buf()))) {
                     viewer_ref.clear_robot(cx);
+                    if let Some(mut viewer) = viewer_ref.borrow_mut() {
+                        viewer.clear_external(cx);
+                    }
                     self.gpu_loaded_robot = None;
-                    self.gpu_state.reset_pose_cache();
+                    self.gpu_state = LiveGpuState::default();
                 }
             }
         }
@@ -233,8 +243,20 @@ impl MetalReplayView {
     fn render_gpu_frame(&mut self, cx: &mut Cx, frame: &LiveSceneFrame, light: f64) {
         self.sync_cam_bar(cx, true, light);
         self.view.widget(cx, ids!(fallback_video)).set_visible(cx, false);
-        self.view.widget(cx, ids!(gpu_view)).set_visible(cx, true);
-        if self.ensure_robot_model(cx, frame) {
+        // The chart switches immediately, while a different robot's meshes
+        // load asynchronously. Never draw the preceding room during that gap.
+        let ready = self.ensure_robot_model(cx, frame);
+        self.view.widget(cx, ids!(gpu_view)).set_visible(cx, ready);
+        if !ready {
+            let zh = i18n::language() == i18n::Language::Chinese;
+            let status = match (self.gpu_model.loading(), zh) {
+                (true, true) => "正在加载机器人模型…",
+                (true, false) => "Loading robot model…",
+                (false, true) => "机器人模型不可用",
+                (false, false) => "Robot model unavailable",
+            };
+            self.view.label(cx, ids!(orbit_hint)).set_text(cx, status);
+        } else {
             let win = self.current_window();
             let viewer_ref = self.view.robot_view(cx, ids!(gpu_view));
             if let Some(mut viewer) = viewer_ref.borrow_mut() {
@@ -285,9 +307,26 @@ impl MetalReplayViewRef {
     pub fn load_gpu_frames(&self, frames: Vec<LiveSceneFrame>, fps: u32) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.gpu_source_path = None;
-            inner.gpu_frames = frames;
+            inner.gpu_frames = Arc::new(frames);
             inner.gpu_fps = fps;
             inner.gpu_state.reset_pose_cache();
+        }
+    }
+
+    /// Share already-loaded GPU frames with a synchronized secondary viewport (O(1) `Arc::clone`,
+    /// zero duplicate JSON parsing or frame buffer copies).
+    pub fn share_gpu_frames_to(&self, target: &MetalReplayViewRef) {
+        let Some((frames, fps, src)) = self
+            .borrow()
+            .map(|i| (Arc::clone(&i.gpu_frames), i.gpu_fps, i.gpu_source_path.clone()))
+        else {
+            return;
+        };
+        if let Some(mut dst) = target.borrow_mut() {
+            dst.gpu_source_path = src;
+            dst.gpu_frames = frames;
+            dst.gpu_fps = fps;
+            dst.gpu_state.reset_pose_cache();
         }
     }
 
@@ -300,11 +339,11 @@ impl MetalReplayViewRef {
         inner.gpu_state.reset_pose_cache();
         match dorobot_nexus_native::load_gpu_replay_frames(path) {
             Ok((frames, fps)) => {
-                inner.gpu_frames = frames;
+                inner.gpu_frames = Arc::new(frames);
                 inner.gpu_fps = fps;
             }
             Err(_) => {
-                inner.gpu_frames.clear();
+                inner.gpu_frames = Arc::new(Vec::new());
                 inner.gpu_fps = 0;
             }
         }
@@ -321,11 +360,11 @@ impl MetalReplayViewRef {
             inner.gpu_state.reset_pose_cache();
             match dorobot_nexus_native::load_gpu_replay_frames(path) {
                 Ok((frames, fps)) => {
-                    inner.gpu_frames = frames;
+                    inner.gpu_frames = Arc::new(frames);
                     inner.gpu_fps = fps;
                 }
                 Err(_) => {
-                    inner.gpu_frames.clear();
+                    inner.gpu_frames = Arc::new(Vec::new());
                     inner.gpu_fps = 0;
                 }
             }
@@ -345,7 +384,7 @@ impl MetalReplayViewRef {
                 return;
             }
             inner.gpu_source_path = None;
-            inner.gpu_frames.clear();
+            inner.gpu_frames = Arc::new(Vec::new());
             inner.gpu_fps = 0;
             inner.gpu_state.reset_pose_cache();
         }

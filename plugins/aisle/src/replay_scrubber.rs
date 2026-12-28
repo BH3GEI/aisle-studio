@@ -9,9 +9,44 @@ pub struct ReplayCursor {
     pub len: usize,
     pub index: usize,
     pub playing_since: Option<Instant>,
+    /// Playback speed preset index: `0 => 1×`, `1 => 2×`, `2 => 4×`, `3 => 0.5×`.
+    pub speed_idx: u8,
+    /// When true, reaching the last frame wraps smoothly back to frame 0.
+    pub looping: bool,
 }
 
 impl ReplayCursor {
+    pub fn speed(&self) -> f64 {
+        match self.speed_idx {
+            1 => 2.0,
+            2 => 4.0,
+            3 => 0.5,
+            _ => 1.0,
+        }
+    }
+
+    pub fn speed_label(&self) -> &'static str {
+        match self.speed_idx {
+            1 => "2×",
+            2 => "4×",
+            3 => "0.5×",
+            _ => "1×",
+        }
+    }
+
+    pub fn cycle_speed(&mut self, now: Instant) -> f64 {
+        self.speed_idx = (self.speed_idx + 1) % 4;
+        if self.playing_since.is_some() {
+            self.playing_since = Some(now);
+        }
+        self.speed()
+    }
+
+    pub fn toggle_loop(&mut self) -> bool {
+        self.looping = !self.looping;
+        self.looping
+    }
+
     pub fn reset(&mut self, len: usize) {
         self.len = len;
         self.index = 0;
@@ -103,7 +138,7 @@ impl ReplayCursor {
         let Some(since) = self.playing_since else {
             return false;
         };
-        let step_ms = interval_ms.max(1) as u128;
+        let step_ms = ((interval_ms.max(1) as f64) / self.speed()).round().max(1.0) as u128;
         let elapsed_steps = now.saturating_duration_since(since).as_millis() / step_ms;
         if elapsed_steps == 0 {
             return false;
@@ -114,8 +149,14 @@ impl ReplayCursor {
         }
         let next = self.index.saturating_add(elapsed_steps as usize);
         if next + 1 >= self.len {
-            self.index = self.len - 1;
-            self.playing_since = None;
+            if self.looping && self.len > 1 {
+                self.index = next % self.len;
+                let consumed = (elapsed_steps * step_ms).min(u128::from(u64::MAX)) as u64;
+                self.playing_since = Some(since + std::time::Duration::from_millis(consumed));
+            } else {
+                self.index = self.len - 1;
+                self.playing_since = None;
+            }
         } else {
             self.index = next;
             // Keep the part of a step that has already elapsed. Restarting the clock at `now`
@@ -136,6 +177,8 @@ pub enum ReplayScrubberAction {
     TogglePlay,
     StepBack,
     StepForward,
+    CycleSpeed,
+    ToggleLoop,
 }
 
 script_mod! {
@@ -168,6 +211,8 @@ script_mod! {
             play := mod.widgets.ux.IconButton { width: 32 height: 30 min_height: 30 a11y_name: "Play / Pause replay" draw_icon.svg: crate_resource("self:resources/modeling/play.svg") }
             back := mod.widgets.ux.IconButton { width: 32 height: 30 min_height: 30 a11y_name: "Previous frame" draw_icon.svg: crate_resource("self:resources/modeling/step-back.svg") }
             forward := mod.widgets.ux.IconButton { width: 32 height: 30 min_height: 30 a11y_name: "Next frame" draw_icon.svg: crate_resource("self:resources/modeling/step-fwd.svg") }
+            speed := mod.widgets.ux.ToolButton { width: Fit height: 30 min_height: 30 padding: Inset { left: 9 right: 9 top: 0 bottom: 0 } text: "1×" }
+            loop_btn := mod.widgets.ux.ToolButton { width: Fit height: 30 min_height: 30 padding: Inset { left: 9 right: 9 top: 0 bottom: 0 } text: "↻" }
             clock := Label { width: Fill height: Fit max_lines: 1 text_overflow: Ellipsis }
         }
     }
@@ -198,6 +243,12 @@ impl Widget for ReplayScrubber {
         if self.view.button(cx, ids!(forward)).clicked(&actions) {
             cx.widget_action(uid, ReplayScrubberAction::StepForward);
         }
+        if self.view.button(cx, ids!(speed)).clicked(&actions) {
+            cx.widget_action(uid, ReplayScrubberAction::CycleSpeed);
+        }
+        if self.view.button(cx, ids!(loop_btn)).clicked(&actions) {
+            cx.widget_action(uid, ReplayScrubberAction::ToggleLoop);
+        }
         cx.extend_actions(actions);
     }
 
@@ -219,6 +270,24 @@ impl ReplayScrubberRef {
             frame::set_button_enabled(cx, &inner.view.widget(cx, id), has_data);
         }
         frame::sync_nav_button(cx, &inner.view.widget(cx, ids!(play)), cursor.is_playing(), light);
+        inner
+            .view
+            .button(cx, ids!(speed))
+            .set_text(cx, cursor.speed_label());
+        frame::sync_nav_button(
+            cx,
+            &inner.view.widget(cx, ids!(speed)),
+            cursor.speed_idx != 0,
+            light,
+        );
+        frame::set_button_enabled(cx, &inner.view.widget(cx, ids!(speed)), has_data);
+        frame::sync_nav_button(
+            cx,
+            &inner.view.widget(cx, ids!(loop_btn)),
+            cursor.looping,
+            light,
+        );
+        frame::set_button_enabled(cx, &inner.view.widget(cx, ids!(loop_btn)), has_data);
         inner.view.label(cx, ids!(clock)).set_text(cx, clock_text);
     }
 
@@ -300,5 +369,34 @@ mod tests {
         }
         assert_eq!(c.index, 24);
         assert_eq!(finished_at, Some(1200));
+    }
+
+    #[test]
+    fn speed_scaling_and_loop_wraparound_work() {
+        let t0 = Instant::now();
+        let mut c = ReplayCursor::default();
+        c.reset(5);
+        assert_eq!(c.speed(), 1.0);
+        assert_eq!(c.speed_label(), "1×");
+
+        assert_eq!(c.cycle_speed(t0), 2.0);
+        assert_eq!(c.speed_label(), "2×");
+        assert!(c.toggle_loop());
+        assert!(c.toggle_play(t0));
+
+        // Base interval 100 ms at 2× => effective step 50 ms: 160 ms advances 3 frames.
+        assert!(c.advance(t0 + Duration::from_millis(160), 100));
+        assert_eq!(c.index, 3);
+        assert!(c.is_playing());
+
+        // Another 150 ms (+3 steps => index 6 % 5 = 1) wraps smoothly and keeps playing.
+        assert!(c.advance(t0 + Duration::from_millis(310), 100));
+        assert_eq!(c.index, 1);
+        assert!(c.is_playing());
+
+        // Cycle through 4× -> 0.5× -> 1×.
+        assert_eq!(c.cycle_speed(t0 + Duration::from_millis(310)), 4.0);
+        assert_eq!(c.cycle_speed(t0 + Duration::from_millis(310)), 0.5);
+        assert_eq!(c.cycle_speed(t0 + Duration::from_millis(310)), 1.0);
     }
 }

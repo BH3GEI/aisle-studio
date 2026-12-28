@@ -81,6 +81,7 @@ pub struct DatasetWriter {
     tasks: Vec<String>,
     /// Frame rate of the camera videos, when they were not recorded at the rate of the frames.
     video_fps: Option<f64>,
+    video_dimensions: BTreeMap<String, (u32, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +126,7 @@ impl DatasetWriter {
             episodes: Vec::new(),
             tasks: Vec::new(),
             video_fps: None,
+            video_dimensions: BTreeMap::new(),
         };
         w.write_meta()?;
         Ok(w)
@@ -155,6 +157,19 @@ impl DatasetWriter {
             .iter()
             .filter(|(_, v)| v.dtype == "video")
             .map(|(k, _)| k.clone())
+            .collect();
+        let video_dimensions = cameras
+            .iter()
+            .filter_map(|key| {
+                let shape = &ds.info.features.get(key)?.shape;
+                Some((
+                    key.clone(),
+                    (
+                        u32::try_from(*shape.get(1)?).ok()?,
+                        u32::try_from(*shape.first()?).ok()?,
+                    ),
+                ))
+            })
             .collect();
         let mut expected = spec.camera_keys.clone();
         cameras.sort();
@@ -203,6 +218,7 @@ impl DatasetWriter {
             episodes,
             tasks: tasks.into_iter().map(|t| t.task).collect(),
             video_fps: None,
+            video_dimensions,
         })
     }
 
@@ -210,6 +226,10 @@ impl DatasetWriter {
     /// `info.json` states both rates as they are.
     pub fn set_video_fps(&mut self, fps: f64) {
         self.video_fps = Some(fps).filter(|fps| fps.is_finite() && *fps > 0.0);
+    }
+
+    pub(crate) fn set_video_dimensions(&mut self, key: &str, dimensions: (u32, u32)) {
+        self.video_dimensions.insert(key.to_owned(), dimensions);
     }
 
     pub fn root(&self) -> &Path {
@@ -382,7 +402,12 @@ impl DatasetWriter {
             "task_index": {"dtype":"int64", "shape":[1], "names":null}
         });
         for key in &self.spec.camera_keys {
-            features[key] = serde_json::json!({"dtype":"video", "shape":[480,640,3], "names":["height","width","channel"], "info":{"video.fps":self.video_fps.unwrap_or(self.spec.fps),"video.codec":"mpeg4","video.pix_fmt":"yuv420p","video.is_depth_map":false,"has_audio":false}});
+            let (width, height) = self
+                .video_dimensions
+                .get(key)
+                .copied()
+                .unwrap_or((640, 480));
+            features[key] = serde_json::json!({"dtype":"video", "shape":[height,width,3], "names":["height","width","channel"], "info":{"video.fps":self.video_fps.unwrap_or(self.spec.fps),"video.codec":"mpeg4","video.pix_fmt":"yuv420p","video.is_depth_map":false,"has_audio":false}});
         }
         let info = serde_json::json!({
             "codebase_version":"v2.1", "robot_type":self.spec.robot_type, "fps":self.spec.fps,

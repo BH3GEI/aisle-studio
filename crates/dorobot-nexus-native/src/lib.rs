@@ -694,7 +694,7 @@ impl SimCancel {
         self.is_cancelled()
     }
     /// Claims the run for publication; false when it was cancelled first.
-    fn begin_publishing(&self) -> bool {
+    pub fn begin_publishing(&self) -> bool {
         self.paused.store(false, Ordering::Release);
         self.state
             .compare_exchange(
@@ -795,6 +795,14 @@ pub fn inspect_urdf(
     urdf_path: &Path,
     out_dir: &Path,
 ) -> io::Result<SceneInspection> {
+    let inspection = read_urdf(robot, urdf_path)?;
+    let val = serde_json::to_value(&inspection).map_err(io::Error::other)?;
+    atomic_write_json(&out_dir.join("scene.json"), &val)?;
+    Ok(inspection)
+}
+
+/// Model information for both the control bus and the persisted inspection.
+pub fn read_urdf(robot: &str, urdf_path: &Path) -> io::Result<SceneInspection> {
     let parsed = urdf_rs::read_file(urdf_path)
         .map_err(|e| io::Error::other(format!("URDF parse failed for {}: {e}", urdf_path.display())))?;
     let model_hash = sha256_file(urdf_path)?;
@@ -840,17 +848,14 @@ pub fn inspect_urdf(
         });
     }
 
-    let inspection = SceneInspection {
+    Ok(SceneInspection {
         robot: robot.to_owned(),
         model: urdf_path.to_string_lossy().into_owned(),
         model_hash,
         mesh_count,
         joint_count: joints.len(),
         joints,
-    };
-    let val = serde_json::to_value(&inspection).map_err(io::Error::other)?;
-    atomic_write_json(&out_dir.join("scene.json"), &val)?;
-    Ok(inspection)
+    })
 }
 
 /// Prepares a deterministic or agent-parameterized native controller (`scene.json` + `controller.json`).
@@ -1679,6 +1684,50 @@ pub fn sample_trial_layout(task: Option<&Value>, configuration: &Value, seed: u6
         .collect();
     pending.sort();
     pending.dedup();
+
+    // The evidence editor specifies absolute coordinates. Resolve the ids against
+    // this task revision and place edited supports before placing their children.
+    if !configuration["pose_edits"].is_null() && !configuration["pose_edits"].is_object() {
+        return Err("Pose edits must map instance ids to coordinates".into());
+    }
+    let edit = |id: &str, position: &mut [f64; 3]| -> Result<(), String> {
+        let axes = configuration["pose_edits"][id]
+            .as_object()
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| format!("Missing coordinates for {id}"))?;
+        for (axis, value) in axes {
+            let k = ["x", "y", "z"]
+                .iter()
+                .position(|a| *a == axis)
+                .ok_or_else(|| format!("Unknown coordinate {axis} for {id}"))?;
+            if claimed.contains(&(id.to_owned(), axis.clone())) {
+                return Err(format!("A sampled parameter already sets {axis} of {id}"));
+            }
+            position[k] = value.as_f64().filter(|v| v.is_finite()).ok_or_else(|| {
+                format!("Expected a finite position in metres for {axis} of {id}")
+            })?;
+        }
+        Ok(())
+    };
+    for (id, _) in configuration["pose_edits"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        let i = index_of(&scene, &json!(id))?;
+        if !pending.contains(id) {
+            let obj = &mut scene["instances"][i];
+            let mut position = serde_json::from_value::<[f64; 3]>(obj["position_m"].clone())
+                .map_err(|_| format!("Missing original position for {id}"))?;
+            edit(id, &mut position)?;
+            obj["position_m"] = json!(position);
+            placements.insert(
+                id.clone(),
+                json!({"name": obj["name"], "support": obj["support"],
+                "edited": true, "position_m": position}),
+            );
+        }
+    }
     while !pending.is_empty() {
         let before = pending.len();
         for id in pending.clone() {
@@ -1745,12 +1794,25 @@ pub fn sample_trial_layout(task: Option<&Value>, configuration: &Value, seed: u6
                 hi[k] -= most[k];
             }
             if (0..2).any(|k| hi[k] < lo[k] - 1e-7) {
-                return Err(format!("Object footprint exceeds the start area for {name}"));
+                return Err(format!(
+                    "Object footprint exceeds the start area for {name}"
+                ));
             }
-            let local_xy = [0, 1].map(|k| lo[k] + seeded_unit(seed, &format!("start-area\u{1f}{id}\u{1f}{k}")) * (hi[k].max(lo[k]) - lo[k]));
+            let mut local_xy = [0, 1].map(|k| {
+                lo[k]
+                    + seeded_unit(seed, &format!("start-area\u{1f}{id}\u{1f}{k}"))
+                        * (hi[k].max(lo[k]) - lo[k])
+            });
             let offset = rotate(local_xy, surface_yaw);
-            let position = json!([center[0] + offset[0], center[1] + offset[1], center[2]]);
-            scene["instances"][i]["position_m"] = position.clone();
+            let mut position = [center[0] + offset[0], center[1] + offset[1], center[2]];
+            if configuration["pose_edits"].get(&id).is_some() {
+                edit(&id, &mut position)?;
+                local_xy = rotate(
+                    [position[0] - center[0], position[1] - center[1]],
+                    -surface_yaw,
+                );
+            }
+            scene["instances"][i]["position_m"] = json!(position);
             scene["instances"][i]["support"] = support.clone();
             placements.insert(id.clone(), json!({"name": name, "support": support, "local_xy_m": local_xy, "position_m": position}));
             pending.retain(|other| *other != id);
@@ -2085,11 +2147,23 @@ pub fn run_native_simulation(req: &NativeSimRequest) -> io::Result<NativeSimOutc
     let ctrl_bytes = fs::read(&req.controller_path)?;
     let controller_hash = hex_lower(&Sha256::digest(&ctrl_bytes));
     let mut fields: Value = serde_json::from_slice(&ctrl_bytes)?;
-    // Python transfer plans identify the cubes by color and omit joint-sweep fields.
-    if fields["kind"] == "table-transfer" {
+    if fields["kind"].as_str().is_some_and(|k| k.starts_with("dora"))
+        || fields["spec_skill"]["package"]["kind"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("dora"))
+    {
+        return Err(io::Error::other(
+            "Dora skill controllers run through Dora Factory / Live Run, not the local native batch simulator.",
+        ));
+    }
+    // Task-level plans identify objects/targets rather than a single joint sweep.
+    if matches!(
+        fields["kind"].as_str(),
+        Some("table-transfer" | "visual-approach")
+    ) {
         let fields = fields
             .as_object_mut()
-            .expect("table-transfer controller object");
+            .expect("task controller object");
         fields
             .entry("joint")
             .or_insert_with(|| json!(default_joint_for_robot(&req.robot)));
@@ -2100,6 +2174,12 @@ pub fn run_native_simulation(req: &NativeSimRequest) -> io::Result<NativeSimOutc
     fs::write(req.out_dir.join("controller.json"), &ctrl_bytes)?;
 
     let (nexus_env, environment_source) = load_environment(req)?;
+    // scene.json describes the robot. Save the realized room separately for
+    // reproducible variants and pickup drafts, including camera-free trials.
+    atomic_write_json(
+        &req.out_dir.join("environment.json"),
+        &serde_json::to_value(&nexus_env)?,
+    )?;
     if ctrl.kind == "table-transfer" && req.robot.eq_ignore_ascii_case("Nano") {
         return pickup::run_pickup_simulation(
             req,
@@ -2991,6 +3071,31 @@ mod tests {
     }
 
     #[test]
+    fn a_variant_moves_the_bound_object_and_records_the_position_used_in_physics() {
+        let task = sweep_task();
+        let cfg =
+            json!({"pose_edits":{"blue":{"x":0.33},"red":{"y":0.1}}, "active_start_areas":["red"]});
+        let layout = sample_trial_layout(Some(&task), &cfg, 27).unwrap();
+        assert_eq!(layout["seed"], 27);
+        assert_eq!(layout["placements"]["blue"]["position_m"][0], 0.33);
+        assert_eq!(layout["placements"]["red"]["position_m"][1], 0.1);
+        assert_eq!(task["scene"]["instances"][2]["position_m"][0], 0.42);
+        let env = nexus_environment_from_bound_task_value(&layout);
+        assert!(env
+            .objects
+            .iter()
+            .any(|o| o.name == "Blue cube" && o.position_m[0] == 0.33));
+        assert!(sample_trial_layout(None, &cfg, 27).is_err());
+        for bad in [
+            json!({"missing":{"x":0.1}}),
+            json!({"red":{"q":2}}),
+            json!({"blue":{"x":"no"}}),
+        ] {
+            assert!(sample_trial_layout(Some(&task), &json!({"pose_edits":bad}), 2).is_err());
+        }
+    }
+
+    #[test]
     fn a_trial_layout_is_drawn_from_its_seed_and_applies_what_the_simulation_models() {
         let task = sweep_task();
         let config = json!({
@@ -3259,6 +3364,31 @@ mod tests {
             }
         }
         copy_evidence(run, &dst);
+        // Current simulations record poses. A GPU trace contains no rendered
+        // PNGs. Check each pose against the independent recording clock.
+        if run.join("gpu_frames.json").is_file() {
+            let (frames, fps) = load_gpu_replay_frames(&dst.join("gpu_frames.json")).unwrap();
+            let rec: Value =
+                serde_json::from_slice(&fs::read(dst.join("recording.json")).unwrap()).unwrap();
+            assert!(!frames.is_empty(), "{recipe}");
+            assert_eq!(rec["fps"], fps, "{recipe}");
+            assert_eq!(rec["video_frames"], frames.len(), "{recipe}");
+            let steps = frames.iter().map(|f| f.step).collect::<Vec<_>>();
+            assert_eq!(rec["video_steps"], json!(steps), "{recipe}");
+            if recipe == "g1_impact" {
+                let contacts: Value =
+                    serde_json::from_slice(&fs::read(dst.join("impact-contacts.json")).unwrap())
+                        .unwrap();
+                let contact = contacts[0]["step"].as_u64().unwrap();
+                assert!(
+                    frames.iter().any(|f| f.step as u64 == contact),
+                    "first torso contact recorded"
+                );
+            }
+            if !run.join("camera").is_dir() {
+                return;
+            }
+        }
         let mut frames: Vec<_> = fs::read_dir(run.join("camera"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -3288,7 +3418,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(debug_assertions))]
+    #[cfg_attr(debug_assertions, ignore = "long Metal recording for the replay audit")]
     #[test]
     fn native_nexus3d_joint_sweeps_with_video() {
         for (robot, model, recipe, joint, delta) in [
@@ -3921,13 +4051,13 @@ mod tests {
         let _ = fs::remove_dir_all(&out_dir);
     }
 
-    #[cfg(not(debug_assertions))]
+    #[cfg_attr(debug_assertions, ignore = "long Metal recording for the replay audit")]
     #[test]
     fn native_nexus3d_floating_base_pickup_drives_grasps_and_places_cube() {
         pickup_with_video(false);
     }
 
-    #[cfg(not(debug_assertions))]
+    #[cfg_attr(debug_assertions, ignore = "long Metal recording for the replay audit")]
     #[test]
     fn native_nexus3d_floating_base_pickup_pure_rgb_blind_with_video() {
         pickup_with_video(true);
@@ -4357,7 +4487,7 @@ mod tests {
         let _ = fs::remove_dir_all(&out_dir);
     }
 
-    #[cfg(not(debug_assertions))]
+    #[cfg_attr(debug_assertions, ignore = "long Metal recording for the replay audit")]
     #[test]
     fn native_nexus3d_visual_approach_pure_rgb() {
         let urdf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -4426,12 +4556,17 @@ mod tests {
             "expected recorded video frames: {}",
             outcome.result_json
         );
-        assert!(run_dir.join("camera/000000.png").is_file());
+        let (frames, fps) = load_gpu_replay_frames(&run_dir.join("gpu_frames.json")).unwrap();
+        assert_eq!(fps, 5);
+        assert_eq!(
+            Some(frames.len() as u64),
+            outcome.result_json["video_frames"].as_u64()
+        );
         retain_video(&run_dir, "visual_approach");
         let _ = fs::remove_dir_all(&out_dir);
     }
 
-    #[cfg(not(debug_assertions))]
+    #[cfg_attr(debug_assertions, ignore = "long Metal recording for the replay audit")]
     #[test]
     fn native_nexus3d_g1_standing_reach() {
         let urdf = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/g1/g1.urdf");
@@ -4502,7 +4637,7 @@ mod tests {
         let _ = fs::remove_dir_all(&out_dir);
     }
 
-    #[cfg(not(debug_assertions))]
+    #[cfg_attr(debug_assertions, ignore = "long Metal recording for the replay audit")]
     #[test]
     fn native_nexus3d_g1_standing_impact_recovery_with_video() {
         let urdf = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/g1/g1.urdf");
@@ -4565,7 +4700,12 @@ mod tests {
             vframes >= 20,
             "expected >=20 recorded G1 frames, got {vframes}"
         );
-        assert!(run_dir.join("camera/000000.png").is_file());
+        let (frames, fps) = load_gpu_replay_frames(&run_dir.join("gpu_frames.json")).unwrap();
+        assert_eq!(fps, 5);
+        assert_eq!(
+            Some(frames.len() as u64),
+            outcome.result_json["video_frames"].as_u64()
+        );
         assert!(run_dir.join("impact-contacts.json").is_file());
         assert!(run_dir.join("robot-trace.jsonl").is_file());
         let rec: Value =

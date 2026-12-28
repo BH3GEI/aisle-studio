@@ -4,9 +4,9 @@ use crate::metal_replay_view::{
 use crate::replay_scrubber::ReplayCursor;
 use dorobot_studio_core::{
     api::{
-        aisle::{Robot, Workbench},
+        aisle::Workbench,
         experiment_replay::{catalog, read, Entry, Replay},
-        trial_revision,
+        native_batch, trial_revision,
     },
     runtime,
     ui::frame,
@@ -15,7 +15,6 @@ use dorobot_studio_core::{
 use dorobot_studio_plugin::*;
 use serde_json::{json, Value};
 use std::{
-    fs,
     path::Path,
     time::{Duration, Instant},
 };
@@ -272,7 +271,7 @@ impl TrialEvidence {
             .and_then(|id| {
                 self.visible_entries
                     .iter()
-                    .position(|&i| self.entries[i].id() == id)
+                    .position(|&i| self.entries[i].key() == id)
             })
             .unwrap_or(0);
         self.items(
@@ -368,7 +367,7 @@ impl TrialEvidence {
         dorobot_studio_core::ui::frame::set_button_enabled(
             cx,
             &self.view.widget(cx, ids!(ev_parent)),
-            r["parent_run_id"].is_string(),
+            e.parent(&self.entries).is_some(),
         );
         self.layout = file_or_null(&e.trial().join("sampled-layout.json"));
         for (id, key) in [
@@ -562,7 +561,7 @@ impl TrialEvidence {
         let Some(id) = e.row["parent_run_id"].as_str() else {
             return "Original execution".into();
         };
-        let Some(p) = self.entries.iter().find(|p| p.id() == id) else {
+        let Some(p) = e.parent(&self.entries) else {
             return format!("Parent {id} · unavailable");
         };
         let current = file_or_null(&e.trial().join("sampled-layout.json"));
@@ -570,7 +569,7 @@ impl TrialEvidence {
         let mut lines = vec![
             format!(
                 "Parent {} · {}  |  This run · {}",
-                &id[..8],
+                id.get(..8).unwrap_or(id),
                 p.row["status"].as_str().unwrap_or(""),
                 e.row["status"].as_str().unwrap_or("")
             ),
@@ -675,7 +674,7 @@ impl TrialEvidence {
                     .collect::<String>()
             ));
             lines.push(format!(
-                "{} repetitions · cameras {} · trace {} · agent history {}",
+                "Repetitions {} · cameras {} · trace {} · agent history {}",
                 c["repeat_count"],
                 c["record_cameras"],
                 c["recording"]["robot_trace"],
@@ -867,55 +866,13 @@ impl TrialEvidence {
     }
     fn run(&mut self, cx: &mut Cx, variant: Option<String>) -> Res<()> {
         let e = self.entry()?;
-        let (batch_dir, ctrl_path, task_path, runs) =
+        let (batch_dir, _, _, runs) =
             trial_revision::create_derived_batch(&e.batch, e.id(), variant.as_deref())
                 .map_err(msg)?;
-        let ctrl_doc = read(&ctrl_path).map_err(msg)?;
-        let robot_name = ctrl_doc["robot"].as_str().unwrap_or("Nano").to_owned();
-        let robot_enum = if robot_name.eq_ignore_ascii_case("G1") {
-            Robot::G1
-        } else {
-            Robot::Nano
-        };
-        let urdf_path = robot_enum.model();
-        let first_run_id = runs.first().map(|(id, _)| id.clone());
-        let bg_batch = batch_dir.clone();
-        std::thread::spawn(move || {
-            for (rid, _seed) in runs {
-                let out_dir = bg_batch.join("trials").join(&rid);
-                let req = dorobot_nexus_native::NativeSimRequest {
-                    robot: robot_name.clone(),
-                    urdf_path: urdf_path.clone(),
-                    controller_path: ctrl_path.clone(),
-                    fixture: "standard".into(),
-                    out_dir: out_dir.clone(),
-                    bound_scene_path: task_path.clone(),
-                    env_path: None,
-                    record_video: true,
-                    record_fps: 10,
-                    live_view: None,
-                    cancel: None,
-                    robot_trace: true,
-                };
-                let ok = dorobot_nexus_native::run_native_simulation(&req)
-                    .map(|o| o.task_success)
-                    .unwrap_or(false);
-                if let Ok(mut m) = read(&out_dir.join("manifest.json")) {
-                    m["status"] = json!(if ok { "completed" } else { "failed" });
-                    let _ = fs::write(
-                        out_dir.join("manifest.json"),
-                        serde_json::to_vec_pretty(&m).unwrap_or_default(),
-                    );
-                }
-            }
-            if let Ok(mut bj) = read(&bg_batch.join("batch.json")) {
-                bj["status"] = json!("completed");
-                let _ = fs::write(
-                    bg_batch.join("batch.json"),
-                    serde_json::to_vec_pretty(&bj).unwrap_or_default(),
-                );
-            }
-        });
+        let first_run_id = runs
+            .first()
+            .map(|(id, _)| format!("{}:{id}", batch_dir.display()));
+        native_batch::supervise(&runtime::user_data().join("aisle"), &batch_dir)?;
         self.set(cx, ids!(ev_search), "");
         self.load(cx, first_run_id.as_deref())?;
         self.label(cx, ids!(ev_feedback), "Derived native run started");
@@ -933,7 +890,7 @@ impl TrialEvidence {
             };
         }
         if click!(ev_refresh) || click!(ev_filter) {
-            let id = self.entry().ok().map(|e| e.id().to_string());
+            let id = self.entry().ok().map(|e| e.key());
             return self.load(cx, id.as_deref());
         }
         if choose!(ev_entries) {
@@ -1070,16 +1027,17 @@ impl TrialEvidence {
             self.frame(cx)?;
         }
         if click!(ev_parent) {
-            let id = self.entry()?.row["parent_run_id"]
-                .as_str()
-                .ok_or("No parent")?
-                .to_string();
+            let id = self
+                .entry()?
+                .parent(&self.entries)
+                .ok_or("The original parent is unavailable")?
+                .key();
             self.set(cx, ids!(ev_search), "");
             self.load(cx, Some(&id))?;
         }
         if click!(ev_save_notes) {
             let e = self.entry()?;
-            let id = e.id().to_string();
+            let id = e.key();
             let fields: Value =
                 serde_json::from_str(&self.field(cx, ids!(ev_fields))).map_err(msg)?;
             let data = json!({"revision":e.notes["revision"],"name":self.field(cx,ids!(ev_name)),"notes":self.field(cx,ids!(ev_notes)),"tags":self.field(cx,ids!(ev_tags)).split(',').map(str::trim).filter(|s|!s.is_empty()).collect::<Vec<_>>(),"fields":fields});
@@ -1089,7 +1047,7 @@ impl TrialEvidence {
         }
         if click!(ev_save_variant) {
             let e = self.entry()?;
-            let id = e.id().to_string();
+            let id = e.key();
             let item = &self.layout["scene"]["instances"][self.index(cx, ids!(ev_object))];
             let key = item["id"].as_str().ok_or("Choose an object")?;
             let axis = ["x", "y", "z"][self.index(cx, ids!(ev_axis))];
@@ -1160,7 +1118,7 @@ impl TrialEvidence {
                 if matches!(e.row["status"].as_str(), Some("planned" | "running")) {
                     let row = file_or_null(&e.trial().join("manifest.json"));
                     if row["status"] != e.row["status"] {
-                        let id = e.id().to_string();
+                        let id = e.key();
                         self.load(cx, Some(&id))?;
                     }
                 }
@@ -1190,6 +1148,36 @@ impl TrialEvidenceRef {
         let entry = s.entry().ok()?;
         let name = entry.scene_name.trim();
         (!name.is_empty()).then(|| name.to_owned())
+    }
+    pub fn select_dir(&self, cx: &mut Cx, target_dir: &Path) {
+        let Some(mut s) = self.borrow_mut() else {
+            return;
+        };
+        if s.entry().ok().is_some_and(|e| e.trial() == target_dir) {
+            return;
+        }
+        let target_key = s
+            .entries
+            .iter()
+            .find(|e| e.trial() == target_dir)
+            .map(Entry::key);
+        let key = if target_key.is_some() {
+            target_key
+        } else {
+            s.loaded = true;
+            if let Ok(entries) = catalog(&runtime::user_data().join("aisle/experiments")) {
+                s.entries = entries;
+            }
+            s.entries
+                .iter()
+                .find(|e| e.trial() == target_dir)
+                .map(Entry::key)
+        };
+        if let Some(id) = key {
+            if let Err(e) = s.load(cx, Some(&id)) {
+                s.label(cx, ids!(ev_feedback), &e);
+            }
+        }
     }
     pub fn update(&self, cx: &mut Cx, workbench: &Workbench) {
         if let Some(mut s) = self.borrow_mut() {

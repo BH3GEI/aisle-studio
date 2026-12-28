@@ -22,6 +22,8 @@ inputs:
     type: arrow/json
   - name: req_push
     type: arrow/json
+  - name: req_bimanual_fold
+    type: arrow/json
   - name: pose_res
     type: arrow/json
   - name: vlm_scene_understanding
@@ -38,6 +40,8 @@ outputs:
   - name: res_toss
     type: arrow/json
   - name: res_push
+    type: arrow/json
+  - name: res_bimanual_fold
     type: arrow/json
   - name: pose_req
     type: arrow/json

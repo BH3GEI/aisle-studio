@@ -94,7 +94,7 @@ impl Panel {
             .set_visible(cx, !self.task_full_text_open);
         let mut ed = self.root.widget(cx, ids!(editor));
         if self.task_full_text_open {
-            script_apply_eval!(cx, ed, { width: Fill });
+            script_apply_eval!(cx, ed, { width: mod.turtle.Fill });
         } else {
             script_apply_eval!(cx, ed, { width: 394 });
         }

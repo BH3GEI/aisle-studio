@@ -16,6 +16,7 @@ pub struct Camera {
     perspective: bool,
     azimuth: f64,
     elevation: f64,
+    roll: f64,
     scale: f64,
     origin: [f64; 2],
     z_center: f64,
@@ -38,10 +39,30 @@ impl Camera {
             perspective: false,
             azimuth,
             elevation,
+            roll: 0.,
             scale,
             origin: [0.; 2],
             z_center: 0.,
             screen: [0.; 2],
+        }
+    }
+
+    /// Use the registered eye, in room metres, and extrinsic XYZ degrees.
+    /// The room convention is X forward and Z up. Pitch +90 faces the floor.
+    pub fn registered([x, y, z, roll, pitch, yaw]: [f64; 6]) -> Self {
+        let elevation = pitch.to_radians();
+        let azimuth = std::f64::consts::FRAC_PI_2 - yaw.to_radians();
+        let (s, c) = azimuth.sin_cos();
+        let (v, w) = elevation.sin_cos();
+        Self {
+            perspective: true,
+            azimuth,
+            elevation,
+            roll: roll.to_radians(),
+            scale: FOCAL_PX,
+            origin: [x + s * w, y + c * w],
+            z_center: z - v,
+            screen: [0., -23.],
         }
     }
 
@@ -307,7 +328,9 @@ impl Camera {
         let (s, c) = self.azimuth.sin_cos();
         let (v, w) = self.elevation.sin_cos();
         let away = x * s + y * c;
-        [x * c - y * s, away * v + z * w, -away * w + z * v]
+        let (a, b) = self.roll.sin_cos();
+        let (right, up) = (x * c - y * s, away * v + z * w);
+        [right * b - up * a, right * a + up * b, -away * w + z * v]
     }
 
     /// Linear homogeneous transform shared by triangle picking and the GPU.
@@ -326,6 +349,27 @@ impl Camera {
             toward + self.z_center * self.elevation.sin(),
             w,
         ]
+    }
+
+    /// Registered viewpoints can be inside the model bounds. Clip in world
+    /// space before division so a wall behind the eye cannot fill the image.
+    fn project_triangle(
+        &self,
+        points: [[f64; 3]; 3],
+        heights: [f64; 3],
+        section: Option<f64>,
+        mut draw: impl FnMut([[f64; 3]; 3]),
+    ) {
+        clip_triangle(points, heights, section, |triangle| {
+            if self.perspective {
+                let depth = triangle.map(|v| -self.homogeneous(v)[3]);
+                clip_triangle(triangle, depth, Some(-NEAR_W), |tri| {
+                    draw(tri.map(|v| self.project(v)))
+                });
+            } else {
+                draw(triangle.map(|v| self.project(v)));
+            }
+        });
     }
 
     pub fn project(&self, point: [f64; 3]) -> [f64; 3] {
@@ -490,6 +534,8 @@ impl Camera {
         let x = px - 400. - self.screen[0];
         let y = 247. + self.screen[1] - py;
         if self.perspective {
+            let (a, b) = self.roll.sin_cos();
+            let (x, y) = (x * b + y * a, y * b - x * a);
             let distance = FOCAL_PX / self.scale;
             let eye = [
                 self.origin[0] - distance * s * w,
@@ -1091,9 +1137,10 @@ impl Viewport {
         }
     }
     pub fn outline(&mut self, camera: Camera, corners: [[f64; 3]; 4]) {
-        let p = corners.map(|point| camera.project(point));
         for i in 0..4 {
-            let (a, b) = (p[i], p[(i + 1) % 4]);
+            let Some([a, b]) = camera.segment(corners[i], corners[(i + 1) % 4]) else {
+                continue;
+            };
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             let steps = dx.abs().max(dy.abs()).ceil().clamp(1., (2 * WIDTH) as f64) as u32;
             for step in 0..=steps {
@@ -1165,6 +1212,53 @@ impl Viewport {
         view
     }
 
+    pub fn collider_outlines(
+        &mut self,
+        scene: &Scene,
+        assets: &HashMap<Revision, Asset>,
+        camera: Camera,
+    ) {
+        for item in &scene.instances {
+            let Some(asset) = assets.get(&item.asset) else {
+                continue;
+            };
+            let (s, c) = item.yaw_deg.to_radians().sin_cos();
+            let [tx, ty, tz] = item.position_m;
+            for body in &asset.geometry.colliders {
+                let points: [[f64; 3]; 8] = std::array::from_fn(|i| {
+                    let [x, y, z]: [f64; 3] = std::array::from_fn(|k| {
+                        body.center_m[k]
+                            + body.size_m[k] * if i & (1 << k) == 0 { -0.5 } else { 0.5 }
+                    });
+                    [tx + c * x - s * y, ty + s * x + c * y, tz + z]
+                });
+                for face in [[0, 1, 3, 2], [4, 5, 7, 6], [0, 4, 5, 1], [2, 6, 7, 3]] {
+                    self.outline(camera, face.map(|i| points[i]));
+                }
+            }
+        }
+    }
+
+    pub fn camera_frustum(&mut self, camera: Camera, pose: [f64; 6]) {
+        let [x, y, z, roll, pitch, yaw] = pose;
+        let mount = dorobot_nexus_native::kinematics::Transform3::from_xyz_rpy(
+            [x, y, z],
+            [roll.to_radians(), pitch.to_radians(), yaw.to_radians()],
+        );
+        let corners = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[a, b]| {
+            std::array::from_fn(|k| {
+                mount.pos[k]
+                    + mount.rot[k][0]
+                    + a * mount.rot[k][1] * WIDTH as f64 / (2. * FOCAL_PX)
+                    + b * mount.rot[k][2] * HEIGHT as f64 / (2. * FOCAL_PX)
+            })
+        });
+        self.outline(camera, corners);
+        for p in corners {
+            self.outline(camera, [mount.pos, p, p, mount.pos]);
+        }
+    }
+
     pub fn render_bindings(
         scene: &Scene,
         assets: &HashMap<Revision, Asset>,
@@ -1197,7 +1291,9 @@ impl Viewport {
         let [hx, hy] = scene.room_m.map(|m| m / 2.);
         for y in 0..HEIGHT {
             for x in 0..WIDTH {
-                let [u, v] = camera.floor(x as f64 + 0.5, y as f64 + 0.5, 0.);
+                let Some([u, v]) = camera.plane_hit(x as f64 + 0.5, y as f64 + 0.5, 0.) else {
+                    continue;
+                };
                 if u.abs() > hx || v.abs() > hy {
                     continue;
                 }
@@ -1253,6 +1349,9 @@ impl Viewport {
                 .filter(|a| !a.geometry.colliders.is_empty())
             else {
                 // A cross locates unmeasured assets without inventing a physical extent.
+                if camera.homogeneous(item.position_m)[3] < NEAR_W {
+                    continue;
+                }
                 let [u, v, z] = camera.project(item.position_m);
                 for d in -7_i32..=7 {
                     for (i, j) in [(u as i32 + d, v as i32), (u as i32, v as i32 + d)] {
@@ -1280,9 +1379,7 @@ impl Viewport {
                 let points: Vec<_> = mesh
                     .vertices
                     .iter()
-                    .map(|&[x, y, z]| {
-                        camera.project([tx + ca * x - sa * y, ty + sa * x + ca * y, tz + z])
-                    })
+                    .map(|&[x, y, z]| [tx + ca * x - sa * y, ty + sa * x + ca * y, tz + z])
                     .collect();
                 for (t, &face) in tess.triangles.iter().zip(&tess.faces) {
                     let f = &mesh.faces[face];
@@ -1295,7 +1392,7 @@ impl Viewport {
                     } else {
                         color
                     };
-                    clip_triangle(
+                    camera.project_triangle(
                         t.map(|i| points[i]),
                         t.map(|i| tz + mesh.vertices[i][2]),
                         section,
@@ -1333,7 +1430,7 @@ impl Viewport {
                         body.center_m[k]
                             + body.size_m[k] * if i & (1 << k) == 0 { -0.5 } else { 0.5 }
                     });
-                    camera.project([tx + ca * x - sa * y, ty + sa * x + ca * y, tz + z])
+                    [tx + ca * x - sa * y, ty + sa * x + ca * y, tz + z]
                 });
                 for (face, shade) in [
                     ([0, 1, 3, 2], 0.65),
@@ -1355,7 +1452,7 @@ impl Viewport {
                             tz + body.center_m[2]
                                 + body.size_m[2] * if i & 4 == 0 { -0.5 } else { 0.5 }
                         });
-                        clip_triangle([a, b, c], heights, section, |triangle| {
+                        camera.project_triangle([a, b, c], heights, section, |triangle| {
                             raster(&mut image, &mut ids, &mut depths, triangle, index, color)
                         });
                     }
@@ -1369,6 +1466,9 @@ impl Viewport {
             let is_selected = Some(obj.id.as_str()) == selected;
             let is_cube_target = lc.contains("cube") || lc.contains("block") || lc.contains("beacon");
             if !is_cube_target && !is_selected {
+                continue;
+            }
+            if camera.homogeneous(obj.position_m)[3] < NEAR_W {
                 continue;
             }
             let [x, y, _] = camera.project(obj.position_m);

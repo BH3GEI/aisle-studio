@@ -130,9 +130,39 @@ impl Panel {
         }
     }
 
-    pub(crate) fn run(&mut self, cx: &mut Cx, w: &Workbench) {
+    pub(crate) fn run(
+        &mut self,
+        cx: &mut Cx,
+        w: &Workbench,
+        bus: Option<&dorobot_studio_core::studio_state::StudioControlBus>,
+    ) {
+        // Follow a newly prepared controller on direct tab navigation too.
+        // An explicit scenario or replay selection then wins until the next revision.
+        if self.seen_prepared != w.prepared {
+            self.seen_prepared.clone_from(&w.prepared);
+            self.live_session_result_dir = None;
+            if w.prepared.is_some() {
+                self.prepared_run = true;
+                self.user_pinned_replay = false;
+                self.user_selected_browser_scenario = false;
+                self.run_live_mode = true;
+                self.sim_engine = run_gpu::SimPhysicsEngine::Nexus;
+            }
+        }
         if let Some(sub) = dorobot_studio_core::studio_state::take_pending_run_sub_mode() {
             match sub.as_str() {
+                "prepared" => {
+                    self.prepared_run = true;
+                    self.dora_factory_open = false;
+                    self.experiment_open = false;
+                    self.run_live_mode = true;
+                    self.user_pinned_replay = false;
+                    self.user_selected_browser_scenario = false;
+                    self.run_preview_key = None;
+                    self.sim_engine = run_gpu::SimPhysicsEngine::Nexus;
+                    self.live_gpu_state.reset_pose_cache();
+                    self.live_gpu_aux_state.reset_pose_cache();
+                }
                 "dora" | "dora_factory" | "dora_mode" | "skill_factory" | "auto_rsi" => {
                     self.dora_factory_open = true;
                     self.experiment_open = false;
@@ -153,6 +183,7 @@ impl Panel {
                 .root
                 .scene_task_browser(cx, ids!(scene_browser))
                 .arena_url(cx);
+            self.prepared_run = false;
             match dora_act {
                 dorobot_studio_core::studio_state::PendingDoraAction::RerunLiveSkill {
                     scenario_id,
@@ -165,7 +196,21 @@ impl Panel {
                     let browser = self.root.scene_task_browser(cx, ids!(scene_browser));
                     browser.refresh_catalog(cx, Some(&scenario_id));
                     browser.select_by_id(cx, &scenario_id);
-                    if let Some(sc) = browser.selected_scenario() {
+                    if let Some(sc) = browser.selected_scenario().filter(|sc| {
+                        sc.id == scenario_id && sc.frozen.as_ref().is_some_and(|f| f.passed)
+                    }) {
+                        let arena_url = if sc.is_mujoco() {
+                            self.sim_engine = run_gpu::SimPhysicsEngine::MuJoCo;
+                            let u = self.sim_engine.arena_url();
+                            run_gpu::ensure_mujoco_server_running(&u);
+                            self.arena_bridge.set_arena_url(&u);
+                            self.live_gpu_state.reset_pose_cache();
+                            self.live_gpu_aux_state.reset_pose_cache();
+                            u
+                        } else {
+                            self.sim_engine = run_gpu::SimPhysicsEngine::Nexus;
+                            arena_url
+                        };
                         self.root
                             .dora_factory_pane(cx, ids!(dora_factory_pane))
                             .start_live_skill_run(cx, &sc, &arena_url);
@@ -212,16 +257,36 @@ impl Panel {
                 .refresh_catalog(cx, None);
         }
         let dora_running = dora_pane.is_running();
+        if w.running_local_trial() {
+            self.prepared_run = true;
+        } else if dora_running || w.prepared.is_none() {
+            self.prepared_run = false;
+        }
+
+        let arena_url = if self.sim_engine == run_gpu::SimPhysicsEngine::MuJoCo {
+            self.sim_engine.arena_url()
+        } else {
+            self.root
+                .scene_task_browser(cx, ids!(scene_browser))
+                .arena_url(cx)
+        };
+        // Follow the same worker used for the LIVE job label. A change drops
+        // frames cached for the old simulator, including replies in flight.
+        let live_url = dora_pane
+            .running_arena_url()
+            .unwrap_or_else(|| arena_url.clone());
+        self.arena_bridge.set_arena_url(&live_url);
 
         // Keep live Metal 3D arena polling active whenever not in remote workers, not in an
         // in-process trial, and not using DoraFactoryPane's own live frame pump.
         self.arena_bridge.set_enabled(
             !w.workers_open
                 && !w.running_local_trial()
+                && !self.prepared_run
                 && !self.dora_factory_open
                 && w.live_view.mode() != LiveViewMode::Off,
         );
-        let arena_live_snap = (!w.workers_open && !w.running_local_trial())
+        let arena_live_snap = (!w.workers_open && !w.running_local_trial() && !self.prepared_run)
             .then(|| self.arena_bridge.latest_snapshot())
             .flatten();
         let arena_advancing = arena_live_snap.as_ref().is_some_and(|s| {
@@ -229,29 +294,41 @@ impl Panel {
                 .is_some_and(|ts| ts.elapsed() <= std::time::Duration::from_secs(4))
         });
         let is_on_air = w.running_local_trial() || dora_running || arena_advancing;
-        let (on_air_scenario_id, on_air_label): (Option<String>, Option<String>) =
-            if w.running_local_trial() {
-                (
-                    None,
-                    Some(if zh { "本地仿真运行中" } else { "Local Sim Running" }.into()),
-                )
-            } else if dora_running {
-                let lbl = dora_pane.running_label();
-                (
-                    dora_pane.running_scenario_id(),
-                    Some(if lbl.is_empty() {
-                        if zh { "自动学习 / 技能运行中" } else { "Skill Job Running" }.into()
+        let (on_air_scenario_id, on_air_label): (Option<String>, Option<String>) = if w
+            .running_local_trial()
+        {
+            (
+                w.plan["scenario_id"].as_str().map(str::to_owned),
+                Some(
+                    if zh {
+                        "本地仿真运行中"
                     } else {
-                        lbl
-                    }),
-                )
-            } else if arena_advancing {
-                if let Some(snap) = arena_live_snap.as_ref() {
-                    let sid = (!snap.meta.scenario_id.is_empty())
-                        .then(|| snap.meta.scenario_id.clone());
-                    let lbl = if !snap.meta.scenario_id.is_empty()
-                        || !snap.meta.scenario_title.is_empty()
-                    {
+                        "Local Sim Running"
+                    }
+                    .into(),
+                ),
+            )
+        } else if dora_running {
+            let lbl = dora_pane.running_label();
+            (
+                dora_pane.running_scenario_id(),
+                Some(if lbl.is_empty() {
+                    if zh {
+                        "自动学习 / 技能运行中"
+                    } else {
+                        "Skill Job Running"
+                    }
+                    .into()
+                } else {
+                    lbl
+                }),
+            )
+        } else if arena_advancing {
+            if let Some(snap) = arena_live_snap.as_ref() {
+                let sid =
+                    (!snap.meta.scenario_id.is_empty()).then(|| snap.meta.scenario_id.clone());
+                let lbl =
+                    if !snap.meta.scenario_id.is_empty() || !snap.meta.scenario_title.is_empty() {
                         dorobot_studio_core::api::skill_registry::friendly_scenario_title(
                             &snap.meta.scenario_id,
                             &snap.meta.scenario_title,
@@ -304,16 +381,18 @@ impl Panel {
                 active_workers,
                 dora_running,
             );
+            self.root
+                .scene_task_browser(cx, ids!(scene_browser))
+                .follow_prepared(
+                    cx,
+                    self.prepared_run && !in_replay_mode,
+                    w.plan["scenario_id"].as_str(),
+                );
         }
         let selected_sc = self
             .root
             .scene_task_browser(cx, ids!(scene_browser))
             .selected_scenario();
-        let arena_url = self
-            .root
-            .scene_task_browser(cx, ids!(scene_browser))
-            .arena_url(cx);
-
         let browser_collapsed = self
             .root
             .scene_task_browser(cx, ids!(scene_browser))
@@ -404,7 +483,7 @@ impl Panel {
             self.label(cx, ids!(context_label), "AISLE · Nexus   /   Experiments");
             self.root
                 .experiment_pane(cx, ids!(experiment_pane))
-                .update_with_scenario(cx, w, selected_sc.as_ref());
+                .update_with_scenario(cx, w, selected_sc.as_ref(), bus);
             return;
         }
         if w.workers_open && !self.workers_loaded {
@@ -461,6 +540,7 @@ impl Panel {
         }
         eng_dd.set_disabled(cx, is_on_air || w.busy());
 
+        let selected_sc = selected_sc.filter(|_| !self.prepared_run);
         let is_active_studio_task = selected_sc.as_ref().is_none_or(|s| {
             s.source == dorobot_studio_core::api::dora_factory::ScenarioSource::ActiveStudioTask
         });
@@ -469,7 +549,7 @@ impl Panel {
                 !snap.meta.scenario_id.is_empty() && snap.meta.scenario_id == sc.id
             })
         });
-        // Stay locked on the live external arena (`127.0.0.1:8766`) whenever it is connected and
+        // Stay on the live external arena whenever it is connected and
         // the user has not explicitly picked a different scenario in the sidebar — never bounce
         // back to a static preview 4 seconds after a motion step pauses or finishes.
         let show_live_arena = arena_live_snap.is_some()
@@ -478,7 +558,12 @@ impl Panel {
             && !show_live_arena
             && selected_sc.is_some();
 
-        if let Some(sc) = selected_sc.as_ref() {
+        if self.prepared_run {
+            if self.run_preview_key != w.prepared {
+                self.run_preview_key = w.prepared.clone();
+                self.run_preview_frame = run_gpu::prepared_frame(w).map(std::sync::Arc::new);
+            }
+        } else if let Some(sc) = selected_sc.as_ref() {
             if self.run_preview_key.as_ref() != Some(&sc.scenario_path) {
                 self.run_preview_key = Some(sc.scenario_path.clone());
                 self.run_preview_frame =
@@ -494,7 +579,20 @@ impl Panel {
             .as_ref()
             .map(|s| std::sync::Arc::clone(&s.frame));
 
-        let effective_breadcrumb = if !prefer_preview && arena_live_snap.is_some() {
+        let pinned = self.prepared_run && w.plan["kind"] == "dora-skill";
+        let effective_breadcrumb = if pinned {
+            let task = w.plan["title"]
+                .as_str()
+                .or_else(|| w.plan["task"].as_str())
+                .unwrap_or(&w.task);
+            format!("{} · {} · {}", w.robot.name(), task, w.nexus_arena)
+        } else if self.prepared_run {
+            format!(
+                "{} · {}",
+                w.robot.name(),
+                w.plan["task"].as_str().unwrap_or(&w.task)
+            )
+        } else if !prefer_preview && arena_live_snap.is_some() {
             let snap = arena_live_snap.as_ref().unwrap();
             let meta = &snap.meta;
             let raw_title = if !meta.scenario_title.is_empty() {
@@ -509,9 +607,9 @@ impl Panel {
                     zh,
                 )
             } else if zh {
-                "实时外部物理仿真（127.0.0.1:8766）".to_owned()
+                format!("实时外部物理仿真（{live_url}）")
             } else {
-                "Live External Arena (127.0.0.1:8766)".to_owned()
+                format!("Live External Arena ({live_url})")
             };
             let engine_badge = if meta.engine.to_ascii_lowercase().contains("mujoco") {
                 "MuJoCo 3.11"
@@ -687,10 +785,16 @@ impl Panel {
             .set_enabled(cx, mode == LiveViewMode::Sneak);
 
         // Cadence controls: choose between wall-clock FPS vs simulation physics-step stride.
+        self.root
+            .widget(cx, ids!(live_settings_lbl))
+            .set_visible(cx, !quad_active);
         let basis_btn = self.root.button(cx, ids!(live_cadence_basis));
         basis_btn.set_text(
             cx,
             match (zh, basis) {
+                (_, LiveCadenceBasis::Fps) if quad_active => "FPS",
+                (true, LiveCadenceBasis::SimSteps) if quad_active => "步长",
+                (false, LiveCadenceBasis::SimSteps) if quad_active => "Steps",
                 (true, LiveCadenceBasis::Fps) => "按帧率 (FPS)",
                 (true, LiveCadenceBasis::SimSteps) => "按仿真步长",
                 (false, LiveCadenceBasis::Fps) => "By FPS",
@@ -708,6 +812,12 @@ impl Panel {
                 let s = lv.sim_step_stride();
                 if zh {
                     format!("每 {s} 步")
+                } else if quad_active {
+                    if s == 1 {
+                        "1 step".into()
+                    } else {
+                        format!("{s} steps")
+                    }
                 } else if s == 1 {
                     "Every step".into()
                 } else {
@@ -851,8 +961,19 @@ impl Panel {
                     },
                 );
             }
-            let streaming =
-                (w.running_local_trial() && !is_paused && mode == LiveViewMode::Live) || arena_active;
+            let streaming = (w.running_local_trial() && !is_paused && mode == LiveViewMode::Live)
+                || arena_active;
+            if let Some(bus) = bus {
+                let fps = if streaming && !arena_active {
+                    self.live_gpu_state.measured_fps()
+                } else {
+                    None
+                };
+                bus.run
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe_viewport(fps);
+            }
             let light = frame::light_mode();
             let label_col = if arena_active || streaming {
                 if light > 0.5 {
@@ -921,14 +1042,14 @@ impl Panel {
                     if arena_advancing {
                         "● 实时外部仿真遥测（Dora / ARP 共享考场）"
                     } else {
-                        "实时 3D 考场状态（127.0.0.1:8766）"
+                        "实时 3D 考场状态"
                     }
                 } else if arena_advancing {
                     "● Live External Arena Telemetry (Dora / ARP)"
                 } else {
-                    "Live 3D Arena Status (127.0.0.1:8766)"
+                    "Live 3D Arena Status"
                 }
-            } else if active_local_progress && (transfer || mobile) {
+            } else if active_local_progress && (pinned || mobile) {
                 if zh { "当前仿真遥测" } else { "Live task telemetry" }
             } else if active_local_progress && standing {
                 if zh { "平衡与关节遥测" } else { "Balance & joint telemetry" }
@@ -940,7 +1061,47 @@ impl Panel {
                 "Live run readiness"
             },
         );
-        let text = if !using_arena_live && !active_local_progress && !is_active_studio_task {
+        let text = if pinned {
+            let completed = live_session_matched
+                && !w.running_local_trial()
+                && w.evidence["scenario_id"] == w.plan["scenario_id"];
+            let address = if completed {
+                w.evidence["arena_url"].as_str().unwrap_or(&w.nexus_arena)
+            } else {
+                &w.nexus_arena
+            };
+            let detail = if completed {
+                let ticks = w.evidence["steps"].as_u64().unwrap_or_default();
+                let checks = w.evidence["checks"].as_array().map_or(0, Vec::len);
+                if zh {
+                    format!("{ticks} 步 · {checks} 项检查")
+                } else {
+                    format!("{ticks} ticks · {checks} checks")
+                }
+            } else if w.running_local_trial() {
+                match w.progress["step"].as_u64() {
+                    Some(tick) if zh => format!("{tick} 步"),
+                    Some(tick) => format!("tick {tick}"),
+                    None if zh => "正在载入场景…".into(),
+                    None => "Loading scenario…".into(),
+                }
+            } else if preview_frame.is_none() {
+                if zh {
+                    "请重新准备场景"
+                } else {
+                    "Prepare the scenario again"
+                }
+                .into()
+            } else {
+                if zh {
+                    "已固定技能"
+                } else {
+                    "Pinned skill"
+                }
+                .into()
+            };
+            format!("Dora · {address} · {detail}")
+        } else if !using_arena_live && !active_local_progress && !is_active_studio_task {
             if let Some(sc) = selected_sc.as_ref() {
                 let instr = sc.instruction.trim();
                 let short_instr: String = instr.chars().take(90).collect();
@@ -1023,10 +1184,20 @@ impl Panel {
                     .hud_note
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .map(|s| format!(" · 动作 {s}"))
+                    .map(|s| {
+                        if zh {
+                            format!(" · 动作 {s}")
+                        } else {
+                            format!(" · action {s}")
+                        }
+                    })
                     .unwrap_or_default();
                 let task_line = if !meta.task_summary.is_empty() {
-                    format!("任务：{}", meta.task_summary)
+                    if zh {
+                        format!("任务：{}", meta.task_summary)
+                    } else {
+                        format!("Task · {}", meta.task_summary)
+                    }
                 } else if zh {
                     "点击上方 ▶ 启动本地仿真，或在左侧「场景 · 任务树」任选历史仿真查看 3D 回放与报告。".to_owned()
                 } else {
@@ -1116,17 +1287,30 @@ impl Panel {
                 w.progress["standoff_m"].as_f64().unwrap_or_default()
             )
         } else if active_local_progress && standing {
-            format!(
-                "Shoulder {:+.4} rad · pelvis tilt {:.1}°\n{} · {:.1} s simulated",
-                w.progress["measured_rad"].as_f64().unwrap_or_default(),
-                w.progress["tilt_deg"].as_f64().unwrap_or_default(),
-                if w.progress["both_feet"] == true {
-                    "Both feet loaded"
-                } else {
-                    "Checking foot contact"
-                },
-                w.progress["step"].as_f64().unwrap_or_default() * 0.005
-            )
+            let progress = &w.progress;
+            let done = !w.running_local_trial() && live_session_matched;
+            let measured = progress["measured_rad"].as_f64().or_else(|| {
+                done.then(|| w.evidence["measured_delta"].as_f64())
+                    .flatten()
+            });
+            let angle = measured
+                .map(|v| format!("{v:+.4} rad"))
+                .unwrap_or_else(|| "—".into());
+            let peak = progress["peak_tilt_deg"]
+                .as_f64()
+                .map(|v| format!("{v:.1}°"))
+                .unwrap_or_else(|| "—".into());
+            let steps = progress["step"].as_u64().unwrap_or(0);
+            let loaded = progress["both_feet_loaded_steps"]
+                .as_u64()
+                .map(|n| format!("{n}/{steps}"))
+                .unwrap_or_else(|| "—".into());
+            let secs = steps as f64 * 0.005;
+            if zh {
+                format!("肩关节 {angle} · 峰值倾角 {peak}\n双脚承重 {loaded} 步 · 仿真 {secs:.1} s")
+            } else {
+                format!("Shoulder {angle} · peak tilt {peak}\nBoth feet loaded {loaded} steps · simulated {secs:.1} s")
+            }
         } else if active_local_progress && w.progress["measured_rad"].as_f64().is_some() {
             let angle = w.progress["measured_rad"].as_f64().unwrap_or_default();
             let lang = dorobot_studio_core::i18n::language();
@@ -1181,6 +1365,17 @@ impl Panel {
                 format!(
                     "{status_line} · Engine: {backend} · Joint: {joint} · Steps: {step}/{total_steps}\nTarget: {target:+.4} rad · Measured: {angle:+.5} rad · Error: {err:+.5} rad{env_line}"
                 )
+            }
+        } else if self.prepared_run && w.plan["kind"] == "visual-approach" {
+            let color = w.plan["color"].as_str().unwrap_or("—");
+            let distance = w.plan["standoff_m"]
+                .as_f64()
+                .map(|v| format!("{v:.2} m"))
+                .unwrap_or_else(|| "—".into());
+            if zh {
+                format!("就绪 · RGB 视觉接近 · {color} · 目标距离 {distance}")
+            } else {
+                format!("Ready · RGB approach · {color} · Requested distance {distance}")
             }
         } else if w.plan["kind"] == "table-transfer" {
             let lang = dorobot_studio_core::i18n::language();
@@ -1334,7 +1529,9 @@ impl Panel {
             .widget(cx, ids!(live_skill_bar))
             .set_visible(cx, use_skill_bar);
         if use_skill_bar {
-            let has_frozen_skill = selected_sc.as_ref().is_some_and(|s| s.frozen.is_some());
+            let has_frozen_skill = selected_sc
+                .as_ref()
+                .is_some_and(|s| s.frozen.as_ref().is_some_and(|f| f.passed));
             let external_arena_busy = arena_advancing && !dora_running && !w.busy();
             self.root
                 .widget(cx, ids!(run_live_skill_btn))
@@ -1604,8 +1801,7 @@ impl Panel {
             self.run_stage_video_frames.clear();
             self.run_stage_video_shown = None;
             self.run_stage_plots_key = None;
-            self.run_stage_recording = selected_dir
-                .and_then(dorobot_studio_core::api::aisle::load_recording_channels);
+            self.run_stage_recording = w.recording_channels.clone();
             if let Some(dir) = selected_dir {
                 let gpu_path = dir.join("gpu_frames.json");
                 let loaded = if !video_disabled && gpu_path.is_file() {
@@ -1645,8 +1841,8 @@ impl Panel {
             self.run_stage_replay_key = Some(replay_key);
         } else {
             self.run_stage_replay_cursor.set_len(frame_count);
-            let physics_steps = w.evidence["steps"].as_f64();
-            let step_ms = evidence_panel::replay_step_ms(frame_count, physics_steps, video_fps);
+            let duration = evidence_panel::replay_duration(w, true);
+            let step_ms = evidence_panel::replay_step_ms(frame_count, duration, video_fps);
             self.run_stage_replay_cursor
                 .advance(std::time::Instant::now(), step_ms);
         }
@@ -1708,11 +1904,26 @@ impl Panel {
                 (ids!(replay_lane_4), ids!(replay_lbl_4), ids!(replay_val_4), ids!(replay_plot_4)),
             ];
             let need_upload = self.run_stage_plots_key != w.selected;
+            let index = self.run_stage_replay_cursor.index;
+            let frame_step = if has_gpu {
+                replay_view.frame_step_at(index)
+            } else {
+                w.recording_channels
+                    .as_ref()
+                    .filter(|ch| ch.video_steps.len() == frame_count)
+                    .and_then(|ch| ch.video_steps.get(index).copied())
+            };
 
             if let Some(rec) = self.run_stage_recording.clone() {
                 let dur = rec.duration_s.max(0.1);
-                let cur_t = if frame_count > 1 {
-                    dur * (self.run_stage_replay_cursor.index as f64) / ((frame_count - 1) as f64)
+                let cur_t = if let Some(step) = frame_step {
+                    step as f64
+                        * w.recording_channels
+                            .as_ref()
+                            .map(|ch| ch.dt_s)
+                            .unwrap_or(0.01)
+                } else if frame_count > 1 {
+                    dur * index as f64 / (frame_count - 1) as f64
                 } else {
                     dur
                 };
@@ -1807,8 +2018,14 @@ impl Panel {
                     .as_f64()
                     .filter(|&d| d > 0.0)
                     .unwrap_or((trace.len().max(1) as f64) * 0.01);
-                let cur_t = if frame_count > 1 {
-                    dur * (self.run_stage_replay_cursor.index as f64) / ((frame_count - 1) as f64)
+                let cur_t = if let Some(step) = frame_step {
+                    step as f64
+                        * w.recording_channels
+                            .as_ref()
+                            .map(|ch| ch.dt_s)
+                            .unwrap_or(0.01)
+                } else if frame_count > 1 {
+                    dur * index as f64 / (frame_count - 1) as f64
                 } else {
                     dur
                 };
@@ -1842,7 +2059,9 @@ impl Panel {
                                 .iter()
                                 .enumerate()
                                 .map(|(k, &v)| {
-                                    let t = if n > 1 {
+                                    let t = if let Some(&tick) = w.trace_steps.get(k) {
+                                        tick as f64 * 0.01
+                                    } else if n > 1 {
                                         dur * (k as f64) / ((n - 1) as f64)
                                     } else {
                                         0.0
@@ -1854,13 +2073,16 @@ impl Panel {
                             plot.recompute_scale(cx);
                         }
                         plot.set_cursor_time(cx, cur_t);
-                        let idx = if frame_count > 1 {
-                            (self.run_stage_replay_cursor.index * (trace.len() - 1))
-                                / (frame_count - 1)
-                        } else {
-                            trace.len() - 1
-                        };
-                        self.label(cx, val_w, &format!("{:+.3} rad", trace[idx]));
+                        let value = evidence_panel::sample_for_frame(
+                            frame_step,
+                            &w.trace_steps,
+                            trace.len(),
+                            index,
+                            frame_count,
+                        )
+                        .map(|idx| format!("{:+.3} rad", trace[idx]))
+                        .unwrap_or_else(|| "—".to_owned());
+                        self.label(cx, val_w, &value);
                     }
                 }
                 if need_upload {

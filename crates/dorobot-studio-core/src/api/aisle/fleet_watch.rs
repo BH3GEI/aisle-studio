@@ -4,6 +4,45 @@ use dorobot_nexus_native::{sha256_bytes, SimCancel};
 use serde_json::{json, Value};
 use std::{fs, io, path::Path, process::Command, time::Duration};
 
+/// Worker heartbeats hold short write locks. Give each read a busy timeout
+/// and retry only SQLite BUSY/LOCKED, checking cancellation between attempts.
+fn lease_state(lease: &Path, id: &str, stop: &SimCancel) -> io::Result<Option<String>> {
+    let query = format!(
+        "SELECT CASE WHEN state IN ('reserved','running','stopping') AND deadline < unixepoch() \
+         THEN 'lost' ELSE state END FROM jobs WHERE id='{}'",
+        id.replace('\'', "''")
+    );
+    for attempt in 1..=5 {
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
+        let row = Command::new("sqlite3")
+            .args(["-readonly", "-batch", "-cmd", ".timeout 300"])
+            .arg(lease)
+            .arg(&query)
+            .output()?;
+        if row.status.success() {
+            let state = String::from_utf8_lossy(&row.stdout).trim().to_owned();
+            if state.is_empty() {
+                return Err(io::Error::other("Unknown local worker job"));
+            }
+            return Ok(Some(state));
+        }
+        let error = String::from_utf8_lossy(&row.stderr);
+        let locked = matches!(row.status.code(), Some(5 | 6))
+            || error.contains("database is locked")
+            || error.contains("database table is locked");
+        if !locked || attempt == 5 {
+            return Err(io::Error::other(format!(
+                "Cannot read local worker lease: {}",
+                error.trim()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    unreachable!()
+}
+
 pub(super) fn watch(
     node: &str,
     mut job: Value,
@@ -22,19 +61,12 @@ pub(super) fn watch(
     while !stop.is_cancelled() {
         let lease = spool.join("leases.sqlite");
         if lease.is_file() && trial.starts_with(spool) {
-            let query=format!("SELECT CASE WHEN state IN ('reserved','running','stopping') AND deadline < unixepoch() THEN 'lost' ELSE state END FROM jobs WHERE id='{}'",job["id"].as_str().unwrap());
-            let row = Command::new("sqlite3")
-                .arg("-readonly")
-                .arg(&lease)
-                .arg(query)
-                .output()?;
-            if !row.status.success() {
-                return Err(io::Error::other("Cannot read local worker lease"));
-            }
-            let state = String::from_utf8_lossy(&row.stdout).trim().to_owned();
-            if state.is_empty() {
-                return Err(io::Error::other("Unknown local worker job"));
-            }
+            let id = job["id"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("Missing local worker job id"))?;
+            let Some(state) = lease_state(&lease, id, stop)? else {
+                return Ok(());
+            };
             job["state"] = state.into();
         } else if trial.join("result.json").is_file() {
             job["state"] = "completed".into();
@@ -76,6 +108,53 @@ pub(super) fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lease_monitor_recovers_while_worker_commits() {
+        use std::io::Write;
+        use std::process::Stdio;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("leases.sqlite");
+        let mut writer = Command::new("sqlite3")
+            .arg(&db)
+            .stdin(Stdio::piped())
+            .current_dir(dir.path())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = writer.stdin.take().unwrap();
+        writeln!(
+            input,
+            "CREATE TABLE jobs (id TEXT, state TEXT, deadline INT);
+            INSERT INTO jobs VALUES ('test''id','running',unixepoch()+30);
+            BEGIN EXCLUSIVE;
+            UPDATE jobs SET state='completed';
+.once lock.txt
+            SELECT 'locked';"
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !dir.path().join("lock.txt").is_file() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writer did not acquire lock"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(430));
+            writeln!(input, "COMMIT;").unwrap();
+            drop(input);
+            assert!(writer.wait().unwrap().success());
+        });
+        let stop = SimCancel::default();
+        assert_eq!(
+            lease_state(&db, "test'id", &stop).unwrap().as_deref(),
+            Some("completed")
+        );
+        handle.join().unwrap();
+        assert!(lease_state(&db, "absent", &stop).is_err());
+    }
+
     #[test]
     fn native_worker_reports_terminal_result_and_matching_frame() {
         let dir = tempfile::tempdir().unwrap();

@@ -14,17 +14,19 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::bimanual_fold::{L2BimanualFoldPolicy, L2BimanualFoldRule, MAT_TOP_Z_DEFAULT};
 use crate::real_nano::render_real_nano_arm_nodes_yaml;
 use crate::vlm_bridge::{render_dorobot_vlm_node_yaml, DEFAULT_VLM_MANIFEST_REL};
 
 pub const L2_PLAN_SCHEMA: &str = "dorobot.l2.plan/1";
 
-pub const L2_SKILL_NODE_IDS: [&str; 6] = [
+pub const L2_SKILL_NODE_IDS: [&str; 7] = [
     "skill_safe_nav",
     "skill_visual_grasp",
     "skill_dock_place",
     "skill_dock_toss",
     "skill_align_push",
+    "skill_bimanual_fold",
     "skill_orchestrator",
 ];
 
@@ -240,6 +242,39 @@ fn default_obj_dim() -> f64 {
     0.04
 }
 
+fn default_handle_color() -> String {
+    "cyan".to_owned()
+}
+
+fn default_handle_z_m() -> f64 {
+    0.257
+}
+
+fn default_pull_distance_m() -> f64 {
+    0.24
+}
+
+fn default_drawer_depth_m() -> f64 {
+    0.42
+}
+
+/// Declarative closed-drawer opening rule executed via onboard RGB handle detection
+/// (`tidybot.manip.visual_open_drawer`) before pick-and-place rules targeting that drawer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct L2OpenDrawerRule {
+    pub drawer_name: String,
+    #[serde(default = "default_handle_color")]
+    pub handle_color: String,
+    pub handle_hint_xy: [f64; 2],
+    #[serde(default = "default_handle_z_m")]
+    pub handle_z_m: f64,
+    pub approach_yaw_deg: f64,
+    #[serde(default = "default_pull_distance_m")]
+    pub pull_distance_m: f64,
+    #[serde(default = "default_drawer_depth_m")]
+    pub tray_depth_m: f64,
+}
+
 /// Optional explicit step invocation when composing L2 skill nodes outside standard TidyBot rules.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "skill", rename_all = "kebab-case")]
@@ -288,6 +323,17 @@ pub enum L2SkillStep {
         push_dist_m: f64,
         target_min_along_m: f64,
     },
+    OpenDrawer {
+        drawer_name: String,
+        #[serde(default = "default_handle_color")]
+        handle_color: String,
+        handle_hint_xy: [f64; 2],
+        #[serde(default = "default_handle_z_m")]
+        handle_z_m: f64,
+        approach_yaw_deg: f64,
+        #[serde(default = "default_pull_distance_m")]
+        pull_distance_m: f64,
+    },
 }
 
 fn default_clearance() -> f64 {
@@ -317,10 +363,14 @@ pub struct L2Plan {
     pub execution_target: L2ExecutionTarget,
     #[serde(default)]
     pub obstacles: Vec<L2Obstacle>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_drawer_rules: Vec<L2OpenDrawerRule>,
     #[serde(default)]
     pub rules: Vec<L2SortRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<L2SkillStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bimanual_fold_rules: Vec<L2BimanualFoldRule>,
 }
 
 fn default_plan_schema() -> String {
@@ -336,6 +386,10 @@ impl L2Plan {
                 out.push(s.to_owned());
             }
         };
+        if !self.open_drawer_rules.is_empty() {
+            push_unique("tidybot.manip.visual_open_drawer");
+            push_unique("tidybot.nav.safe_corridor");
+        }
         if !self.rules.is_empty() {
             push_unique("tidybot.policy.personalized_sort_plan");
             push_unique("tidybot.nav.safe_corridor");
@@ -372,7 +426,15 @@ impl L2Plan {
                 L2SkillStep::AlignPush { .. } => {
                     push_unique("tidybot.manip.visual_align_and_push");
                 }
+                L2SkillStep::OpenDrawer { .. } => {
+                    push_unique("tidybot.manip.visual_open_drawer");
+                    push_unique("tidybot.nav.safe_corridor");
+                }
             }
+        }
+        if !self.bimanual_fold_rules.is_empty() {
+            push_unique("tidybot.manip.bimanual_rgb_tshirt_fold");
+            push_unique("tidybot.perception.onboard_rgb_garment");
         }
         out.sort();
         out
@@ -388,22 +450,67 @@ pub fn audit_l2_plan(plan: &L2Plan) -> Vec<String> {
             plan.schema
         ));
     }
-    if plan.rules.is_empty() && plan.steps.is_empty() {
-        issues.push("L2 plan must contain at least one `rules` entry or `steps` entry".to_owned());
+    if plan.open_drawer_rules.is_empty()
+        && plan.rules.is_empty()
+        && plan.steps.is_empty()
+        && plan.bimanual_fold_rules.is_empty()
+    {
+        issues.push(
+            "L2 plan must contain at least one `open_drawer_rules`, `rules`, `steps`, or `bimanual_fold_rules` entry"
+                .to_owned(),
+        );
     }
     // Audit all executable fields (never false-positive on safety-reminder prose inside `instruction`).
     let exec_payload = json!({
         "scenario_id": &plan.scenario_id,
         "title": &plan.title,
         "obstacles": &plan.obstacles,
+        "open_drawer_rules": &plan.open_drawer_rules,
         "rules": &plan.rules,
         "steps": &plan.steps,
+        "bimanual_fold_rules": &plan.bimanual_fold_rules,
     });
     if let Ok(serialized) = serde_json::to_string(&exec_payload) {
-        for forbidden in ["/debug/", "debug_eval", "debug_judge", "127.0.0.1", "localhost"] {
+        for forbidden in ["/debug/", "/vision/detect", "debug_eval", "debug_judge", "127.0.0.1", "localhost"] {
             if serialized.contains(forbidden) {
                 issues.push(format!("Forbidden anti-cheat token '{forbidden}' in L2 plan"));
             }
+        }
+    }
+    for (idx, br) in plan.bimanual_fold_rules.iter().enumerate() {
+        if br.garment_name.trim().is_empty() || br.color_hex.trim().is_empty() {
+            issues.push(format!("Bimanual fold rule #{idx} missing garment_name or color_hex"));
+        } else if let Err(e) = crate::bimanual_fold::parse_hex_color(&br.color_hex) {
+            issues.push(format!(
+                "Bimanual fold rule #{idx} ('{}') invalid color_hex: {e}",
+                br.garment_name
+            ));
+        }
+        if !br.mat_top_z_m.is_finite() || !(0.05..=1.20).contains(&br.mat_top_z_m) {
+            issues.push(format!(
+                "Bimanual fold rule #{idx} ('{}') mat_top_z_m={:.3} outside safe workbench height [0.05, 1.20]",
+                br.garment_name, br.mat_top_z_m
+            ));
+        }
+        if !br.policy.side_cuff_target_y_off_m.is_finite()
+            || br.policy.side_cuff_target_y_off_m.abs() > 0.12
+            || !br.policy.side_hem_target_y_off_m.is_finite()
+            || br.policy.side_hem_target_y_off_m.abs() > 0.12
+        {
+            issues.push(format!(
+                "Bimanual fold rule #{idx} ('{}') side fold target offset out of safe bounds [-0.12, 0.12]",
+                br.garment_name
+            ));
+        }
+        if !br.search_hint_xy[0].is_finite()
+            || !br.search_hint_xy[1].is_finite()
+            || br.search_hint_xy[0].abs() > 2.5
+            || br.search_hint_xy[1].abs() > 2.5
+        {
+            issues.push(format!("Bimanual fold rule #{idx} ('{}') search_hint_xy out of bounds", br.garment_name));
+        }
+        if !br.clean_slot_y_m.is_finite() || !(-1.30..=-0.20).contains(&br.clean_slot_y_m) {
+            issues.push(format!("Bimanual fold rule #{idx} ('{}') clean_slot_y_m={:.3} outside clean zone [-1.30, -0.20]", br.garment_name, br.clean_slot_y_m));
         }
     }
     for o in &plan.obstacles {
@@ -415,6 +522,30 @@ pub fn audit_l2_plan(plan: &L2Plan) -> Vec<String> {
             || o.half[1] <= 0.0
         {
             issues.push(format!("Invalid obstacle geometry for '{}'", o.name));
+        }
+    }
+    for (idx, dr) in plan.open_drawer_rules.iter().enumerate() {
+        if dr.drawer_name.trim().is_empty() || dr.handle_color.trim().is_empty() {
+            issues.push(format!("OpenDrawer rule #{idx} missing drawer_name or handle_color"));
+        }
+        if !dr.handle_hint_xy[0].is_finite()
+            || !dr.handle_hint_xy[1].is_finite()
+            || dr.handle_hint_xy[0].abs() > 3.0
+            || dr.handle_hint_xy[1].abs() > 3.0
+        {
+            issues.push(format!("OpenDrawer rule #{idx} ('{}') handle_hint_xy out of bounds", dr.drawer_name));
+        }
+        if !dr.handle_z_m.is_finite() || !(0.10..=0.55).contains(&dr.handle_z_m) {
+            issues.push(format!(
+                "OpenDrawer rule #{idx} ('{}') handle_z_m={:.3} outside safe range [0.10, 0.55]",
+                dr.drawer_name, dr.handle_z_m
+            ));
+        }
+        if !dr.pull_distance_m.is_finite() || !(0.10..=0.35).contains(&dr.pull_distance_m) {
+            issues.push(format!(
+                "OpenDrawer rule #{idx} ('{}') pull_distance_m={:.3} outside safe range [0.10, 0.35]",
+                dr.drawer_name, dr.pull_distance_m
+            ));
         }
     }
     for (idx, r) in plan.rules.iter().enumerate() {
@@ -551,12 +682,14 @@ pub fn compile_scenario_to_l2_plan(
     let predicates = scenario["judge_predicates"]
         .as_array()
         .or_else(|| scenario["judge"]["predicates"].as_array());
+    let mut open_drawer_rules: Vec<L2OpenDrawerRule> = Vec::new();
     let mut rules: Vec<L2SortRule> = Vec::new();
     let mut rec_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut untouched_objects: Vec<String> = Vec::new();
 
     if let Some(preds) = predicates {
-        // First pass: count how many items share each receptacle to spread slot offsets cleanly.
+        // First pass: count how many items share each receptacle, collect untouched objects,
+        // and detect any closed sliding plastic drawer that must be opened first.
         for p in preds {
             let ptype = p["type"].as_str().unwrap_or("");
             if ptype == "object_on_surface" {
@@ -566,6 +699,39 @@ pub fn compile_scenario_to_l2_plan(
             } else if ptype == "object_untouched" {
                 if let Some(obj) = p["object"].as_str() {
                     untouched_objects.push(obj.to_owned());
+                }
+            } else if ptype == "object_moved_by" {
+                if let Some(obj_name) = p["object"].as_str() {
+                    if let Some(o) = by_name.get(obj_name) {
+                        let aid = o["asset_id"].as_str().unwrap_or("").to_ascii_lowercase();
+                        if aid == "plastic_drawer_tray"
+                            || (o["movable"].as_bool().unwrap_or(false)
+                                && obj_name.to_ascii_lowercase().contains("drawer"))
+                        {
+                            let px = o["position_m"][0].as_f64().unwrap_or(0.0);
+                            let py = o["position_m"][1].as_f64().unwrap_or(0.0);
+                            let pz = o["position_m"][2].as_f64().unwrap_or(0.172);
+                            let dx = o["dimensions_m"][0].as_f64().unwrap_or(0.42);
+                            let dz = o["dimensions_m"][2].as_f64().unwrap_or(0.146);
+                            let yaw_deg = o["yaw_deg"].as_f64().unwrap_or(180.0);
+                            let (sy, cy) = yaw_deg.to_radians().sin_cos();
+                            let min_dist = p["min_distance_m"].as_f64().unwrap_or(0.18);
+                            let pull_dist = (min_dist + 0.06).clamp(0.18, 0.27);
+                            let approach_yaw = ((yaw_deg + 180.0) + 180.0).rem_euclid(360.0) - 180.0;
+                            open_drawer_rules.push(L2OpenDrawerRule {
+                                drawer_name: obj_name.to_owned(),
+                                handle_color: "cyan".to_owned(),
+                                handle_hint_xy: [
+                                    px + cy * (dx * 0.5 + 0.080),
+                                    py + sy * (dx * 0.5 + 0.080),
+                                ],
+                                handle_z_m: pz + dz * 0.58,
+                                approach_yaw_deg: approach_yaw,
+                                pull_distance_m: pull_dist,
+                                tray_depth_m: dx,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -626,27 +792,50 @@ pub fn compile_scenario_to_l2_plan(
                     surf["position_m"][0].as_f64().unwrap_or(0.0),
                     surf["position_m"][1].as_f64().unwrap_or(0.0),
                 ];
+                let s_pos_z = surf["position_m"][2].as_f64().unwrap_or(0.0);
                 let s_dims = [
                     surf["dimensions_m"][0].as_f64().unwrap_or(0.5),
                     surf["dimensions_m"][1].as_f64().unwrap_or(0.5),
                     surf["dimensions_m"][2].as_f64().unwrap_or(0.35),
                 ];
-                let (approach_yaw_deg, front_half_depth_m) = infer_approach_yaw_and_depth(s_pos, s_dims);
+                let surf_aid = surf["asset_id"].as_str().unwrap_or("").to_ascii_lowercase();
+                let is_plastic_drawer = surf_aid == "plastic_drawer_tray";
+                let (approach_yaw_deg, front_half_depth_m) = if is_plastic_drawer {
+                    let yaw_deg = surf["yaw_deg"].as_f64().unwrap_or(180.0);
+                    let app = ((yaw_deg + 180.0) + 180.0).rem_euclid(360.0) - 180.0;
+                    (app, s_dims[0] * 0.5)
+                } else {
+                    infer_approach_yaw_and_depth(s_pos, s_dims)
+                };
 
                 // For compound multi-height furniture, place onto the seat cushion / open shelf /
                 // pulled-open drawer tray rather than the top of the backrest.
-                let surf_aid = surf["asset_id"].as_str().unwrap_or("").to_ascii_lowercase();
                 let surface_z = match surf_aid.as_str() {
                     "sofa" => s_dims[2] * 0.52,
                     "bedroom_chair" => s_dims[2] * 0.50,
                     "bookshelf" => s_dims[2] * 0.52,
                     "wooden_drawer" => s_dims[2] * 0.85,
+                    "plastic_drawer_tray" => s_pos_z + s_dims[2],
                     _ => s_dims[2],
+                };
+                let rec_center_xy = if is_plastic_drawer {
+                    if let Some(dr) = open_drawer_rules.iter().find(|d| d.drawer_name == surf_name) {
+                        let (sy, cy) = surf["yaw_deg"].as_f64().unwrap_or(180.0).to_radians().sin_cos();
+                        [
+                            s_pos[0] + cy * dr.pull_distance_m,
+                            s_pos[1] + sy * dr.pull_distance_m,
+                        ]
+                    } else {
+                        s_pos
+                    }
+                } else {
+                    s_pos
                 };
 
                 // Infer Toss vs Place from instruction/receptacle semantics.
                 let surf_lc = surf_name.to_ascii_lowercase();
                 let obj_lc = obj_name.to_ascii_lowercase();
+                let surf_is_hollow = surf["shape"].as_str().unwrap_or("").eq_ignore_ascii_case("hollow_bin");
                 let mentions_toss_for_item = instr_lc.contains("**toss**")
                     && (instr_lc.contains(&format!("toss** `{obj_lc}`"))
                         || instr_lc.contains(&format!("toss `{obj_lc}`"))
@@ -654,7 +843,9 @@ pub fn compile_scenario_to_l2_plan(
                         || surf_lc.contains("trash")
                         || surf_lc.contains("storage box")
                         || surf_lc.contains("toy box"));
-                let primitive = if mentions_toss_for_item && surface_z <= 0.36 {
+                let primitive = if (mentions_toss_for_item || is_plastic_drawer || surf_is_hollow)
+                    && surface_z <= 0.36
+                {
                     L2ManipPrimitive::Toss
                 } else {
                     L2ManipPrimitive::Place
@@ -680,12 +871,18 @@ pub fn compile_scenario_to_l2_plan(
                     obj_height_m: obj_h,
                     receptacle: Some(L2ReceptacleSpec {
                         name: surf_name.to_owned(),
-                        center_xy: s_pos,
+                        center_xy: rec_center_xy,
                         size_xy: [s_dims[0], s_dims[1]],
                         height_m: surface_z,
                         approach_yaw_deg,
                         front_half_depth_m,
-                        dock_standoff_m: if surface_z >= 0.415 { 0.382 } else { 0.365 },
+                        dock_standoff_m: if is_plastic_drawer {
+                            0.388
+                        } else if surface_z >= 0.415 {
+                            0.382
+                        } else {
+                            0.365
+                        },
                         reach_x_m: if primitive == L2ManipPrimitive::Toss {
                             0.460
                         } else {
@@ -767,9 +964,63 @@ pub fn compile_scenario_to_l2_plan(
         }
     }
 
-    if rules.is_empty() {
+    let mut bimanual_fold_rules = Vec::new();
+    let check_list = scenario["judge_predicates"]
+        .as_array()
+        .or_else(|| scenario["judge_checks"].as_array());
+    if let Some(checks) = check_list {
+        let mut cloth_objs: Vec<String> = Vec::new();
+        for p in checks {
+            if p["type"].as_str() == Some("cloth_folded") {
+                if let Some(name) = p["object"].as_str() {
+                    if !cloth_objs.iter().any(|x| x == name) {
+                        cloth_objs.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        if !cloth_objs.is_empty() {
+            // Find workbench top_z (default 0.260 m) and clean zone Y range
+            let mat_top_z = by_name
+                .values()
+                .find(|o| o["id"].as_str() == Some("folding_workbench"))
+                .and_then(|o| {
+                    let base_z = o["position_m"][2].as_f64().unwrap_or(0.0);
+                    o["dimensions_m"][2].as_f64().map(|h| base_z + h)
+                })
+                .unwrap_or(MAT_TOP_Z_DEFAULT);
+            let n_garments = cloth_objs.len();
+            // Assign farthest clean-zone slot first (-1.04 -> -0.68 -> -0.34) so later carries never clip earlier folded squares!
+            for (gi, gname) in cloth_objs.iter().enumerate() {
+                let Some(obj) = by_name.get(gname.as_str()) else { continue };
+                let color_hex = obj["color"].as_str().unwrap_or("#38BDF8").to_owned();
+                let hint = [
+                    obj["position_m"][0].as_f64().unwrap_or(0.415),
+                    obj["position_m"][1].as_f64().unwrap_or(0.50),
+                ];
+                let clean_slot_y = if n_garments == 1 {
+                    -0.78
+                } else {
+                    let lo = -1.04_f64;
+                    let hi = -0.36_f64;
+                    let frac = gi as f64 / (n_garments - 1) as f64;
+                    lo + (hi - lo) * frac
+                };
+                bimanual_fold_rules.push(L2BimanualFoldRule {
+                    garment_name: gname.clone(),
+                    color_hex,
+                    search_hint_xy: hint,
+                    clean_slot_y_m: clean_slot_y,
+                    mat_top_z_m: mat_top_z,
+                    policy: L2BimanualFoldPolicy::default(),
+                });
+            }
+        }
+    }
+
+    if open_drawer_rules.is_empty() && rules.is_empty() && bimanual_fold_rules.is_empty() {
         return Err(format!(
-            "Scenario '{sid}' has no object_on_surface/object_in_region predicates for deterministic L2 sort plan (author a custom steps plan instead)"
+            "Scenario '{sid}' has no object_on_surface/object_in_region/cloth_folded predicates for deterministic L2 plan (author a custom steps plan instead)"
         ));
     }
 
@@ -781,8 +1032,10 @@ pub fn compile_scenario_to_l2_plan(
         perception_mode,
         execution_target,
         obstacles,
+        open_drawer_rules,
         rules,
         steps: Vec::new(),
+        bimanual_fold_rules,
     })
 }
 
@@ -910,13 +1163,14 @@ pub fn write_l2_dataflow_yaml(out_path: &Path, cfg: &L2DataflowConfig) -> io::Re
     path: {bin}
     args: --role pose-tree
     env:
-      DORA_REQ_PORTS: "req_perception,req_grasp,req_place,req_toss,req_push,req_orchestrator"
+      DORA_REQ_PORTS: "req_perception,req_grasp,req_place,req_toss,req_push,req_bimanual_fold,req_orchestrator"
     inputs:
       req_perception: perception_node/pose_req
       req_grasp: skill_visual_grasp/pose_req
       req_place: skill_dock_place/pose_req
       req_toss: skill_dock_toss/pose_req
       req_push: skill_align_push/pose_req
+      req_bimanual_fold: skill_bimanual_fold/pose_req
       req_orchestrator: skill_orchestrator/pose_req
     outputs:
       - res_perception
@@ -924,6 +1178,7 @@ pub fn write_l2_dataflow_yaml(out_path: &Path, cfg: &L2DataflowConfig) -> io::Re
       - res_place
       - res_toss
       - res_push
+      - res_bimanual_fold
       - res_orchestrator
       - dpt1_tf
 
@@ -950,7 +1205,7 @@ pub fn write_l2_dataflow_yaml(out_path: &Path, cfg: &L2DataflowConfig) -> io::Re
       PERCEPTION_MODE: "{perc_mode}"
       VLM_INSTRUCTION: "{esc_instr}"
       DORA_USE_POSE_TREE: "1"
-      DORA_REQ_PORTS: "req_orchestrator,req_safe_nav,req_grasp,req_place,req_toss,req_push"
+      DORA_REQ_PORTS: "req_orchestrator,req_safe_nav,req_grasp,req_place,req_toss,req_push,req_bimanual_fold"
     inputs:
       req_orchestrator: skill_orchestrator/perceive_req
       req_safe_nav: skill_safe_nav/perceive_req
@@ -958,6 +1213,7 @@ pub fn write_l2_dataflow_yaml(out_path: &Path, cfg: &L2DataflowConfig) -> io::Re
       req_place: skill_dock_place/perceive_req
       req_toss: skill_dock_toss/perceive_req
       req_push: skill_align_push/perceive_req
+      req_bimanual_fold: skill_bimanual_fold/perceive_req
       pose_res: pose_tree_node/res_perception
 {vlm_inputs}    outputs:
       - res_orchestrator
@@ -966,6 +1222,7 @@ pub fn write_l2_dataflow_yaml(out_path: &Path, cfg: &L2DataflowConfig) -> io::Re
       - res_place
       - res_toss
       - res_push
+      - res_bimanual_fold
       - pose_req
 {vlm_outputs}
 "#,
@@ -998,7 +1255,7 @@ pub fn write_l2_dataflow_yaml(out_path: &Path, cfg: &L2DataflowConfig) -> io::Re
     path: {bin}
     args: --role nav
     env:
-      DORA_REQ_PORTS: "req_orchestrator,req_safe_nav,req_grasp,req_place,req_toss,req_push"
+      DORA_REQ_PORTS: "req_orchestrator,req_safe_nav,req_grasp,req_place,req_toss,req_push,req_bimanual_fold"
     inputs:
       req_orchestrator: skill_orchestrator/nav_req
       req_safe_nav: skill_safe_nav/nav_req
@@ -1006,6 +1263,7 @@ pub fn write_l2_dataflow_yaml(out_path: &Path, cfg: &L2DataflowConfig) -> io::Re
       req_place: skill_dock_place/nav_req
       req_toss: skill_dock_toss/nav_req
       req_push: skill_align_push/nav_req
+      req_bimanual_fold: skill_bimanual_fold/nav_req
       nav_arena_res: arena_node/nav_arena_res
     outputs:
       - nav_arena_req
@@ -1015,18 +1273,20 @@ pub fn write_l2_dataflow_yaml(out_path: &Path, cfg: &L2DataflowConfig) -> io::Re
       - res_place
       - res_toss
       - res_push
+      - res_bimanual_fold
 
   - id: manip_node
     path: {bin}
     args: --role manip
     env:
-      DORA_REQ_PORTS: "req_orchestrator,req_grasp,req_place,req_toss,req_push"
+      DORA_REQ_PORTS: "req_orchestrator,req_grasp,req_place,req_toss,req_push,req_bimanual_fold"
     inputs:
       req_orchestrator: skill_orchestrator/manip_req
       req_grasp: skill_visual_grasp/manip_req
       req_place: skill_dock_place/manip_req
       req_toss: skill_dock_toss/manip_req
       req_push: skill_align_push/manip_req
+      req_bimanual_fold: skill_bimanual_fold/manip_req
       manip_arena_res: arena_node/manip_arena_res
     outputs:
       - manip_arena_req
@@ -1035,6 +1295,7 @@ pub fn write_l2_dataflow_yaml(out_path: &Path, cfg: &L2DataflowConfig) -> io::Re
       - res_place
       - res_toss
       - res_push
+      - res_bimanual_fold
 
 "#
     ));
@@ -1117,6 +1378,22 @@ pub fn write_l2_dataflow_yaml(out_path: &Path, cfg: &L2DataflowConfig) -> io::Re
       - manip_req
       - pose_req
 
+  - id: skill_bimanual_fold
+    path: {bin}
+    args: --role skill-bimanual-fold
+    inputs:
+      skill_req: skill_orchestrator/bimanual_fold_req
+      perceive_res: perception_node/res_bimanual_fold
+      nav_res: nav_node/res_bimanual_fold
+      manip_res: manip_node/res_bimanual_fold
+      pose_res: pose_tree_node/res_bimanual_fold
+    outputs:
+      - skill_res
+      - perceive_req
+      - nav_req
+      - manip_req
+      - pose_req
+
 "#
     ));
 
@@ -1141,6 +1418,7 @@ pub fn write_l2_dataflow_yaml(out_path: &Path, cfg: &L2DataflowConfig) -> io::Re
       place_res: skill_dock_place/skill_res
       toss_res: skill_dock_toss/skill_res
       push_res: skill_align_push/skill_res
+      bimanual_fold_res: skill_bimanual_fold/skill_res
     outputs:
       - perceive_req
       - nav_req
@@ -1151,6 +1429,7 @@ pub fn write_l2_dataflow_yaml(out_path: &Path, cfg: &L2DataflowConfig) -> io::Re
       - place_req
       - toss_req
       - push_req
+      - bimanual_fold_req
 "#
     ));
 
@@ -1187,8 +1466,8 @@ pub fn write_l2_node_manifests(factory_dir: &Path) -> io::Result<PathBuf> {
             source_repo: "https://github.com/dorobot-org/dora-pose-tree",
             language: "rust",
             description: "Time-indexed SE(3) kinematic transform tree for Adora Nano backed by dorobot-org/dora-pose-tree + DPT1 binary wire codec.",
-            inputs: &["req_perception", "req_grasp", "req_place", "req_toss", "req_push", "req_orchestrator"],
-            outputs: &["res_perception", "res_grasp", "res_place", "res_toss", "res_push", "res_orchestrator", "dpt1_tf"],
+            inputs: &["req_perception", "req_grasp", "req_place", "req_toss", "req_push", "req_bimanual_fold", "req_orchestrator"],
+            outputs: &["res_perception", "res_grasp", "res_place", "res_toss", "res_push", "res_bimanual_fold", "res_orchestrator", "dpt1_tf"],
         },
         Spec {
             id: "vlm_perception_bridge",
@@ -1198,8 +1477,8 @@ pub fn write_l2_node_manifests(factory_dir: &Path) -> io::Result<PathBuf> {
             source_repo: "https://github.com/dorobot-org/dorobot",
             language: "rust+python-optional",
             description: "Onboard RGB + dorobot/dora_vlm_node (Qwen2-VL-2B) RGB8/scene_understanding perception node fused with dora-pose-tree.",
-            inputs: &["req_orchestrator", "req_safe_nav", "req_grasp", "req_place", "req_toss", "req_push", "pose_res", "vlm_scene_understanding"],
-            outputs: &["res_orchestrator", "res_safe_nav", "res_grasp", "res_place", "res_toss", "res_push", "pose_req", "vlm_image", "vlm_instruction", "vlm_control_cmd"],
+            inputs: &["req_orchestrator", "req_safe_nav", "req_grasp", "req_place", "req_toss", "req_push", "req_bimanual_fold", "pose_res", "vlm_scene_understanding"],
+            outputs: &["res_orchestrator", "res_safe_nav", "res_grasp", "res_place", "res_toss", "res_push", "res_bimanual_fold", "pose_req", "vlm_image", "vlm_instruction", "vlm_control_cmd"],
         },
         Spec {
             id: "real_nano_feetech_base",
@@ -1268,6 +1547,17 @@ pub fn write_l2_node_manifests(factory_dir: &Path) -> io::Result<PathBuf> {
             outputs: &["skill_res", "perceive_req", "nav_req", "manip_req", "pose_req"],
         },
         Spec {
+            id: "skill_bimanual_fold",
+            skill_id: "tidybot.manip.bimanual_tshirt_fold",
+            role: "skill-bimanual-fold",
+            category: "skill-manipulation",
+            source_repo: "https://github.com/dorobot-org/aisle-studio",
+            language: "rust",
+            description: "Onboard-RGB closed-loop bimanual thin-shell garment flattening, third-folding, square-folding, and clean-zone delivery node.",
+            inputs: &["skill_req", "perceive_res", "nav_res", "manip_res", "pose_res"],
+            outputs: &["skill_res", "perceive_req", "nav_req", "manip_req", "pose_req"],
+        },
+        Spec {
             id: "skill_orchestrator",
             skill_id: "tidybot.policy.personalized_sort_plan",
             role: "skill-orchestrator",
@@ -1275,8 +1565,8 @@ pub fn write_l2_node_manifests(factory_dir: &Path) -> io::Result<PathBuf> {
             source_repo: "https://github.com/dorobot-org/aisle-studio",
             language: "rust",
             description: "Zero-compile declarative L2 plan orchestrator (`dorobot.l2.plan/1`) dispatching tasks across all L2 Dora 1.1.0 skill nodes.",
-            inputs: &["perceive_res", "nav_res", "manip_res", "pose_res", "safe_nav_res", "grasp_res", "place_res", "toss_res", "push_res"],
-            outputs: &["perceive_req", "nav_req", "manip_req", "pose_req", "safe_nav_req", "grasp_req", "place_req", "toss_req", "push_req"],
+            inputs: &["perceive_res", "nav_res", "manip_res", "pose_res", "safe_nav_res", "grasp_res", "place_res", "toss_res", "push_res", "bimanual_fold_res"],
+            outputs: &["perceive_req", "nav_req", "manip_req", "pose_req", "safe_nav_req", "grasp_req", "place_req", "toss_req", "push_req", "bimanual_fold_req"],
         },
     ];
 
@@ -1505,5 +1795,66 @@ mod tests {
         let pp = plan.rules[1].push_params.unwrap();
         assert_eq!(pp[0], 0.0);
         assert!((pp[2] - 0.80).abs() < 1e-4, "expected x_range[0]+0.08=0.80, got {}", pp[2]);
+    }
+
+    #[test]
+    fn compile_bimanual_tshirt_fold_scenario_produces_valid_dora_l2_graph() {
+        let sc_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/dora_skill_factory/scenarios/tidybot_10_bimanual_tshirt_fold.json");
+        let scenario: Value = serde_json::from_str(&fs::read_to_string(&sc_path).unwrap()).unwrap();
+        let plan = compile_scenario_to_l2_plan(
+            &scenario,
+            L2PerceptionMode::Rust,
+            L2ExecutionTarget::Sim,
+        )
+        .unwrap();
+        assert!(audit_l2_plan(&plan).is_empty(), "audit issues: {:?}", audit_l2_plan(&plan));
+        assert_eq!(plan.bimanual_fold_rules.len(), 3);
+        assert_eq!(plan.bimanual_fold_rules[0].garment_name, "Sky Kids T-Shirt");
+        assert!((plan.bimanual_fold_rules[0].clean_slot_y_m - (-1.04)).abs() < 1e-4);
+        assert!(plan
+            .crystallized_skills_used()
+            .contains(&"tidybot.manip.bimanual_rgb_tshirt_fold".to_owned()));
+
+        let tmp = std::env::temp_dir().join("test_l2_bimanual_fold_df");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let df_path = tmp.join("dataflow_l2.yml");
+        write_l2_dataflow_yaml(
+            &df_path,
+            &L2DataflowConfig {
+                dora_node_bin: PathBuf::from("/usr/local/bin/nano_dora_node"),
+                plan_path: tmp.join("plan.json"),
+                arena_url: "http://127.0.0.1:8767".to_owned(),
+                perception_mode: L2PerceptionMode::Rust,
+                execution_target: L2ExecutionTarget::Sim,
+                dorobot_repo: None,
+                python_bin: "python3".to_owned(),
+                vlm_manifest: DEFAULT_VLM_MANIFEST_REL.to_owned(),
+                vlm_log_dir: tmp.join("vlm_logs"),
+                default_instruction: "fold tshirts".to_owned(),
+                base_port: None,
+                left_arm_port: None,
+                right_arm_port: None,
+                only_rule_index: None,
+            },
+        )
+        .unwrap();
+        let yml = fs::read_to_string(&df_path).unwrap();
+        assert!(yml.contains("id: skill_bimanual_fold"));
+        let bundled_dora = Path::new("/Applications/AISLE Studio.app/Contents/Resources/runtime/bin/dora");
+        if bundled_dora.is_file() {
+            let out = std::process::Command::new(bundled_dora)
+                .args(["validate", df_path.to_str().unwrap()])
+                .output()
+                .expect("dora validate spawn");
+            assert!(
+                out.status.success(),
+                "dora validate failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

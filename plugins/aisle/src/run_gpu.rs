@@ -25,6 +25,35 @@ const CLOTH_MESH_BASE_KEY: u64 = 10_000;
 const ARENA_ENV_ID_MASK: u64 = 0xA2E4_0000_0000_0000;
 const PREVIEW_ENV_ID_MASK: u64 = 0x5CE4_0000_0000_0000;
 
+pub(crate) fn prepared_frame(w: &Workbench) -> Option<LiveSceneFrame> {
+    if w.plan["kind"] == "dora-skill" {
+        let path = std::path::Path::new(w.plan["spec_skill"]["package"]["scenario_path"].as_str()?);
+        let raw = std::fs::read_to_string(path).ok()?;
+        if w.plan["scenario_sha256"] != dorobot_nexus_native::sha256_bytes(raw.as_bytes()) {
+            return None;
+        }
+        return scenario_preview(path, w.prepared_digest()?, &raw);
+    }
+    let env = w.prepared_environment()?;
+    let floor_z = w.preview_floor_z()?;
+    let id = u64::from_str_radix(w.prepared_digest()?.get(..12)?, 16).ok()?;
+    Some(LiveSceneFrame {
+        tick: 0,
+        step: 0,
+        robot: w.robot.name().to_owned(),
+        floor_z,
+        base_pos: [0.0, 0.0, if w.robot == Robot::G1 { 0.0 } else { 0.036 }],
+        base_quat: [0.0, 0.0, 0.0, 1.0],
+        link_poses: Vec::new(),
+        dynamic_poses: Vec::new(),
+        cloth_states: synthesize_initial_cloth_states(&env),
+        env: Arc::new(env),
+        env_id: PREVIEW_ENV_ID_MASK | id,
+        contacted: Vec::new(),
+        hud_note: Some(w.task.clone()),
+    })
+}
+
 /// Builds a lightweight interactive Metal 3D `LiveSceneFrame` directly from a Dora Skill Factory
 /// scenario JSON (`scene` + `robot_start`) so unfrozen tasks immediately display their full 3D room
 /// and objects even before an Auto-RSI run begins.
@@ -33,7 +62,11 @@ pub(crate) fn preview_frame_from_scenario_json(
     id: &str,
 ) -> Option<LiveSceneFrame> {
     let raw = std::fs::read_to_string(path).ok()?;
-    let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    scenario_preview(path, id, &raw)
+}
+
+fn scenario_preview(path: &std::path::Path, id: &str, raw: &str) -> Option<LiveSceneFrame> {
+    let doc: serde_json::Value = serde_json::from_str(raw).ok()?;
     let scene_val = doc.get("scene")?;
     let mut env: dorobot_nexus_native::NexusEnvironment =
         serde_json::from_value(scene_val.clone()).ok()?;
@@ -114,9 +147,7 @@ impl SimPhysicsEngine {
 
     pub(crate) fn arena_url(self) -> String {
         match self {
-            Self::Nexus => std::env::var("AISLE_ARP_ARENA_URL")
-                .or_else(|_| std::env::var("ARENA_URL"))
-                .unwrap_or_else(|_| "http://127.0.0.1:8766".to_owned()),
+            Self::Nexus => dorobot_studio_core::api::dora_factory::nexus_arena_url(),
             Self::MuJoCo => std::env::var("AISLE_MUJOCO_ARENA_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:8767".to_owned()),
         }
@@ -381,7 +412,16 @@ impl ArenaLiveBridge {
                                 consecutive_failures = 0;
                             }
                         }
-                        match fetch_scene_frame_with_meta_http(&active_url, &mut cached_env) {
+                        let reply = fetch_scene_frame_with_meta_http(&active_url, &mut cached_env);
+                        // The user can switch arenas while the old HTTP request
+                        // is in flight. Never publish that response into the new view.
+                        let Ok(selected) = arena_url.lock() else {
+                            break;
+                        };
+                        if *selected != active_url {
+                            continue;
+                        }
+                        match reply {
                             Some((frame, meta)) => {
                                 consecutive_failures = 0;
                                 let now = Instant::now();
@@ -412,6 +452,7 @@ impl ArenaLiveBridge {
                                         snap.last_heartbeat = now;
                                     }
                                 }
+                                drop(selected);
                                 std::thread::sleep(Duration::from_millis(50));
                             }
                             None => {
@@ -427,8 +468,10 @@ impl ArenaLiveBridge {
                                         }
                                         SignalToUI::set_ui_signal();
                                     }
+                                    drop(selected);
                                     std::thread::sleep(Duration::from_millis(1000));
                                 } else {
+                                    drop(selected);
                                     std::thread::sleep(Duration::from_millis(350));
                                 }
                             }
@@ -454,29 +497,8 @@ impl Drop for ArenaLiveBridge {
     }
 }
 
-fn http_health_ok(arena_url: &str) -> bool {
-    let host_port = arena_url
-        .trim()
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .trim_end_matches('/')
-        .split('/')
-        .next()
-        .unwrap_or("127.0.0.1:8767");
-    let Some(addr) = host_port.to_socket_addrs().ok().and_then(|mut it| it.next()) else {
-        return false;
-    };
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-    let req = format!("GET /health HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 64];
-    matches!(stream.read(&mut buf), Ok(n) if n > 0 && std::str::from_utf8(&buf[..n]).is_ok_and(|s| s.contains("200")))
-}
+static MUJOCO_SERVER_CHILD: std::sync::Mutex<Option<std::process::Child>> =
+    std::sync::Mutex::new(None);
 
 /// Ensures `mujoco_sim_server.py` is listening on `arena_url` (default `127.0.0.1:8767`),
 /// launching it in the background using the workspace or sibling `dorobot-nexus` MuJoCo venv.
@@ -485,8 +507,21 @@ pub(crate) fn ensure_mujoco_server_running(arena_url: &str) {
     let _ = std::thread::Builder::new()
         .name("aisle-mujoco-launcher".into())
         .spawn(move || {
-            if http_health_ok(&url) {
+            if dorobot_studio_core::api::dora_factory::probe_mujoco_arena_health(&url).is_ok() {
                 return;
+            }
+            if dorobot_studio_core::api::dora_factory::probe_nexus_arena_health(&url).is_ok() {
+                // Another engine is already occupying this endpoint; do not spawn a conflicting
+                // MuJoCo server onto the same port (callers will fail closed on engine mismatch).
+                return;
+            }
+            if let Ok(mut guard) = MUJOCO_SERVER_CHILD.lock() {
+                if let Some(child) = guard.as_mut() {
+                    if matches!(child.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    *guard = None;
+                }
             }
             let bind = url
                 .trim()
@@ -557,11 +592,16 @@ pub(crate) fn ensure_mujoco_server_running(arena_url: &str) {
             if let Some(scene) = scene_cands.into_iter().find(|p| p.is_file()) {
                 cmd.arg("--scene").arg(scene);
             }
-            let _ = cmd
+            if let Ok(child) = cmd
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .spawn();
+                .spawn()
+            {
+                if let Ok(mut guard) = MUJOCO_SERVER_CHILD.lock() {
+                    *guard = Some(child);
+                }
+            }
         });
 }
 
@@ -605,18 +645,24 @@ impl LiveGpuState {
         }
     }
 
-    pub(crate) fn cadence_label(&self) -> String {
+    pub(crate) fn measured_fps(&self) -> Option<f64> {
         let now = Instant::now();
         if let (Some(first), Some(last)) = (self.fps_samples.front(), self.fps_samples.back()) {
             if now.saturating_duration_since(*last) < Duration::from_millis(1500) {
                 let span = last.saturating_duration_since(*first);
                 if span >= Duration::from_millis(400) && self.fps_samples.len() >= 2 {
                     let fps = (self.fps_samples.len() - 1) as f64 / span.as_secs_f64();
-                    return format!("{fps:.1} FPS · Metal 3D");
+                    return Some(fps);
                 }
             }
         }
-        "Metal 3D".into()
+        None
+    }
+
+    pub(crate) fn cadence_label(&self) -> String {
+        self.measured_fps()
+            .map(|fps| format!("{fps:.1} FPS · Metal 3D"))
+            .unwrap_or_else(|| "Metal 3D".into())
     }
 }
 
@@ -1637,7 +1683,17 @@ impl Panel {
         // Prefer in-process simulation while actively running; otherwise honor an explicit
         // browser scene preview when idle, or stay connected to the live Metal arena.
         let (frame_opt, using_arena) = if w.running_local_trial() {
-            (local_frame, false)
+            (local_frame.or(preview_frame), false)
+        } else if self.prepared_run {
+            let current = w
+                .prepared_digest()
+                .is_some_and(|s| w.evidence["controller_hash"] == s);
+            (
+                local_frame
+                    .filter(|f| current && f.robot.contains(w.robot.name()))
+                    .or(preview_frame),
+                false,
+            )
         } else if prefer_preview && preview_frame.is_some() {
             (preview_frame, false)
         } else if let Some((a_frame, last_heartbeat)) = arena_entry {
@@ -1653,18 +1709,30 @@ impl Panel {
         };
 
         // 1. Load or swap the full high-res URDF mesh asynchronously on robot switch.
-        let wanted_robot = if using_arena || (prefer_preview && frame_opt.is_some()) {
-            Robot::Nano
-        } else {
-            w.robot
-        };
+        let wanted_robot =
+            if using_arena || (!self.prepared_run && prefer_preview && frame_opt.is_some()) {
+                Robot::Nano
+            } else {
+                w.robot
+            };
         let robot_path = wanted_robot.model();
         let needs_robot = self.live_gpu_state.loaded_robot != Some(wanted_robot);
-        if needs_robot {
-            self.model.request(Some((
+        if needs_robot
+            && self.model.request(Some((
                 robot_path.clone(),
                 robot_path.parent().unwrap().into(),
-            )));
+            )))
+        {
+            // Drop the previous model and room together, even if the user
+            // switches straight back before the mesh loader responds.
+            for view in [&viewer_ref, &aux_ref] {
+                view.clear_robot(cx);
+                if let Some(mut viewer) = view.borrow_mut() {
+                    viewer.clear_external(cx);
+                }
+            }
+            self.live_gpu_state = LiveGpuState::default();
+            self.live_gpu_aux_state = LiveGpuState::default();
         }
         if let Some(Ok(robot)) = self.model.take_ready() {
             if let Some(mut viewer) = viewer_ref.borrow_mut() {
@@ -1697,7 +1765,9 @@ impl Panel {
             }
         }
 
-        let Some(frame) = frame_opt else {
+        let Some(frame) =
+            frame_opt.filter(|_| self.live_gpu_state.loaded_robot == Some(wanted_robot))
+        else {
             if self.live_gpu_state.uploaded_env_id.is_some() {
                 if let Some(mut viewer) = viewer_ref.borrow_mut() {
                     viewer.clear_external(cx);

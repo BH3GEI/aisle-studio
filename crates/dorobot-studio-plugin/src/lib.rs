@@ -26,6 +26,7 @@ pub struct PluginDescriptor {
 
 pub struct PanelContext<'a> {
     pub backend: &'a dyn Backend,
+    pub control_bus: Option<&'a dorobot_studio_core::studio_state::StudioControlBus>,
     pub rig_editing: bool,
     pub show_help: bool,
     pub show_details: bool,
@@ -56,6 +57,10 @@ pub trait StudioPlugin {
 
 pub trait PluginPanel {
     fn root(&self) -> WidgetRef;
+    fn sub_mode(&self, _backend: &dyn Backend) -> Option<&'static str> {
+        None
+    }
+    fn select_sub_mode(&mut self, _mode: &str, _backend: &mut dyn Backend) {}
     fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>);
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions, backend: &mut dyn Backend)
         -> bool;
@@ -184,6 +189,22 @@ impl PluginRegistry {
     }
     pub fn selected(&self) -> Option<&str> {
         self.selected.as_deref()
+    }
+    pub fn selected_sub_mode(&self, backend: &dyn Backend) -> Option<&'static str> {
+        let page = self.selected()?;
+        self.mounted
+            .iter()
+            .find(|p| p.descriptor.id == page)?
+            .instance
+            .sub_mode(backend)
+    }
+    pub fn select_sub_mode(&mut self, mode: &str, backend: &mut dyn Backend) {
+        let Some(page) = self.selected.as_deref() else {
+            return;
+        };
+        if let Some(p) = self.mounted.iter_mut().find(|p| p.descriptor.id == page) {
+            p.instance.select_sub_mode(mode, backend);
+        }
     }
     pub fn follow_navigation(&mut self) {
         self.selected = None;

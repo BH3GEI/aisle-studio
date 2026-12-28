@@ -791,6 +791,10 @@ pub struct SceneEditorPane {
     #[rust]
     candidate: Option<Scene>,
     #[rust]
+    store_preview: Option<(String, u64)>,
+    #[rust]
+    preview_choice: Option<bool>,
+    #[rust]
     review: agents::Review,
     #[rust]
     drag: Option<Drag>,
@@ -2427,6 +2431,11 @@ impl SceneEditorPane {
             self.sync(cx);
             return Ok(());
         }
+        if self.store_preview.is_some() && (click(ids!(apply)) || click(ids!(cancel))) {
+            self.preview_choice = Some(click(ids!(apply)));
+            SignalToUI::set_ui_signal();
+            return Ok(());
+        }
         if click(ids!(cancel)) {
             self.review = Default::default();
             self.candidate = None;
@@ -3168,6 +3177,13 @@ impl SceneEditorPaneRef {
         w.toggle_fullscreen(cx);
         true
     }
+    pub fn take_preview_choice(&self) -> Option<(String, u64, bool, Scene)> {
+        let mut w = self.borrow_mut()?;
+        let commit = w.preview_choice.take()?;
+        let (tx, rev) = w.store_preview.clone()?;
+        Some((tx, rev, commit, w.candidate.clone()?))
+    }
+
     pub fn take_open_request(&self) -> bool {
         self.borrow_mut()
             .map(|mut w| std::mem::take(&mut w.open_requested))
@@ -3245,7 +3261,8 @@ impl SceneEditorPaneRef {
         }
         let doc_changed = w.editor.scene.id != export.scene.id
             || w.editor.scene.revision != export.scene.revision;
-        w.pinned.extend(export.pinned.clone());
+        // Avoid carrying provisional revisions into an unrelated scene edit.
+        w.pinned.clone_from(&export.pinned);
         w.catalog = export.catalog.clone();
         if w.editor.scene.id == export.scene.id {
             w.editor.change(export.scene.clone());
@@ -3256,7 +3273,17 @@ impl SceneEditorPaneRef {
             w.baseline = export.scene.clone();
         }
         w.selected = export.selected_id.clone();
+        w.store_preview = export
+            .preview_id
+            .as_ref()
+            .map(|id| (id.clone(), export.state_rev));
+        w.preview_choice = None;
         w.candidate = export.candidate.clone();
+        w.review = Default::default();
+        w.review.source = export
+            .candidate
+            .as_ref()
+            .and_then(|s| s.edit_history.last().cloned());
         if !export.scene.instances.is_empty() {
             w.starter_dismissed = true;
         }
@@ -3272,7 +3299,7 @@ impl SceneEditorPaneRef {
         &self,
     ) -> Option<(Scene, HashMap<Revision, Asset>, Vec<Asset>, Option<String>)> {
         let w = self.borrow()?;
-        if !w.loaded || w.model.is_some() {
+        if !w.loaded || w.model.is_some() || w.store_preview.is_some() {
             return None;
         }
         Some((

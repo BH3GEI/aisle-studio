@@ -140,6 +140,20 @@ impl Survey {
         Ok(())
     }
 
+    pub(crate) fn verify_source(&self, photo: &Photo) -> Result<()> {
+        if !matches!(photo.format.as_str(), "png" | "jpg") {
+            bail!("Unsupported survey photo format");
+        }
+        let path = self
+            .photos()
+            .join(&photo.id)
+            .join(format!("original.{}", photo.format));
+        if dorobot_nexus_native::sha256_file(&path)? != photo.sha256 {
+            bail!("Survey photo changed since import");
+        }
+        Ok(())
+    }
+
     pub fn preview(&self, photo: &Photo, thumbnail: bool) -> Result<image::RgbImage> {
         let name = if thumbnail {
             "thumbnail.png"

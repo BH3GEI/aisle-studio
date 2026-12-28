@@ -42,14 +42,17 @@ pub enum VerificationTier {
 
 impl VerificationTier {
     pub fn is_pinnable(self) -> bool {
-        !matches!(self, Self::DraftUnverified | Self::GateFailed)
+        !matches!(
+            self,
+            Self::DraftUnverified | Self::GateFailed | Self::TrialDistilled
+        )
     }
 
     pub fn from_dora_str(raw: &str, passed: bool, gate_trials: Option<usize>) -> Self {
         match raw {
             "gate-verified" if passed => Self::GateVerified,
             "scene-verified" if passed => Self::SceneVerified,
-            "trial-distilled" if passed => Self::TrialDistilled,
+            "trial-distilled" => Self::DraftUnverified,
             "gate-failed" => Self::GateFailed,
             "draft-unverified" => Self::DraftUnverified,
             _ if passed && gate_trials.is_some_and(|n| n > 1) => Self::GateVerified,
@@ -605,8 +608,11 @@ fn selected_path(state_dir: &Path, robot: &str) -> PathBuf {
 /// Compute a deterministic SHA-256 digest over the immutable core files of a Dora skill package,
 /// intentionally excluding volatile recordings/logs (`dora.log`, `camera/`, `gpu_frames.json`).
 pub fn dora_skill_digest(skill_dir: &Path) -> io::Result<String> {
-    const CORE_FILES: [&str; 6] = [
+    const CORE_FILES: [&str; 9] = [
+        "plan.json",
         "skill_node.rs",
+        "skill_node",
+        "main",
         "dataflow.yml",
         "skill.json",
         "gate_report.json",
@@ -1316,10 +1322,31 @@ mod tests {
         let state = aisle.join("spec-skills");
         let user_factory = dora_factory::user_factory_dir_in(&aisle);
 
-        write_dora_skill(&user_factory, "99_custom_gate", true, "gate-verified", "fn main(){}");
-        write_dora_skill(&user_factory, "98_unverified_draft", false, "draft-unverified", "fn main(){}");
+        write_dora_skill(
+            &user_factory,
+            "99_custom_gate",
+            true,
+            "gate-verified",
+            "fn main(){}",
+        );
+        write_dora_skill(
+            &user_factory,
+            "98_unverified_draft",
+            false,
+            "draft-unverified",
+            "fn main(){}",
+        );
 
+        write_dora_skill(
+            &user_factory,
+            "97_inherited",
+            true,
+            "trial-distilled",
+            "fn main(){}",
+        );
         let cat = discover(&studio, &aisle, &state, "Nano", false).expect("discover Nano");
+        assert!(!cat.entries.iter().any(|e| e.id == "dora:97_inherited"));
+        assert!(select(&studio, &aisle, &state, "Nano", "dora:97_inherited", None).is_err());
         assert!(cat.entries.iter().any(|e| e.id == "dora:99_custom_gate" && e.verification_tier == VerificationTier::GateVerified));
         assert!(!cat.entries.iter().any(|e| e.id == "dora:98_unverified_draft"));
         assert!(cat.entries.iter().any(|e| e.kind == SkillKind::BuiltinBaseline && e.name == "table-transfer"));

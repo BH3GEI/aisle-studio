@@ -60,7 +60,10 @@ impl ExperimentPane {
             return Err("Choose a repetition in this experiment".into());
         }
         if self.use_native() {
-            let seed = super::repetition_seed(&cfg, repetition - 1);
+            if let Some(controller) = &self.controller {
+                super::native_batch::validate_controller(controller)?;
+            }
+            let seed = super::native_batch::seeds(&cfg)?[repetition - 1];
             // The layout this repetition's trial will simulate: the bound scene with the values
             // drawn for its seed.
             let task_doc = match &self.controller {

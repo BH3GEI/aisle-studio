@@ -990,7 +990,8 @@ pub fn build_perturbed_trial_reset(
 
     let mut r_dx = 0.0;
     let mut r_dy = 0.0;
-    let r_dyaw = rng.next_signed() * cfg.perturb_yaw_deg.to_radians();
+    // Both Nexus and MuJoCo interpret `robot_start[2]` as degrees.
+    let r_dyaw_deg = rng.next_signed() * cfg.perturb_yaw_deg;
     for _ in 0..8 {
         let cdx = rng.next_signed() * cfg.perturb_xy_m;
         let cdy = rng.next_signed() * cfg.perturb_xy_m;
@@ -1007,9 +1008,10 @@ pub fn build_perturbed_trial_reset(
     }
     robot_start[0] += r_dx;
     robot_start[1] += r_dy;
-    robot_start[2] += r_dyaw;
+    robot_start[2] += r_dyaw_deg;
 
     let mut objs_perturbed = 0usize;
+    let mut placed_cloth: Vec<(f64, f64, f64)> = Vec::new();
     if let Some(objs) = scene["objects"].as_array_mut() {
         for obj in objs.iter_mut() {
             if !obj["movable"].as_bool().unwrap_or(false) {
@@ -1023,6 +1025,68 @@ pub fn build_perturbed_trial_reset(
                 .unwrap_or(0.04)
                 .max(obj["dimensions_m"][1].as_f64().unwrap_or(0.04))
                 * 0.5;
+            if oz >= 0.15 && obj["shape"].as_str() == Some("soft_cloth") {
+                // Elevated garment: derive safe surface bounds from the supporting static
+                // furniture beneath (ox, oy, oz) and reject overlaps with sibling garments.
+                let support_bounds = static_refs.iter().find_map(|st| {
+                    let sx = st["position_m"][0].as_f64()?;
+                    let sy = st["position_m"][1].as_f64()?;
+                    let sz = st["position_m"][2].as_f64().unwrap_or(0.0);
+                    let hx = st["dimensions_m"][0].as_f64()? * 0.5;
+                    let hy = st["dimensions_m"][1].as_f64()? * 0.5;
+                    let hz = st["dimensions_m"][2].as_f64().unwrap_or(0.0);
+                    let top_z = sz + hz;
+                    if (oz - top_z).abs() <= 0.12
+                        && (ox - sx).abs() <= hx + 0.05
+                        && (oy - sy).abs() <= hy + 0.05
+                    {
+                        let mx = (half * 0.65).min((hx - 0.02).max(0.0));
+                        let my = (half * 0.65).min((hy - 0.02).max(0.0));
+                        Some((sx - hx + mx, sx + hx - mx, sy - hy + my, sy + hy - my))
+                    } else {
+                        None
+                    }
+                });
+                let (x_min, x_max, y_min, y_max) = support_bounds
+                    .unwrap_or((ox - 0.015, ox + 0.015, oy - 0.025, oy + 0.025));
+                let mut chosen = (ox, oy);
+                for _ in 0..8 {
+                    let dx = (rng.next_signed() * cfg.perturb_xy_m).clamp(-0.015, 0.015);
+                    let dy = (rng.next_signed() * cfg.perturb_xy_m).clamp(-0.025, 0.025);
+                    let nx = (ox + dx).clamp(x_min.min(ox), x_max.max(ox));
+                    let ny = (oy + dy).clamp(y_min.min(oy), y_max.max(oy));
+                    let overlaps_sibling = placed_cloth.iter().any(|&(px, py, ph)| {
+                        (nx - px).hypot(ny - py) < half + ph + 0.015
+                    });
+                    if !overlaps_sibling {
+                        chosen = (nx, ny);
+                        break;
+                    }
+                }
+                let dyaw = if cfg.perturb_yaw_deg > 0.0 {
+                    rng.next_signed() * cfg.perturb_yaw_deg
+                } else {
+                    0.0
+                };
+                let orig_yaw = obj["yaw_deg"].as_f64().unwrap_or(0.0);
+                obj["position_m"] = json!([chosen.0, chosen.1, oz]);
+                obj["yaw_deg"] = json!((orig_yaw + dyaw).clamp(-22.0, 22.0));
+                placed_cloth.push((chosen.0, chosen.1, half));
+                objs_perturbed += 1;
+                continue;
+            }
+            let aid_lc = obj["asset_id"].as_str().unwrap_or("").to_ascii_lowercase();
+            if aid_lc == "plastic_drawer_tray" {
+                // Keep a closed sliding plastic drawer tray aligned inside its cabinet rails:
+                // perturb only slightly forward (`0..+14 mm`) along its local `+X` opening rail.
+                let yaw_rad = obj["yaw_deg"].as_f64().unwrap_or(0.0).to_radians();
+                let slide = rng.next_signed().abs() * cfg.perturb_xy_m.min(0.014);
+                let nx = ox + yaw_rad.cos() * slide;
+                let ny = oy + yaw_rad.sin() * slide;
+                obj["position_m"] = json!([nx, ny, oz]);
+                objs_perturbed += 1;
+                continue;
+            }
             for _ in 0..8 {
                 let dx = rng.next_signed() * cfg.perturb_xy_m;
                 let dy = rng.next_signed() * cfg.perturb_xy_m;
@@ -1049,7 +1113,7 @@ pub fn build_perturbed_trial_reset(
         "robot_delta": [
             (r_dx * 1000.0).round() / 1000.0,
             (r_dy * 1000.0).round() / 1000.0,
-            (r_dyaw.to_degrees() * 10.0).round() / 10.0
+            (r_dyaw_deg * 10.0).round() / 10.0
         ],
         "objects_perturbed": objs_perturbed
     });
@@ -3323,5 +3387,79 @@ mod tests {
 
         let _ = proxy.stop_and_take_trajectory();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn perturbed_trial_reset_uses_degrees_for_yaw_and_separates_elevated_cloth() {
+        let scenario = json!({
+            "id": "cloth_perturb_test",
+            "title": "Cloth Perturb",
+            "instruction": "Fold two shirts",
+            "robot_start": [-0.30, 0.0, 10.0],
+            "scene": {
+                "objects": [
+                    {
+                        "id": "bed",
+                        "name": "Bed",
+                        "movable": false,
+                        "position_m": [1.20, 0.50, 0.0],
+                        "dimensions_m": [0.80, 1.40, 0.45]
+                    },
+                    {
+                        "id": "shirt_a",
+                        "name": "Shirt A",
+                        "movable": true,
+                        "shape": "soft_cloth",
+                        "position_m": [1.20, 0.35, 0.46],
+                        "dimensions_m": [0.24, 0.32, 0.01],
+                        "yaw_deg": 0.0
+                    },
+                    {
+                        "id": "shirt_b",
+                        "name": "Shirt B",
+                        "movable": true,
+                        "shape": "soft_cloth",
+                        "position_m": [1.20, 0.70, 0.46],
+                        "dimensions_m": [0.24, 0.32, 0.01],
+                        "yaw_deg": 0.0
+                    }
+                ]
+            }
+        });
+        let cfg = GateConfig {
+            trials: 5,
+            gate_ratio: 0.8,
+            perturb_xy_m: 0.03,
+            perturb_yaw_deg: 5.0,
+            early_stop_on_impossible: true,
+        };
+        let (_seed, payload, summary) = build_perturbed_trial_reset(&scenario, 2, &cfg);
+        let rs_yaw = payload["robot_start"][2].as_f64().unwrap();
+        let reported_dyaw = summary["robot_delta"][2].as_f64().unwrap();
+        // `robot_start[2]` must match the logged degree delta (not shrunk by 57.3x to radians).
+        assert!(
+            ((rs_yaw - 10.0) - reported_dyaw).abs() <= 0.11,
+            "rs_yaw={rs_yaw}, reported_dyaw={reported_dyaw}"
+        );
+        // Elevated cloth on the bed at x=1.20 must stay on the bed, not teleport to x=0.435.
+        let objs = payload["scene"]["objects"].as_array().unwrap();
+        let ax = objs[1]["position_m"][0].as_f64().unwrap();
+        let ay = objs[1]["position_m"][1].as_f64().unwrap();
+        let bx = objs[2]["position_m"][0].as_f64().unwrap();
+        let by = objs[2]["position_m"][1].as_f64().unwrap();
+        assert!((ax - 1.20).abs() <= 0.02, "shirt_a teleported to ax={ax}");
+        assert!((bx - 1.20).abs() <= 0.02, "shirt_b teleported to bx={bx}");
+        assert!(
+            (ax - bx).hypot(ay - by) >= 0.335,
+            "adjacent shirts overlapped: ({ax},{ay}) vs ({bx},{by})"
+        );
+
+        // Zero yaw perturbation must produce zero garment yaw delta.
+        let zero_yaw_cfg = GateConfig {
+            perturb_yaw_deg: 0.0,
+            ..cfg
+        };
+        let (_, payload0, _) = build_perturbed_trial_reset(&scenario, 3, &zero_yaw_cfg);
+        assert_eq!(payload0["scene"]["objects"][1]["yaw_deg"], json!(0.0));
     }
 }

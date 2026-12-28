@@ -28,6 +28,8 @@ inputs:
     type: arrow/json
   - name: push_res
     type: arrow/json
+  - name: bimanual_fold_res
+    type: arrow/json
 outputs:
   - name: perceive_req
     type: arrow/json
@@ -46,4 +48,6 @@ outputs:
   - name: toss_req
     type: arrow/json
   - name: push_req
+    type: arrow/json
+  - name: bimanual_fold_req
     type: arrow/json

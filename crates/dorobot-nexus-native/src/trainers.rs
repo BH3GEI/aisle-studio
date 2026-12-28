@@ -317,7 +317,14 @@ pub fn calibrate_nano_cameras(
     model_hash: &str,
     out_dir: &Path,
 ) -> io::Result<Value> {
+    let profile = validate_nano_camera_survey(survey_path, model_hash)?;
     fs::create_dir_all(out_dir)?;
+    atomic_write_json(&out_dir.join("camera-profile.json"), &profile)?;
+    Ok(profile)
+}
+
+/// Perform the same optical, pose and reprojection checks without changing the active profile.
+pub fn validate_nano_camera_survey(survey_path: &Path, model_hash: &str) -> io::Result<Value> {
     let raw = fs::read(survey_path)?;
     let survey: Value = serde_json::from_slice(&raw)
         .map_err(|e| io::Error::other(format!("Invalid camera survey JSON: {e}")))?;
@@ -418,7 +425,6 @@ pub fn calibrate_nano_cameras(
         "cameras": optics,
         "camera_mount_checks": reports,
     });
-    atomic_write_json(&out_dir.join("camera-profile.json"), &profile)?;
     Ok(profile)
 }
 

@@ -70,6 +70,34 @@ def call_tool(creds: dict, tool: str, arguments: dict, expected_rev=None, approv
     )
 
 
+def commit_preview(creds: dict, staged: dict) -> int:
+    assert staged["ok"] and staged["result"]["status"] == "preview_staged", staged
+    rev = staged["state_rev"]
+    committed = call_tool(
+        creds,
+        "scene.resolve_preview",
+        {"tx_id": staged["result"]["tx_id"], "commit": True, "expected_state_rev": rev},
+        expected_rev=rev,
+    )
+    assert committed["ok"], committed
+    return committed["state_rev"]
+
+
+def wait_for_state(creds: dict, tool: str, ready, timeout=90.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while True:
+        state = call_tool(creds, tool, {})
+        assert state["ok"], state
+        result = state["result"]
+        if ready(result):
+            return result
+        if result.get("last_prepare_error"):
+            raise AssertionError(result["last_prepare_error"])
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{tool} did not reach expected state: {result}")
+        time.sleep(0.2)
+
+
 def verify_stdio_mcp_bridge(binary_cmd: list[str], creds: dict) -> int:
     env = os.environ.copy()
     env["AISLE_CONTROL_SOCK"] = creds["socket_path"]
@@ -91,22 +119,40 @@ def verify_stdio_mcp_bridge(binary_cmd: list[str], creds: dict) -> int:
             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "shell.get_workflow_state", "arguments": {}}},
         ]
         assert proc.stdin and proc.stdout
-        for frame in frames:
+        def request(frame: dict) -> dict:
             proc.stdin.write(json.dumps(frame) + "\n")
-        proc.stdin.flush()
+            proc.stdin.flush()
+            reply = json.loads(proc.stdout.readline())
+            assert reply.get("id") == frame["id"] and "result" in reply, reply
+            return reply["result"]
+
+        assert request(frames[0])["serverInfo"]["name"] == "aisle_studio"
+        page = request(frames[1])
+        assert request(frames[2])["isError"] is False
+        names = set()
+        cursors = set()
+        while True:
+            assert 0 < len(page["tools"]) <= 50
+            for tool in page["tools"]:
+                assert tool["name"] not in names and "inputSchema" in tool, tool
+                names.add(tool["name"])
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+            assert cursor not in cursors, "repeated tools/list cursor"
+            cursors.add(cursor)
+            page = request({"jsonrpc": "2.0", "id": 3 + len(cursors), "method": "tools/list", "params": {"cursor": cursor}})
         proc.stdin.close()
-        replies = [json.loads(line) for line in proc.stdout.read().splitlines() if line.strip()]
         proc.wait(timeout=15)
         assert proc.returncode == 0, f"bridge exited {proc.returncode}: {proc.stderr.read() if proc.stderr else ''}"
-        assert len(replies) == 3, f"expected 3 replies, got {len(replies)}"
-        assert replies[0]["result"]["serverInfo"]["name"] == "aisle_studio"
-        tools = replies[1]["result"]["tools"]
-        assert len(tools) >= 50, f"expected >= 50 tools, got {len(tools)}"
-        assert replies[2]["result"]["isError"] is False
-        return len(tools)
+        assert len(names) >= 58, f"incomplete workflow catalog ({len(names)} tools)"
+        assert {"scene_resolve_preview", "evidence_export_episode", "shell_list_tools"} <= names
+        assert "robot_v2_submit_motion" not in names
+        return len(names)
     finally:
         if proc.poll() is None:
             proc.kill()
+            proc.wait(timeout=5)
 
 
 def assert_no_button_overruns(snapshot: dict, width: int, height: int):
@@ -207,7 +253,7 @@ def main():
         assert r_bad["ok"] and r_bad["result"]["issue_count"] >= 1, r_bad
         table_id = r_bad["result"]["created_ids"][0]
         cube_id = r_bad["result"]["created_ids"][2]
-        rev = r_bad["state_rev"]
+        rev = commit_preview(creds, r_bad)
 
         v_bad = call_tool(creds, "scene.validate", {})
         assert v_bad["ok"] and v_bad["result"]["valid"] is False
@@ -224,7 +270,7 @@ def main():
             expected_rev=rev,
         )
         assert r_fix["ok"] and r_fix["result"]["issue_count"] == 0, r_fix
-        rev = r_fix["state_rev"]
+        rev = commit_preview(creds, r_fix)
 
         # Render top PNG for multimodal inspection.
         r_png = call_tool(creds, "scene.render_view", {"view": "top", "overlays": ["axes", "colliders"]})
@@ -274,10 +320,10 @@ def main():
         r_fk = call_tool(
             creds,
             "robot.set_joint_positions",
-            {"joint_rad_map": {"left_shoulder_pitch": 42.0}, "expected_state_rev": rob_st["state_rev"]},
+            {"joint_rad_map": {"left_j2_pitch": 42.0}, "expected_state_rev": rob_st["state_rev"]},
             expected_rev=rob_st["state_rev"],
         )
-        assert r_fk["ok"] and r_fk["result"]["joints"]["left_shoulder_pitch"]["clamped"] is True
+        assert r_fk["ok"] and r_fk["result"]["joints"]["left_j2_pitch"]["clamped"] is True
 
         task_st = call_tool(creds, "task.get_state", {})
         r_bind = call_tool(
@@ -298,7 +344,9 @@ def main():
             "task.prepare_controller",
             {"instruction": "Pick up the red cube and place it on the coffee table.", "provider": "reference", "onboard_rgb": True},
         )
-        assert r_prep["ok"]
+        assert r_prep["ok"], r_prep
+        prepared = wait_for_state(creds, "task.get_state", lambda s: s["controller_ready"])
+        assert prepared["prepared_revisions"][-1]["provider"] == "reference"
 
         run_st = call_tool(creds, "run.get_state", {})
         r_cfg = call_tool(
@@ -356,6 +404,11 @@ def main():
         assert audit_path.is_file() and stat.S_IMODE(audit_path.stat().st_mode) == 0o600
         audit_lines = [json.loads(l) for l in audit_path.read_text().splitlines() if l.strip()]
         assert len(audit_lines) >= 8
+        executed = [line for line in audit_lines if line["op"] in ("scene.resolve_preview", "run.start_batch") and line.get("args_sha256")]
+        assert len(executed) >= 3
+        for line in executed:
+            for key in ("args_sha256", "before_hash", "after_hash"):
+                assert len(bytes.fromhex(line[key])) == 32, line
         checks.append(f"Host security gates, live ApprovalModal (Approve + Esc Deny), and 0600 agent-audit.jsonl ({len(audit_lines)} entries) verified")
 
         # 5. Side/Bottom dock + bilingual/light-mode QA at 1440x900 and 1024x768.
@@ -397,7 +450,8 @@ def main():
 
         # Global Stop All clean check.
         r_stop = call_tool(creds, "shell.stop_all", {})
-        assert r_stop["ok"] and r_stop["result"]["stopped"] is True
+        assert r_stop["ok"] and r_stop["result"]["status"] in ("idle", "stop_requested"), r_stop
+        wait_for_state(creds, "run.get_state", lambda s: not (s["sim_running"] or s["batch_running"]))
         checks.append("shell.stop_all verified")
 
     log_text = (folder / "app.log").read_text(errors="replace")

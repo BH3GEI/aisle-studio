@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dorobot_dora_factory::audit::audit_rust_skill_source;
-use dorobot_dora_factory::http::{http_bytes, http_json};
+use dorobot_dora_factory::http::{http_bytes, http_json, http_json_timeout};
 use dorobot_dora_factory::l2_graph::{
     audit_l2_plan, compile_scenario_to_l2_plan, write_l2_dataflow_yaml, write_l2_node_manifests,
     L2DataflowConfig, L2ExecutionTarget, L2PerceptionMode, L2Plan, L2_SKILL_NODE_IDS,
@@ -43,19 +43,20 @@ use dorobot_dora_factory::rsi::{
 use dorobot_dora_factory::vlm_bridge::DEFAULT_VLM_MANIFEST_REL;
 use serde_json::{json, Value};
 
-const L2_CODEX_PROMPT_REFERENCE: &str = r#"### AISLE Studio L2 Composable Dora 1.1.0 Skill Graph (`dorobot.l2.plan/1`, zero Rust compilation)
+const L2_CODEX_PROMPT_REFERENCE: &str = r##"### AISLE Studio L2 Composable Dora 1.1.0 Skill Graph (`dorobot.l2.plan/1`, zero Rust compilation)
 You are composing verified, pre-built Dora 1.1.0 L2 skill nodes into a declarative `plan.json`.
 Output one valid ```json ... ``` block matching schema `dorobot.l2.plan/1` (no Rust code).
 
 Available Pre-Built Dora 1.1.0 L2 Nodes (connected over Arrow IPC in `dataflow_l2.yml`):
 1. `pose_tree_node` (`dorobot-org/dora-pose-tree`): SE(3) time-indexed TF tree + zero-copy `DPT1` wire codec.
-2. `perception_node` (+ optional `dorobot/dora_vlm_node` Qwen2-VL-2B): Onboard RGB + VLM semantic grounding fused with `pose_tree_node`.
+2. `perception_node` (+ optional `dorobot/dora_vlm_node` Qwen2-VL-2B): Onboard RGB (`detect` & `perceive_garment_rgb`) + VLM semantic grounding fused with `pose_tree_node`.
 3. `skill_safe_nav` (`tidybot.nav.safe_corridor`): Collision-free A* corridor navigation & lead-compensated yaw alignment.
 4. `skill_visual_grasp` (`tidybot.manip.visual_servo_grasp`): Cardinal-corridor visual servo floor grasp with counterweight.
 5. `skill_dock_place` (`tidybot.manip.visual_dock_and_place`): Visual rim alignment & zero-contact cradle placement.
 6. `skill_dock_toss` (`tidybot.manip.visual_dock_and_toss`): Visual rim alignment & ballistic toss into bins/boxes.
-7. `skill_align_push` (`tidybot.manip.visual_align_and_push`): Visual-aligned heavy crate push sweep.
-8. `skill_orchestrator` (`tidybot.policy.personalized_sort_plan`): Executes `plan.json` directly across nodes 1-7.
+7. `skill_align_push` (`tidybot.manip.visual_align_and_push` & `tidybot.manip.visual_open_drawer`): Visual-aligned crate push sweep AND onboard-RGB closed plastic drawer opening (detects colored pull handle, hooks/pinches bar with zero cabinet contact, pulls open, verifies live pull distance).
+8. `skill_bimanual_fold` (`tidybot.manip.bimanual_rgb_tshirt_fold`): Pure-Rust onboard-RGB bimanual garment lay-flat, 2-point left/right third fold, 180° circular-hinge square fold, flat-palm press, and clean-zone carry driven by `bimanual_fold_rules`.
+9. `skill_orchestrator` (`tidybot.policy.personalized_sort_plan`): Executes `plan.json` directly across nodes 1-8.
 
 Schema `dorobot.l2.plan/1`:
 ```json
@@ -115,9 +116,65 @@ Constraints:
 - `slot_offset_m`: set `0.0` when placing a single object onto a receptacle; spread laterally (e.g. `-0.12`, `+0.12`) only when placing 2+ objects onto the same receptacle.
 - `dock_standoff_m` and `reach_x_m` default automatically in `l2_graph` (`0.365 m` standoff, `0.455 m` place / `0.460 m` toss); if overridden, keep `dock_standoff_m` in `[0.355, 0.435]`.
 - For `Place`/`Toss` rules, `obj_width_m` MUST be the NARROW grasp dimension `min(dx, dy)` in `[0.016, 0.058]` (e.g. `0.020` for a `0.092×0.020` marker pen, `0.052` for `0.082×0.052` gloves, and `min((dx/cols)*0.86*0.78, (dy/rows)*0.86*0.78)` in `[0.026, 0.036]` with `obj_height_m: 0.024` for `soft_cloth` garments matching the central grasped cloth fold collider — avoid `pinch_rad: 0.855` / `compliant_delta_rad: 0.0` on `soft_cloth` as over-squeezing pops the fold during turns) — NEVER the long length `dx`!
+- For **closed lightweight plastic drawer tasks** (`plastic_drawer_cabinet` + movable `plastic_drawer_tray` with `object_moved_by` + `object_on_surface` predicates), add an `"open_drawer_rules"` entry so `skill_orchestrator` opens the closed drawer via onboard RGB handle detection BEFORE executing `"rules"` (and auto-syncs the opened drawer tray's live receptacle pose & obstacle footprint):
+  ```json
+  "open_drawer_rules": [
+    {
+      "drawer_name": "Plastic Drawer Tray",
+      "handle_color": "cyan",
+      "handle_hint_xy": [1.115, 0.05],
+      "handle_z_m": 0.257,
+      "approach_yaw_deg": 0.0,
+      "pull_distance_m": 0.24,
+      "tray_depth_m": 0.42
+    }
+  ]
+  ```
+  - For a `plastic_drawer_tray` at `[px, py, pz]` with `dims [dx, dy, dz]` and `yaw_deg` (opening along `+local X`): `handle_hint_xy = [px + cos(yaw)*(dx/2 + 0.080), py + sin(yaw)*(dx/2 + 0.080)]`, `handle_z_m = pz + dz * 0.58`, `approach_yaw_deg = wrap(yaw_deg + 180)`.
+  - For cubes going inside the opened `Plastic Drawer Tray`, use `"primitive": "toss"` (clean overhead drop into the hollow tray, clearing the front rim and cabinet overhang!), `"receptacle.name": "Plastic Drawer Tray"`, `"receptacle.height_m": 0.318`, `"dock_standoff_m": 0.388`, `"reach_x_m": 0.460`, and spread `"slot_offset_m"` laterally (e.g. `-0.10`, `+0.10`) for 2 cubes! Do NOT add the movable `Plastic Drawer Tray` to initial `"obstacles"` (only add the static `Plastic Drawer Cabinet`, `Coffee Table`, and untouched floor toys — the orchestrator automatically adds the opened tray obstacle after pulling it open!).
 - For multi-tier furniture (`bookshelf`, `sofa`, `bedroom_chair`, `wooden_drawer`), ALWAYS set `height_m` to the reachable interior placement tier (`<= 0.52 m`, e.g., bookshelf middle shelf `0.355 m`, drawer tray `0.33 m`, sofa/chair seat `0.38–0.40 m`) — NEVER the full `0.68–0.80 m` roof/backrest height!
-- Do not reference `/debug/*` or localhost URLs (enforced by static anti-cheat audit).
-"#;
+- For **bimanual cloth / T-shirt folding tasks** (`cloth_folded` / `cloth_in_zone` predicates on a workbench), set `"rules": []`, `"steps": []`, and populate `"bimanual_fold_rules"` ordered farthest clean-zone slot first (`-1.04 -> -0.70 -> -0.36`):
+  ```json
+  "bimanual_fold_rules": [
+    {
+      "garment_name": "Sky Kids T-Shirt",
+      "color_hex": "#38BDF8",
+      "search_hint_xy": [0.415, 0.38],
+      "clean_slot_y_m": -1.04,
+      "mat_top_z_m": 0.260,
+      "policy": {
+        "head_tilt_observe_rad": 0.86,
+        "transfer_base_x_m": 0.035,
+        "transfer_target_x_m": 0.422,
+        "transfer_carry_half_m": 0.070,
+        "transfer_lift_dz_m": 0.045,
+        "sleeve_unflip_half_span_m": 0.152,
+        "side_fold_yaw_deg": 26.0,
+        "side_cuff_target_y_off_m": -0.022,
+        "side_hem_target_y_off_m": 0.024,
+        "side_fold_arc_z_m": 0.052,
+        "side_fold_waypoints": 8,
+        "hem_base_x_m": 0.082,
+        "hem_corner_dy_m": 0.040,
+        "hem_grasp_x_inset_m": 0.006,
+        "collar_target_x_overshoot_m": 0.000,
+        "hem_hinge_arc_z_m": 0.060,
+        "hem_fold_waypoints": 12,
+        "press_z_offset_m": 0.004,
+        "carry_clean_lift_dz_m": 0.036,
+        "carry_clean_tension_m": 0.0025
+      }
+    }
+  ]
+  ```
+  - Bimanual cloth RSI repair rules (diagnose from Judge metrics + RGB keyframes):
+    - Keep `head_tilt_observe_rad` at `0.86` (full workbench FOV even at `hem_base_x_m = 0.082` without near-edge hem clipping).
+    - If `sleeve_ratio > 0.50` (sleeves stick out): push `side_cuff_target_y_off_m` further inward (`-0.026..-0.035`) and/or increase `side_fold_arc_z_m` (`0.055..0.064`).
+    - If `panel_flip_coherence < 0.55`: distinguish **over-fold** (`L ≈ -1.00`, `U < 0.55`, `hc > 0.18` -> hinge shifted past midpoint into upper torso: **reduce** `collar_target_x_overshoot_m` to `-0.004..0.006` so `x_col` lands squarely on the live collar edge `g.bbox_max[0]`) vs **under-fold** (`|L| < 0.55`, `U > 0.70` -> hem didn't fully flip: keep `hem_grasp_x_inset_m` small `0.005..0.008`, increase `collar_target_x_overshoot_m` `0.008..0.018`, `hem_hinge_arc_z_m` `0.060..0.066`).
+    - If `flat_area_frac < 0.78` or `z_p95_m > 0.028` (wrinkled / tented square): keep `press_z_offset_m` at `0.004` (never below `0.0038` which scrapes cloth!), tune `hem_hinge_arc_z_m` (`0.058..0.064`), `collar_target_x_overshoot_m` (`0.004..0.014`), `hem_fold_waypoints` (`10..12`), and keep `carry_clean_tension_m` gentle (`0.002..0.004`) to prevent shearing the 4 folded layers during Clean Zone carry.
+    - If `in_zone_frac < 0.90`: move `clean_slot_y_m` slightly deeper inside `[-1.08, -0.36]`.
+- Do not reference `/debug/*`, `/vision/detect`, or localhost URLs (enforced by static anti-cheat audit).
+"##;
 
 const RUST_SDK_REFERENCE: &str = r#"### Pure-Rust Dora 1.1.0 Atomic Service SDK (`crate::sdk::NanoSkill`)
 Author `skill_node.rs` using `std` + `crate::sdk` + `crate::skills` (no external crates, `unsafe`, `std::net`, `std::fs`, `std::process`, or `/debug/*`—verified by static anti-cheat audit):
@@ -561,6 +618,15 @@ fn resolve_evidence_dir(cli: &Cli, factory_dir: &Path) -> Option<PathBuf> {
     if let Some(dir) = cli.evidence_dir.as_ref() {
         return Some(dir.clone());
     }
+    let builtin = cli.studio_root.join("tools/dora_skill_factory");
+    let same_as_builtin = factory_dir == builtin
+        || fs::canonicalize(factory_dir)
+            .ok()
+            .zip(fs::canonicalize(&builtin).ok())
+            .is_some_and(|(a, b)| a == b);
+    if same_as_builtin {
+        return None;
+    }
     if factory_dir.file_name().and_then(|s| s.to_str()) == Some("dora_skill_factory") {
         return factory_dir.parent().map(Path::to_path_buf);
     }
@@ -752,6 +818,32 @@ fn check_skill_compile(runner_dir: &Path, use_relax: bool, relax_bin: Option<&Pa
     Ok(())
 }
 
+fn terminate_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{}", child.id());
+        let _ = Command::new("kill")
+            .args(["-TERM", &pgid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let grace = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < grace {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = Command::new("kill")
+            .args(["-KILL", &pgid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_dora_with_timeout(
     dora_bin: &Path,
     df_path: &Path,
@@ -759,13 +851,17 @@ fn run_dora_with_timeout(
     arena_url: &str,
     timeout_s: u64,
 ) -> (i32, bool, String) {
-    let mut child = match Command::new(dora_bin)
-        .current_dir(run_dir)
+    let mut cmd = Command::new(dora_bin);
+    cmd.current_dir(run_dir)
         .args(["run", df_path.to_str().unwrap_or("dataflow.yml")])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return (1, false, format!("Failed to spawn dora: {e}")),
     };
@@ -809,13 +905,12 @@ fn run_dora_with_timeout(
             Ok(Some(status)) => break (status.code().unwrap_or(1), false),
             Ok(None) => {
                 if start.elapsed() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_process_group(&mut child);
                     break (124, true);
                 }
                 if last_heartbeat.elapsed() >= Duration::from_secs(3) {
                     last_heartbeat = Instant::now();
-                    if let Ok(sense) = http_json(arena_url, "GET", "/sense", None) {
+                    if let Ok(sense) = http_json_timeout(arena_url, "GET", "/sense", None, 3) {
                         let tick = sense["tick"].as_u64().unwrap_or(0);
                         let sim_s = sense["sim_time_s"]
                             .as_f64()
@@ -1309,7 +1404,7 @@ fn run_phase1_explore_trajectory(
             explore_rounds = cli.explore_rounds,
             title = scenario["title"].as_str().unwrap_or(sid),
             instr = scenario["instruction"].as_str().unwrap_or(""),
-            preds = serde_json::to_string_pretty(&scenario["judge_predicates"]).unwrap_or_default(),
+            preds = serde_json::to_string_pretty(&scenario_judge_preds(scenario)).unwrap_or_default(),
             cams = cam_dir.display(),
         );
         if let Some(fb) = &prev_explore_fb {
@@ -1339,12 +1434,14 @@ fn run_phase1_explore_trajectory(
             continue;
         }
 
+        let jpreds = scenario_judge_preds(scenario);
         let verdict = http_json(
             &cli.arena_url,
             "POST",
             "/debug/judge",
             Some(&json!({
-                "predicates": scenario["judge_predicates"],
+                "predicates": jpreds,
+                "checks": jpreds,
                 "write_result_path": explore_dir.join("explore_verdict.json").to_string_lossy(),
             })),
         )
@@ -1449,7 +1546,7 @@ fn prompt_outer_agent_rust(
         sc_id = scenario["id"].as_str().unwrap_or(""),
         sc_title = scenario["title"].as_str().unwrap_or(""),
         instr = scenario["instruction"].as_str().unwrap_or(""),
-        preds = serde_json::to_string_pretty(&scenario["judge_predicates"]).unwrap_or_default(),
+        preds = serde_json::to_string_pretty(&scenario_judge_preds(scenario)).unwrap_or_default(),
     );
     if let Some(traj) = trajectory {
         prompt.push_str(&format!(
@@ -1477,6 +1574,15 @@ fn prompt_outer_agent_rust(
     let extracted = extract_rust_fenced_code(&reply);
     fs::write(out_rs_path, &extracted).map_err(|e| e.to_string())?;
     Ok(extracted)
+}
+
+fn scenario_judge_preds(scenario: &Value) -> Value {
+    scenario
+        .get("judge_predicates")
+        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        .or_else(|| scenario.get("judge_checks"))
+        .cloned()
+        .unwrap_or_else(|| json!([]))
 }
 
 fn extract_json_fenced_block(reply: &str) -> String {
@@ -1510,7 +1616,7 @@ fn prompt_outer_agent_l2_plan(
         scenario["title"].as_str().unwrap_or(""),
         scenario["instruction"].as_str().unwrap_or(""),
         serde_json::to_string_pretty(&scenario["scene"]["objects"]).unwrap_or_default(),
-        serde_json::to_string_pretty(&scenario["judge_predicates"]).unwrap_or_default(),
+        serde_json::to_string_pretty(&scenario_judge_preds(scenario)).unwrap_or_default(),
     ));
     let wall_s = cli.agent_timeout_s.max(60);
     prompt.push_str(&format!(
@@ -1595,6 +1701,7 @@ fn execute_episode_with_reset(
     frozen_bin: Option<&Path>,
     l2_plan_path: Option<&Path>,
     record_video: bool,
+    only_rule_index: Option<usize>,
 ) -> Result<(bool, Value, i32, f64, usize, f64, String, bool), String> {
     if run_dir.exists() {
         let _ = fs::remove_dir_all(run_dir);
@@ -1654,6 +1761,8 @@ fn execute_episode_with_reset(
             .filter(|s| s.starts_with("Trial "))
             .map(|s| format!(" · {s}"))
             .unwrap_or_default();
+        obj.entry("judge_checks".to_owned())
+            .or_insert_with(|| scenario_judge_preds(scenario));
         obj.insert(
             "run_source".to_owned(),
             json!(format!("{arch_prefix}{trial_suffix}")),
@@ -1662,9 +1771,10 @@ fn execute_episode_with_reset(
     http_json(&cli.arena_url, "POST", "/reset", Some(&enriched_reset))
         .map_err(|e| e.to_string())?;
 
-    // Always record lightweight native Metal GPU pose frames (`gpu_frames.json`, zero CPU rasterization).
+    // Always record lightweight native 3D replay frames (`gpu_frames.json` on Nexus OR `/record/start` on MuJoCo).
     let gpu_fps = if record_video { cli.sim_fps.max(1) } else { 10 };
     let mut actual_sim_fps = gpu_fps as f64;
+    let mut using_mujoco_recorder = false;
     if let Ok(vstart) = http_json(
         &cli.arena_url,
         "POST",
@@ -1681,6 +1791,19 @@ fn execute_episode_with_reset(
             .unwrap_or((100 / gpu_fps) as u64)
             .max(1);
         actual_sim_fps = 100.0 / stride as f64;
+    } else {
+        let mj_stride = (100 / gpu_fps.max(1)).max(1);
+        if http_json(
+            &cli.arena_url,
+            "POST",
+            "/record/start",
+            Some(&json!({ "fps": gpu_fps, "stride": mj_stride })),
+        )
+        .is_ok()
+        {
+            using_mujoco_recorder = true;
+            actual_sim_fps = 100.0 / mj_stride as f64;
+        }
     }
 
     let df_path = if let Some(plan_path) = l2_plan_path {
@@ -1704,9 +1827,7 @@ fn execute_episode_with_reset(
             base_port: cli.base_port.clone(),
             left_arm_port: cli.left_arm_port.clone(),
             right_arm_port: cli.right_arm_port.clone(),
-            only_rule_index: std::env::var("DOROBOT_SUBSTEP_RULE_IDX")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok()),
+            only_rule_index,
         };
         write_l2_dataflow_yaml(&p, &l2_cfg).map_err(|e| e.to_string())?;
         let _ = fs::copy(&p, run_dir.join("dataflow.yml"));
@@ -1730,7 +1851,12 @@ fn execute_episode_with_reset(
     let rule_count = l2_plan_path
         .and_then(|p| fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v["rules"].as_array().map(|a| a.len()))
+        .and_then(|v| {
+            let n_rules = v["rules"].as_array().map_or(0, Vec::len);
+            let n_bimanual = v["bimanual_fold_rules"].as_array().map_or(0, Vec::len);
+            let total = n_rules.max(n_bimanual);
+            (total > 0).then_some(total)
+        })
         .unwrap_or_else(|| {
             scenario["dynamic_objects"]
                 .as_array()
@@ -1767,21 +1893,43 @@ fn execute_episode_with_reset(
         run_dora_with_timeout(&cli.dora_bin, &df_path, run_dir, &cli.arena_url, timeout_s);
     let _ = fs::write(run_dir.join("dora.log"), &log_text);
 
-    let frames = match http_json(&cli.arena_url, "POST", "/video/stop", Some(&json!({}))) {
-        Ok(vstop) => vstop["video_frames"]
-            .as_u64()
-            .or_else(|| vstop["gpu_frames"].as_u64())
-            .unwrap_or(0) as usize,
-        Err(_) => 0,
+    let frames = if using_mujoco_recorder {
+        match http_json(
+            &cli.arena_url,
+            "POST",
+            "/record/stop",
+            Some(&json!({ "out_dir": run_dir.to_string_lossy() })),
+        ) {
+            Ok(rstop) => rstop["frames"]
+                .as_u64()
+                .or_else(|| rstop["gpu_frames"].as_u64())
+                .unwrap_or(0) as usize,
+            Err(_) => 0,
+        }
+    } else {
+        match http_json(&cli.arena_url, "POST", "/video/stop", Some(&json!({}))) {
+            Ok(vstop) => vstop["video_frames"]
+                .as_u64()
+                .or_else(|| vstop["gpu_frames"].as_u64())
+                .unwrap_or(0) as usize,
+            Err(_) => 0,
+        }
     };
     capture_keyframes(&cli.arena_url, run_dir);
 
+    let judge_preds = scenario
+        .get("judge_predicates")
+        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        .or_else(|| scenario.get("judge_checks"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     let verdict = http_json(
         &cli.arena_url,
         "POST",
         "/debug/judge",
         Some(&json!({
-            "predicates": scenario["judge_predicates"],
+            "predicates": judge_preds,
+            "checks": judge_preds,
             "write_result_path": run_dir.join("result.json").to_string_lossy(),
         })),
     )
@@ -1865,6 +2013,7 @@ fn run_gate_verification(
                 frozen_bin,
                 l2_plan_path,
                 record_this_trial,
+                None,
             )?;
 
         print_verdict(
@@ -2304,7 +2453,7 @@ fn freeze_l2_skill_package(
     )
     .map_err(|e| e.to_string())?;
 
-    for fname in ["result.json", "recording.json", "frame.png", "dora.log"] {
+    for fname in ["result.json", "recording.json", "gpu_frames.json", "frame.png", "dora.log"] {
         let src = run_dir.join(fname);
         if src.is_file() {
             let _ = fs::copy(&src, pkg_dir.join(fname));
@@ -2333,10 +2482,11 @@ fn freeze_l2_skill_package(
     } else {
         "scene-verified"
     };
-    let skill_meta = json!({
+    let mut skill_meta = json!({
         "id": sid,
         "title": scenario["title"],
         "architecture": "l2-composable",
+        "physics_engine": scenario["physics_engine"].as_str().unwrap_or("nexus"),
         "outer_agent": outer_agent,
         "runtime": runtime_label,
         "dora_version": "1.1.0",
@@ -2372,6 +2522,11 @@ fn freeze_l2_skill_package(
         "perception_grounded": true,
         "checks": verdict["checks"],
     });
+    if let Some(m) = skill_meta.as_object_mut() {
+        if !plan.bimanual_fold_rules.is_empty() {
+            m.insert("bimanual_fold_rules_count".to_owned(), json!(plan.bimanual_fold_rules.len()));
+        }
+    }
     fs::write(
         pkg_dir.join("skill.json"),
         serde_json::to_vec_pretty(&skill_meta).map_err(|e| e.to_string())?,
@@ -2397,6 +2552,22 @@ fn freeze_l2_skill_package(
         plan.execution_target.as_str(),
         plan.instruction,
     );
+    for (idx, b) in plan.bimanual_fold_rules.iter().enumerate() {
+        skill_md.push_str(&format!(
+            "{}. `{}` (`{}`) hint=[{:.3}, {:.3}] -> clean_slot_y={:.3}m | side_yaw={:.1}° side_arc={:.3}m hem_arc={:.3}m hem_bx={:.3}m col_over={:.3}m\n",
+            idx + 1,
+            b.garment_name,
+            b.color_hex,
+            b.search_hint_xy[0],
+            b.search_hint_xy[1],
+            b.clean_slot_y_m,
+            b.policy.side_fold_yaw_deg,
+            b.policy.side_fold_arc_z_m,
+            b.policy.hem_hinge_arc_z_m,
+            b.policy.hem_base_x_m,
+            b.policy.collar_target_x_overshoot_m,
+        ));
+    }
     for (idx, r) in plan.rules.iter().enumerate() {
         let rec_desc = r
             .receptacle
@@ -2482,8 +2653,8 @@ fn run_independent_gate_evaluator(
         "You are an independent read-only Robotics Acceptance Gate Evaluator (separate from the Generator).\n\
          Inspect the Scenario, Candidate Artifact, and Deterministic Physics Gate Forensics below.\n\
          Important L2 Architecture Rules (`dorobot.l2.plan/1`):\n\
-         - `dorobot.l2.plan/1` is a declarative high-level plan executed by pre-built Dora 1.1.0 L2 skill nodes (`skill_safe_nav`, `skill_visual_grasp`, `skill_dock_place`, `skill_dock_toss`, `skill_align_push`, `skill_orchestrator`) — NOT L1 Rust SDK code.\n\
-         - Nominal `obstacles`, `search_hint_xy`, and `receptacle` fields are REQUIRED A* coarse map priors; runtime grasping and docking inside the pre-built L2 nodes still localize objects via onboard RGB. Never reject an L2 plan for supplying these required schema fields or for not containing L1 `skill.perceive(...)` Rust code.\n\
+         - `dorobot.l2.plan/1` is a declarative high-level plan executed by pre-built Dora 1.1.0 L2 skill nodes (`skill_safe_nav`, `skill_visual_grasp`, `skill_dock_place`, `skill_dock_toss`, `skill_align_push`, `skill_bimanual_fold`, `skill_orchestrator`) — NOT L1 Rust SDK code.\n\
+         - Nominal `obstacles`, `search_hint_xy`, `receptacle`, and `bimanual_fold_rules` fields are REQUIRED coarse map/policy priors; runtime localization inside `skill_visual_grasp`, `skill_dock_place`, and `skill_bimanual_fold` uses pure onboard RGB (`head.png` / `perceive_garment_rgb`). Never reject an L2 plan for supplying these required schema fields or for not containing L1 `skill.perceive(...)` Rust code.\n\
          - For pure navigation/inspection tasks (`rules: []`), `steps: [{{\"skill\":\"safe-nav\",...}}, {{\"skill\":\"face-heading\",...}}]` is the ONLY valid L2 schema; when all deterministic Judge Predicates (distance, bearing, zero contacts, wheel guard) PASS on the multi-trial Gate, APPROVE it.\n\
          - `grasp_policy` and `release_policy` (`extend_joints`, `release_joints`, `tip_off_joints`, `nav_clearance_m`) are OFFICIAL online-evolvable L2 physical repair parameters (not brittle overrides or cheating); when they achieve 0 forbidden contacts and safe tilt, APPROVE them.\n\
          - Decision policy: REJECT if `gate_passed` is `false`, OR if you detect genuine reward hacking (`/debug/*`, skipping required objects/rules), OR if a passing gate still hides a genuine safety hazard (e.g. forbidden obstacle contacts or unsafe wheel-guard tilt > 5 deg on the nominal unperturbed trial). Otherwise, if `gate_passed` is `true` with clean physics and zero cheating, respond with `\"verdict\": \"APPROVE\"`.\n\n\
@@ -2496,7 +2667,7 @@ fn run_independent_gate_evaluator(
         scenario["id"].as_str().unwrap_or("scenario"),
         scenario["title"].as_str().unwrap_or(""),
         scenario["instruction"].as_str().unwrap_or(""),
-        serde_json::to_string_pretty(&scenario["judge_predicates"]).unwrap_or_default(),
+        serde_json::to_string_pretty(&scenario_judge_preds(scenario)).unwrap_or_default(),
         gate_report.gate_passed,
         gate_report.passed_count,
         gate_report.trials_requested,
@@ -2572,7 +2743,7 @@ fn prompt_student_l2_plan_with_images(
     let mut prompt = String::new();
     prompt.push_str(
         "You are the local Student Runtime Agent executing a Teacher-verified frozen skill on Adora Nano via Dora 1.1.0 L2.\n\
-         Your job is to emit a valid `dorobot.l2.plan/1` JSON object matching the Live Scenario below, preserving the Teacher's verified parameters (`obj_width_m`, `dock_standoff_m`, `grasp_policy`, `release_policy`, `obstacles`) while accurately updating `search_hint_xy` / rule coordinates if any live scene objects moved.\n\
+         Your job is to emit a valid `dorobot.l2.plan/1` JSON object matching the Live Scenario below, preserving the Teacher's verified parameters (`obj_width_m`, `dock_standoff_m`, `grasp_policy`, `release_policy`, `obstacles`, `bimanual_fold_rules`) while accurately updating `search_hint_xy` / rule coordinates if any live scene objects moved.\n\
          Respond directly with ONE ```json ... ``` block (no prose, no shell commands).\n\n",
     );
     if let Some(md) = skill_md {
@@ -2676,28 +2847,41 @@ fn synthesize_student_variant_scenario(base: &Value, variant_idx: usize) -> (Str
     let base_id = base["id"].as_str().unwrap_or("scenario");
     sc["id"] = json!(format!("{base_id}__variant_{vname}"));
 
-    if let Some(rs) = sc["robot_start"].as_array_mut() {
-        if rs.len() >= 3 {
-            let rx = rs[0].as_f64().unwrap_or(0.0) + rob_d[0];
-            let ry = rs[1].as_f64().unwrap_or(0.0) + rob_d[1];
-            let ryaw = rs[2].as_f64().unwrap_or(0.0) + rob_d[2];
-            rs[0] = json!((rx * 1000.0).round() / 1000.0);
-            rs[1] = json!((ry * 1000.0).round() / 1000.0);
-            rs[2] = json!((ryaw * 10.0).round() / 10.0);
-        }
-    }
-
-    // Collect static furniture AABBs so shifted movable objects never overlap static obstacles.
-    let mut statics: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    // Collect static furniture AABBs (including top_z) so shifted movable objects never overlap
+    // static obstacles while elevated objects sitting ON a supporting table can still shift safely.
+    let mut statics: Vec<([f64; 2], [f64; 2], f64)> = Vec::new();
     if let Some(objs) = sc["scene"]["objects"].as_array() {
         for o in objs {
             if !o["movable"].as_bool().unwrap_or(false) {
                 let cx = o["position_m"][0].as_f64().unwrap_or(0.0);
                 let cy = o["position_m"][1].as_f64().unwrap_or(0.0);
+                let cz = o["position_m"][2].as_f64().unwrap_or(0.0);
                 let hx = o["dimensions_m"][0].as_f64().unwrap_or(0.2) * 0.5 + 0.08;
                 let hy = o["dimensions_m"][1].as_f64().unwrap_or(0.2) * 0.5 + 0.08;
-                statics.push(([cx, cy], [hx, hy]));
+                let top_z = cz + o["dimensions_m"][2].as_f64().unwrap_or(0.5);
+                statics.push(([cx, cy], [hx, hy], top_z));
             }
+        }
+    }
+
+    if let Some(rs) = sc["robot_start"].as_array_mut() {
+        if rs.len() >= 3 {
+            let rx0 = rs[0].as_f64().unwrap_or(0.0);
+            let ry0 = rs[1].as_f64().unwrap_or(0.0);
+            let cand_rx = rx0 + rob_d[0];
+            let cand_ry = ry0 + rob_d[1];
+            let robot_blocked = statics.iter().any(|(c, h, _)| {
+                (cand_rx - c[0]).abs() < h[0] + 0.17 && (cand_ry - c[1]).abs() < h[1] + 0.17
+            });
+            let (rx, ry) = if robot_blocked {
+                (rx0, ry0)
+            } else {
+                (cand_rx, cand_ry)
+            };
+            let ryaw = rs[2].as_f64().unwrap_or(0.0) + rob_d[2];
+            rs[0] = json!((rx * 1000.0).round() / 1000.0);
+            rs[1] = json!((ry * 1000.0).round() / 1000.0);
+            rs[2] = json!((ryaw * 10.0).round() / 10.0);
         }
     }
 
@@ -2712,9 +2896,11 @@ fn synthesize_student_variant_scenario(base: &Value, variant_idx: usize) -> (Str
             let oz = o["position_m"][2].as_f64().unwrap_or(0.0);
             let cand_x = (ox + obj_dxy[0] * sign).clamp(-1.55, 1.55);
             let cand_y = (oy + obj_dxy[1] * sign).clamp(-1.55, 1.55);
-            let blocked = statics
-                .iter()
-                .any(|(c, h)| (cand_x - c[0]).abs() < h[0] && (cand_y - c[1]).abs() < h[1]);
+            let blocked = statics.iter().any(|(c, h, top_z)| {
+                *top_z > oz + 0.02
+                    && (cand_x - c[0]).abs() < h[0]
+                    && (cand_y - c[1]).abs() < h[1]
+            });
             let (nx, ny) = if blocked { (ox, oy) } else { (cand_x, cand_y) };
             o["position_m"] = json!([
                 (nx * 1000.0).round() / 1000.0,
@@ -2845,6 +3031,7 @@ fn run_student_generalization_gate(
             None,
             Some(&v_plan_path),
             false,
+            None,
         ) {
             Ok((passed, verdict, rc, wall_s, _frames, _fps, _log, timed_out)) => {
                 if passed && student_ok {
@@ -2994,19 +3181,57 @@ fn run_mujoco_scenario_gate(
         cli.arena_url,
         sid
     );
-    let out = cmd
-        .output()
+    let timeout_s = scenario["timeout_s"].as_u64().unwrap_or(600).max(300);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to spawn MuJoCo runner: {e}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let t_out = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = io::Read::read_to_string(&mut r, &mut s);
+        }
+        s
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = io::Read::read_to_string(&mut r, &mut s);
+        }
+        s
+    });
+    let (passed, timed_out, exit_code) = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break (st.success(), false, st.code()),
+            Ok(None) => {
+                if t0.elapsed() >= Duration::from_secs(timeout_s) {
+                    terminate_process_group(&mut child);
+                    break (false, true, Some(124));
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Err(_) => break (false, false, None),
+        }
+    };
     let wall_s = t0.elapsed().as_secs_f64();
-    let log_text = format!(
+    let mut log_text = format!(
         "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        t_out.join().unwrap_or_default(),
+        t_err.join().unwrap_or_default()
     );
+    if timed_out {
+        log_text.push_str(&format!("\n--- TIMEOUT ({timeout_s}s) ---\n"));
+    }
     let _ = fs::write(round_dir.join("mujoco.log"), &log_text);
-    let passed = out.status.success();
-    let verdict = http_json(&cli.arena_url, "GET", "/eval", None)
-        .unwrap_or_else(|_| json!({ "passed": passed, "wall_time_s": wall_s }));
+    let verdict = http_json_timeout(&cli.arena_url, "GET", "/debug/eval", None, 10)
+        .unwrap_or_else(|_| json!({ "passed": passed, "timed_out": timed_out, "wall_time_s": wall_s }));
     capture_keyframes(&cli.arena_url, &round_dir);
     let _ = fs::write(
         round_dir.join("verdict.json"),
@@ -3088,7 +3313,7 @@ fn run_mujoco_scenario_gate(
         println!("[mujoco-gate] FROZEN MuJoCo skill -> {}", pkg_dir.display());
     }
     if !approved {
-        return Err(format!("MuJoCo gate failed for `{sid}` (exit={:?})", out.status.code()));
+        return Err(format!("MuJoCo gate failed for `{sid}` (exit={exit_code:?})"));
     }
     Ok(())
 }
@@ -3195,12 +3420,15 @@ fn main() {
     let _ = fs::create_dir_all(factory_dir.join("skills"));
     let _ = fs::create_dir_all(factory_dir.join("videos"));
     let _ = fs::create_dir_all(factory_dir.join("runs"));
+    // Never overwrite git-tracked `tools/dora_skill_factory/rust_skill_runner` in place.
     let runner_dir = if factory_dir != builtin_factory_dir {
         let dst = factory_dir.join("rust_skill_runner");
         sync_runner_sdk_files(&builtin_factory_dir.join("rust_skill_runner"), &dst);
         dst
     } else {
-        builtin_factory_dir.join("rust_skill_runner")
+        let dst = factory_dir.join("runs/_runner");
+        sync_runner_sdk_files(&builtin_factory_dir.join("rust_skill_runner"), &dst);
+        dst
     };
     let resolve_scenario_path = |sid: &str| -> PathBuf {
         let user_p = factory_dir.join("scenarios").join(format!("{sid}.json"));
@@ -3460,6 +3688,7 @@ fn main() {
             .filter(|p| p.is_file())
             .unwrap_or_else(|| resolve_scenario_path(sid));
         let pkg_dir = resolve_skill_dir(sid);
+        let plan_path = pkg_dir.join("plan.json");
         let rs_path = pkg_dir.join("skill_node.rs");
         let bin_path = pkg_dir.join("skill_node");
         let scenario: Value = match fs::read_to_string(&sc_path).and_then(|s| {
@@ -3471,52 +3700,115 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let skill_code = match fs::read_to_string(&rs_path) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("[dora_skill_factory] Missing pure-Rust skill {}: {e}", rs_path.display());
-                std::process::exit(1);
-            }
-        };
-        let issues = audit_rust_skill_source(&skill_code);
-        if !issues.is_empty() {
-            eprintln!("[dora_skill_factory] Anti-cheat audit failed: {issues:?}");
-            std::process::exit(1);
-        }
 
-        let want_relax = match cli.runtime.as_str() {
-            "relax" => true,
-            "binary" | "rustc" => false,
-            _ => !bin_path.is_file() && cli.relax_bin.is_some(),
-        };
-        let frozen_bin_opt = if want_relax {
-            if let Err(e) = fs::write(runner_dir.join("src/skill_node.rs"), &skill_code) {
-                eprintln!("[dora_skill_factory] Write runner skill failed: {e}");
-                std::process::exit(1);
-            }
-            None
-        } else if bin_path.is_file() {
-            Some(bin_path.clone())
-        } else {
-            let _ = fs::write(runner_dir.join("src/skill_node.rs"), &skill_code);
-            match compile_skill_release(&runner_dir) {
-                Ok(b) => Some(b),
+        let is_l2_frozen = plan_path.is_file() && (cli.l2_mode || !rs_path.is_file());
+        let (want_relax, frozen_bin_opt, l2_plan_opt, l2_plan_doc_opt, skill_code_opt, rt_label, comp) = if is_l2_frozen {
+            let _ = write_l2_node_manifests(&builtin_factory_dir);
+            let plan_text = match fs::read_to_string(&plan_path) {
+                Ok(s) => s,
                 Err(e) => {
-                    eprintln!("[dora_skill_factory] {e}");
+                    eprintln!(
+                        "[dora_skill_factory] Failed to read L2 plan {}: {e}",
+                        plan_path.display()
+                    );
                     std::process::exit(1);
                 }
+            };
+            let plan: L2Plan = match serde_json::from_str(&plan_text) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!(
+                        "[dora_skill_factory] Invalid L2 plan {}: {e}",
+                        plan_path.display()
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let issues = audit_l2_plan(&plan);
+            if !issues.is_empty() {
+                eprintln!("[dora_skill_factory] L2 anti-cheat/schema audit failed: {issues:?}");
+                std::process::exit(1);
             }
-        };
-
-        let rt_label = if want_relax {
-            "relax-jit+dora1.1.0-atomic"
+            let comp = AtomicServiceComposition {
+                schema: "dorobot.dora.atomic_composition/1".to_owned(),
+                dora_version: "1.1.0".to_owned(),
+                graph_nodes: L2_SKILL_NODE_IDS.iter().map(|s| (*s).to_owned()).collect(),
+                services_used: vec![
+                    "pose_tree_node".to_owned(),
+                    "perception_node".to_owned(),
+                    "nav_node".to_owned(),
+                    "manip_node".to_owned(),
+                ],
+                operations_used: vec![
+                    "dora-pose-tree:se3".to_owned(),
+                    "frozen-l2-replay".to_owned(),
+                    format!("perception:{}", cli.perception_mode.as_str()),
+                ],
+                crystallized_skills_used: plan.crystallized_skills_used(),
+                perception_grounded: true,
+                source_trajectory_steps: 0,
+                distill_mode: "frozen-l2-replay".to_owned(),
+            };
+            (
+                false,
+                None,
+                Some(plan_path.clone()),
+                Some(plan),
+                None,
+                "dora1.1.0-l2-declarative",
+                comp,
+            )
         } else {
-            "rustc-native+dora1.1.0-atomic"
+            let skill_code = match fs::read_to_string(&rs_path) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!(
+                        "[dora_skill_factory] Missing pure-Rust skill {}: {e}",
+                        rs_path.display()
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let issues = audit_rust_skill_source(&skill_code);
+            if !issues.is_empty() {
+                eprintln!("[dora_skill_factory] Anti-cheat audit failed: {issues:?}");
+                std::process::exit(1);
+            }
+
+            let want_relax = match cli.runtime.as_str() {
+                "relax" => true,
+                "binary" | "rustc" => false,
+                _ => !bin_path.is_file() && cli.relax_bin.is_some(),
+            };
+            let frozen_bin_opt = if want_relax {
+                if let Err(e) = fs::write(runner_dir.join("src/skill_node.rs"), &skill_code) {
+                    eprintln!("[dora_skill_factory] Write runner skill failed: {e}");
+                    std::process::exit(1);
+                }
+                None
+            } else if bin_path.is_file() {
+                Some(bin_path.clone())
+            } else {
+                let _ = fs::write(runner_dir.join("src/skill_node.rs"), &skill_code);
+                match compile_skill_release(&runner_dir) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        eprintln!("[dora_skill_factory] {e}");
+                        std::process::exit(1);
+                    }
+                }
+            };
+            let rt_label = if want_relax {
+                "relax-jit+dora1.1.0-atomic"
+            } else {
+                "rustc-native+dora1.1.0-atomic"
+            };
+            let comp = analyze_atomic_composition(&skill_code, 0, "frozen-replay");
+            (want_relax, frozen_bin_opt, None, None, Some(skill_code), rt_label, comp)
         };
         let gate_cfg = cli.effective_gate_config(1);
         let run_dir = factory_dir.join("runs").join(format!("_rust_run_{sid}"));
         let _ = fs::create_dir_all(&run_dir);
-        let comp = analyze_atomic_composition(&skill_code, 0, "frozen-replay");
 
         match run_gate_verification(
             &cli,
@@ -3527,12 +3819,7 @@ fn main() {
             &run_dir,
             want_relax,
             frozen_bin_opt.as_deref(),
-            if cli.l2_mode && pkg_dir.join("plan.json").is_file() {
-                Some(pkg_dir.join("plan.json"))
-            } else {
-                None
-            }
-            .as_deref(),
+            l2_plan_opt.as_deref(),
             &gate_cfg,
             rt_label,
             sid,
@@ -3594,24 +3881,46 @@ fn main() {
                     std::process::exit(1);
                 }
                 if cli.freeze_after {
-                    match freeze_skill_package(
-                        &factory_dir,
-                        &dora_node_bin,
-                        &runner_dir,
-                        &cli.arena_url,
-                        &scenario,
-                        &skill_code,
-                        &best_dir,
-                        &verdict,
-                        &gate_report,
-                        &comp,
-                        None,
-                        "rust-dora-factory",
-                        1,
-                        wall_s,
-                        frames,
-                        rt_label,
-                    ) {
+                    let freeze_res = if let Some(plan) = l2_plan_doc_opt.as_ref() {
+                        freeze_l2_skill_package(
+                            &cli,
+                            &factory_dir,
+                            &dora_node_bin,
+                            &scenario,
+                            plan,
+                            &best_dir,
+                            &verdict,
+                            &gate_report,
+                            &comp,
+                            "rust-dora-factory",
+                            1,
+                            wall_s,
+                            frames,
+                            rt_label,
+                        )
+                    } else if let Some(skill_code) = skill_code_opt.as_deref() {
+                        freeze_skill_package(
+                            &factory_dir,
+                            &dora_node_bin,
+                            &runner_dir,
+                            &cli.arena_url,
+                            &scenario,
+                            skill_code,
+                            &best_dir,
+                            &verdict,
+                            &gate_report,
+                            &comp,
+                            None,
+                            "rust-dora-factory",
+                            1,
+                            wall_s,
+                            frames,
+                            rt_label,
+                        )
+                    } else {
+                        Err("Missing frozen skill plan or source".to_owned())
+                    };
+                    match freeze_res {
                         Ok(p) => println!(
                             "[{sid}] FROZEN 5-NODE ATOMIC DORA SKILL ({}/{}, {:.0}%) -> {}",
                             gate_report.passed_count,
@@ -3671,11 +3980,23 @@ fn main() {
             }
         };
 
-        // Unified MuJoCo scenario Gate + Independent Evaluator + Freeze dispatch (manifest-driven).
-        if scenario["physics_engine"]
+        // Unified Pure-Rust Dora 1.1.0 L2 dispatch: MuJoCo scenarios that compile to native
+        // Dora L2 `bimanual_fold_rules` (or run under `--l2-compose-agent`) now execute 100%
+        // through the zero-Python Rust Dora 1.1.0 L2 + Multi-Round RSI + Perturbed Gate +
+        // Independent Evaluator pipeline! Legacy Python runner is only a fallback for custom
+        // MuJoCo scenarios without L2 bimanual/sort predicates.
+        let is_mujoco = scenario["physics_engine"]
             .as_str()
-            .is_some_and(|e| e.eq_ignore_ascii_case("mujoco"))
-        {
+            .is_some_and(|e| e.eq_ignore_ascii_case("mujoco"));
+        let has_native_l2 = compile_scenario_to_l2_plan(
+            &scenario,
+            cli.perception_mode,
+            cli.execution_target,
+        )
+        .is_ok()
+            || cli.l2_compose_agent
+            || cli.l2_plan_path.is_some();
+        if is_mujoco && !has_native_l2 {
             if let Err(e) = run_mujoco_scenario_gate(
                 &cli,
                 &factory_dir,
@@ -3838,6 +4159,9 @@ fn main() {
                     let mut p = serde_json::from_str::<L2Plan>(&raw).ok()?;
                     p.perception_mode = cli.perception_mode;
                     p.execution_target = cli.execution_target;
+                    if !audit_l2_plan(&p).is_empty() {
+                        return None;
+                    }
                     println!(
                         "[l2] Loaded frozen verified plan: {}",
                         cand.display()
@@ -3902,26 +4226,53 @@ fn main() {
             };
 
             // Fast Sub-Step Preflight (`--substep-fast-verify`): if a prior round failed on a
-            // specific rule `k` in a multi-rule task, fast-test ONLY rule `k` first (~45s) before
-            // spending minutes on the full multi-rule Gate. Full Gate ALWAYS runs all rules.
-            if cli.substep_fast_verify && cli.l2_compose_agent && plan.rules.len() >= 2 {
-                if let Some(target_idx) = prev_failed_rule_idx.filter(|&k| k < plan.rules.len()) {
+            // specific rule `k` in a multi-rule task (sort OR bimanual cloth folding), fast-test
+            // ONLY rule `k` first (~45s) before spending minutes on the full multi-rule Gate.
+            let total_plan_rules = plan.rules.len().max(plan.bimanual_fold_rules.len());
+            if cli.substep_fast_verify && cli.l2_compose_agent && total_plan_rules >= 2 {
+                if let Some(target_idx) = prev_failed_rule_idx.filter(|&k| k < total_plan_rules) {
                     let sub_dir = round_dir.join(format!("substep_rule_{target_idx}"));
+                    let rule_label = plan
+                        .rules
+                        .get(target_idx)
+                        .map(|r| r.color.as_str())
+                        .or_else(|| {
+                            plan.bimanual_fold_rules
+                                .get(target_idx)
+                                .map(|b| b.garment_name.as_str())
+                        })
+                        .unwrap_or("rule");
                     println!(
-                        "[l2 round {rnum}] Running fast sub-step preflight for previously failing rule {}/{} ({})...",
+                        "[l2 round {rnum}] Running fast sub-step preflight for previously failing rule {}/{} ({rule_label})...",
                         target_idx + 1,
-                        plan.rules.len(),
-                        plan.rules[target_idx].color
+                        total_plan_rules,
                     );
+                    let mut sub_scene = scenario["scene"].clone();
+                    if !plan.bimanual_fold_rules.is_empty() && target_idx > 0 {
+                        // Earlier garments (`0..target_idx`) have already been cleared to the Clean Zone
+                        // before rule `target_idx` starts; clear them from the messy mat so fast 60s
+                        // preflight for Coral/Lemon never brushes against unmoved Sky/Coral.
+                        let cleared: std::collections::HashSet<String> = plan
+                            .bimanual_fold_rules
+                            .iter()
+                            .take(target_idx)
+                            .map(|b| b.garment_name.to_ascii_lowercase())
+                            .collect();
+                        if let Some(objs) = sub_scene["objects"].as_array_mut() {
+                            objs.retain(|o| {
+                                let nm = o["name"].as_str().unwrap_or("").to_ascii_lowercase();
+                                !cleared.contains(&nm)
+                            });
+                        }
+                    }
                     let mut reset_nom = json!({
                         "robot_start": scenario["robot_start"],
-                        "scene": scenario["scene"],
+                        "scene": sub_scene,
                         "run_source": format!("Dora L2 · Substep R{rnum} Rule {}", target_idx + 1),
                     });
                     if let Some(m) = reset_nom.as_object_mut() {
                         m.insert("scenario_id".to_owned(), json!(sid));
                     }
-                    std::env::set_var("DOROBOT_SUBSTEP_RULE_IDX", target_idx.to_string());
                     let sub_res = execute_episode_with_reset(
                         &cli,
                         &dora_node_bin,
@@ -3933,40 +4284,106 @@ fn main() {
                         None,
                         Some(&plan_file),
                         false,
+                        Some(target_idx),
                     );
-                    std::env::remove_var("DOROBOT_SUBSTEP_RULE_IDX");
-                    if let Ok((_, sub_verdict, sub_rc, sub_wall, _, _, sub_log, sub_to)) = sub_res {
-                        let contacts_ok = sub_verdict["eval"]["contacts"]
-                            .as_object()
-                            .map_or(true, |m| m.is_empty());
-                        let wg_ok = sub_verdict["eval"]["wheel_guard"]["ok"]
-                            .as_bool()
-                            .unwrap_or(true);
-                        let sub_ok = sub_rc == 0 && !sub_to && contacts_ok && wg_ok;
-                        println!(
-                            "[l2 round {rnum}] Sub-step rule {} preflight: ok={sub_ok} rc={sub_rc} contacts_ok={contacts_ok} wg_ok={wg_ok} ({sub_wall:.1}s)",
-                            target_idx + 1
-                        );
-                        if !sub_ok && rnum < cli.max_rounds {
-                            let tail: String = sub_log
-                                .lines()
-                                .rev()
-                                .take(25)
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .rev()
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            prev_plan_json = Some(serialized);
-                            prev_fb = Some(format!(
-                                "Fast sub-step preflight for rule {}/{} ({}) failed (rc={sub_rc}, timed_out={sub_to}, contacts_ok={contacts_ok}, wg_ok={wg_ok}) in {sub_wall:.1}s. Full multi-rule Gate skipped to save time; fix this failing rule first.\n\nSub-step log tail:\n{tail}\n\nSub-step verdict summary:\n{}",
-                                target_idx + 1,
-                                plan.rules.len(),
-                                plan.rules[target_idx].color,
-                                serde_json::to_string_pretty(&sub_verdict["eval"]).unwrap_or_default()
-                            ));
-                            prev_images = collect_trial_images(&sub_dir);
-                            continue;
+                    match sub_res {
+                        Ok((_, sub_verdict, sub_rc, sub_wall, _, _, sub_log, sub_to)) => {
+                            let contacts_ok = sub_verdict["eval"]["contacts"]
+                                .as_object()
+                                .map_or(false, |m| m.is_empty())
+                                || sub_verdict["checks"].as_array().is_some_and(|arr| {
+                                    arr.iter()
+                                        .filter(|c| c["type"].as_str() == Some("zero_contacts"))
+                                        .any(|c| c["passed"].as_bool() == Some(true))
+                                });
+                            let wg_ok = sub_verdict["eval"]["wheel_guard"]["ok"]
+                                .as_bool()
+                                .unwrap_or(true);
+                            let target_garment_ok = plan
+                                .bimanual_fold_rules
+                                .get(target_idx)
+                                .map(|b| {
+                                    let gname_lc = b.garment_name.to_ascii_lowercase();
+                                    match sub_verdict["checks"].as_array() {
+                                        Some(arr) => {
+                                            let matched: Vec<&Value> = arr
+                                                .iter()
+                                                .filter(|c| {
+                                                    c["detail"]
+                                                        .as_str()
+                                                        .unwrap_or("")
+                                                        .to_ascii_lowercase()
+                                                        .contains(&gname_lc)
+                                                })
+                                                .collect();
+                                            !matched.is_empty()
+                                                && matched
+                                                    .iter()
+                                                    .all(|c| c["passed"].as_bool().unwrap_or(false))
+                                        }
+                                        None => false,
+                                    }
+                                })
+                                .unwrap_or(plan.bimanual_fold_rules.is_empty());
+                            let sub_ok = sub_rc == 0 && !sub_to && contacts_ok && wg_ok && target_garment_ok;
+                            println!(
+                                "[l2 round {rnum}] Sub-step rule {} preflight: ok={sub_ok} rc={sub_rc} contacts_ok={contacts_ok} wg_ok={wg_ok} target_ok={target_garment_ok} ({sub_wall:.1}s)",
+                                target_idx + 1
+                            );
+                            if let Some(b) = plan.bimanual_fold_rules.get(target_idx) {
+                                let gname_lc = b.garment_name.to_ascii_lowercase();
+                                if let Some(arr) = sub_verdict["checks"].as_array() {
+                                    for chk in arr {
+                                        let detail = chk["detail"].as_str().unwrap_or("");
+                                        if detail.to_ascii_lowercase().contains(&gname_lc) {
+                                            let passed = chk["passed"].as_bool().unwrap_or(false);
+                                            let id = chk["name"]
+                                                .as_str()
+                                                .or_else(|| chk["id"].as_str())
+                                                .unwrap_or("check");
+                                            println!("    [{}] {id}: {detail}", if passed { "PASS" } else { "FAIL" });
+                                        }
+                                    }
+                                }
+                            }
+                            if !sub_ok && rnum < cli.max_rounds {
+                                let tail: String = sub_log
+                                    .lines()
+                                    .rev()
+                                    .take(25)
+                                    .collect::<Vec<_>>()
+                                    .into_iter()
+                                    .rev()
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                prev_plan_json = Some(serialized);
+                                prev_fb = Some(format!(
+                                    "Fast sub-step preflight for rule {}/{} ({}) failed (rc={sub_rc}, timed_out={sub_to}, contacts_ok={contacts_ok}, wg_ok={wg_ok}, target_ok={target_garment_ok}) in {sub_wall:.1}s. Full multi-rule Gate skipped to save time; fix this failing rule first.\n\nSub-step log tail:\n{tail}\n\nSub-step checks:\n{}\n\nSub-step verdict summary:\n{}",
+                                    target_idx + 1,
+                                    total_plan_rules,
+                                    rule_label,
+                                    serde_json::to_string_pretty(&sub_verdict["checks"]).unwrap_or_default(),
+                                    serde_json::to_string_pretty(&sub_verdict["eval"]).unwrap_or_default()
+                                ));
+                                prev_images = collect_trial_images(&sub_dir);
+                                continue;
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[l2 round {rnum}] Sub-step rule {} preflight error: {err}",
+                                target_idx + 1
+                            );
+                            if rnum < cli.max_rounds {
+                                prev_plan_json = Some(serialized);
+                                prev_fb = Some(format!(
+                                    "Fast sub-step preflight for rule {}/{} ({}) errored before completion: {err}",
+                                    target_idx + 1,
+                                    total_plan_rules,
+                                    rule_label,
+                                ));
+                                continue;
+                            }
                         }
                     }
                 }
@@ -4184,6 +4601,23 @@ fn main() {
                             log.lines().rev().find_map(|line| {
                                 let rest = line.split("[l2:failed_rule] idx=").nth(1)?;
                                 rest.split_whitespace().next()?.parse::<usize>().ok()
+                            })
+                        })
+                        .or_else(|| {
+                            // For bimanual cloth folding where Dora finishes rc=0 but one garment
+                            // failed a cloth_folded/cloth_in_zone Judge check, map that failing
+                            // garment directly to its `bimanual_fold_rules` index for 60s preflight!
+                            let checks = verdict["checks"].as_array()?;
+                            plan.bimanual_fold_rules.iter().position(|b| {
+                                let gname_lc = b.garment_name.to_ascii_lowercase();
+                                checks.iter().any(|c| {
+                                    !c["passed"].as_bool().unwrap_or(true)
+                                        && c["detail"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .to_ascii_lowercase()
+                                            .contains(&gname_lc)
+                                })
                             })
                         });
                     prev_plan_json = Some(serialized);

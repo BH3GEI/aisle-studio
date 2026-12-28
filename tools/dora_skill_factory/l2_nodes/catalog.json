@@ -36,6 +36,7 @@
         "req_place",
         "req_toss",
         "req_push",
+        "req_bimanual_fold",
         "req_orchestrator"
       ],
       "outputs": [
@@ -44,6 +45,7 @@
         "res_place",
         "res_toss",
         "res_push",
+        "res_bimanual_fold",
         "res_orchestrator",
         "dpt1_tf"
       ]
@@ -65,6 +67,7 @@
         "req_place",
         "req_toss",
         "req_push",
+        "req_bimanual_fold",
         "pose_res",
         "vlm_scene_understanding"
       ],
@@ -75,6 +78,7 @@
         "res_place",
         "res_toss",
         "res_push",
+        "res_bimanual_fold",
         "pose_req",
         "vlm_image",
         "vlm_instruction",
@@ -220,6 +224,31 @@
       ]
     },
     {
+      "id": "skill_bimanual_fold",
+      "skill_id": "tidybot.manip.bimanual_tshirt_fold",
+      "role": "skill-bimanual-fold",
+      "category": "skill-manipulation",
+      "source_repo": "https://github.com/dorobot-org/aisle-studio",
+      "language": "rust",
+      "dora_version": "1.1.0",
+      "manifest": "l2_nodes/skill_bimanual_fold/dora-node.yml",
+      "description": "Onboard-RGB closed-loop bimanual thin-shell garment flattening, third-folding, square-folding, and clean-zone delivery node.",
+      "inputs": [
+        "skill_req",
+        "perceive_res",
+        "nav_res",
+        "manip_res",
+        "pose_res"
+      ],
+      "outputs": [
+        "skill_res",
+        "perceive_req",
+        "nav_req",
+        "manip_req",
+        "pose_req"
+      ]
+    },
+    {
       "id": "skill_orchestrator",
       "skill_id": "tidybot.policy.personalized_sort_plan",
       "role": "skill-orchestrator",
@@ -238,7 +267,8 @@
         "grasp_res",
         "place_res",
         "toss_res",
-        "push_res"
+        "push_res",
+        "bimanual_fold_res"
       ],
       "outputs": [
         "perceive_req",
@@ -249,7 +279,8 @@
         "grasp_req",
         "place_req",
         "toss_req",
-        "push_req"
+        "push_req",
+        "bimanual_fold_req"
       ]
     }
   ]

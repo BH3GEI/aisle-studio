@@ -18,6 +18,48 @@ use dorobot_studio_plugin::makepad_platform::file_dialogs::{FileDialog, FileDial
 use dorobot_ux::kit::SparkWidgetRefExt;
 use makepad_urdf_player::robot_view::RobotViewWidgetRefExt;
 use std::path::PathBuf;
+/// Apply a requested pose once the matching URDF has finished loading. Manual
+/// slider changes then become the authoritative pose for the next control call.
+pub fn sync_robot_preview(
+    cx: &mut Cx,
+    root: &WidgetRef,
+    store: &mut dorobot_studio_core::studio_state::RobotStore,
+) {
+    let robot = root.robot_view(cx, ids!(aisle_robot.robot));
+    let Some(mut view) = robot.borrow_mut() else {
+        return;
+    };
+    let names = view.movable_joint_names();
+    if names.is_empty()
+        || names.len() != store.joint_limits.len()
+        || names
+            .iter()
+            .any(|name| !store.joint_limits.contains_key(name))
+    {
+        return;
+    }
+    let prior = view.control_highlights();
+    let pose_changed = store.pending_pose;
+    if store.pending_pose {
+        let angles: Vec<f32> = names
+            .iter()
+            .map(|name| store.joint_positions_rad[name] as f32)
+            .collect();
+        view.set_joint_angles(cx, &angles);
+        store.pending_pose = false;
+    } else {
+        store.sync_preview(&names, &view.joint_angles());
+    }
+    if prior.len() != store.highlighted_joints.len()
+        || prior
+            .iter()
+            .any(|(name, _)| !store.highlighted_joints.contains(name))
+        || (pose_changed && !prior.is_empty())
+    {
+        view.set_joint_highlights(cx, &store.highlighted_joints, &[]);
+    }
+}
+
 mod capabilities;
 mod controls;
 mod device_panel;
@@ -29,6 +71,7 @@ pub mod metal_replay_view;
 pub mod project_tree_view;
 mod qualification;
 pub mod replay_scrubber;
+pub mod run_history_list;
 mod rsi_worker_pool;
 mod run_gpu;
 mod run_panel;
@@ -42,9 +85,10 @@ mod workspace_panels;
 use capabilities::{registered_worker_aliases, RobotCapabilities};
 use metal_replay_view::{MetalReplayAction, MetalReplayViewWidgetRefExt};
 use replay_scrubber::{ReplayCursor, ReplayScrubberAction, ReplayScrubberWidgetRefExt};
+use run_history_list::{RunHistoryAction, RunHistoryListWidgetRefExt};
 use scene_task_browser::{SceneTaskBrowserAction, SceneTaskBrowserWidgetRefExt};
 use trial_evidence::TrialEvidenceWidgetRefExt;
-use dora_factory::DoraFactoryPaneWidgetRefExt;
+pub use dora_factory::DoraFactoryPaneWidgetRefExt;
 use experiment::ExperimentPaneWidgetRefExt;
 use scene_editor::SceneEditorPaneWidgetRefExt;
 use task_binding::TaskBindingWidgetRefExt;
@@ -89,6 +133,7 @@ impl StudioPlugin for AislePlugin {
     fn register(&self, vm: &mut ScriptVm) {
         controls::script_mod(vm);
         replay_scrubber::script_mod(vm);
+        run_history_list::script_mod(vm);
         metal_replay_view::script_mod(vm);
         project_tree_view::script_mod(vm);
         scene_task_browser::script_mod(vm);
@@ -123,6 +168,7 @@ impl StudioPlugin for AislePlugin {
             detailed_trial: None,
             joint_robot: None,
             joint_index: 0,
+            last_inspector_highlight: None,
             survey_open: false,
             composer_open: panel == "aisle_scene",
             providers_checked: false,
@@ -137,6 +183,9 @@ impl StudioPlugin for AislePlugin {
             run_replay: ReplayCursor::default(),
             run_replay_key: None,
             ev_view_mode: EvidenceViewMode::Both,
+            ev_history_open: true,
+            ev_aux_cam_inited: false,
+            ev_lanes_upload_key: None,
             run_video_dir: None,
             run_video_frames: Vec::new(),
             run_video_shown: None,
@@ -167,6 +216,8 @@ impl StudioPlugin for AislePlugin {
             run_preview_key: None,
             run_preview_frame: None,
             user_selected_browser_scenario: false,
+            prepared_run: false,
+            seen_prepared: None,
             pending_dora_job_finished: false,
             scene_task_count_cache: None,
             ribbon_menu_lang_rev: u64::MAX,
@@ -917,19 +968,20 @@ script_mod! {
     }
     mod.widgets.AisleEvidence=Page{
         sub_bar := RibbonBar{
-            ev_menu := RibbonMenu{labels:["Evidence" "Export LeRobot episode" "Open run folder" "Batch archives" "Release sign-off (Adv)" "Batch evaluation (Adv)" "Robot preflight (Adv)"]}
+            ev_menu := RibbonMenu{visible:false labels:["Evidence" "Export LeRobot episode" "Open run folder" "Batch archives" "Release sign-off (Adv)" "Batch evaluation (Adv)" "Robot preflight (Adv)"]}
+            ev_history_toggle := RibbonBtn{draw_icon.svg:crate_resource("self:resources/modeling/sidebar-left.svg") text:"Runs"}
             RibbonSep{}
             ModeBar{
-                trial_mode := RibbonBtn{draw_icon.svg:crate_resource("self:resources/modeling/export.svg") text:"Export & Metrics"}
-                qa_mode := RibbonBtn{draw_icon.svg:crate_resource("self:resources/modeling/pulse.svg") text:"Release & Sign-off (Adv)"}
+                trial_mode := RibbonBtn{draw_icon.svg:crate_resource("self:resources/modeling/play.svg") text:"Run Replay"}
+                ev_mode := RibbonBtn{draw_icon.svg:crate_resource("self:resources/modeling/collection.svg") text:"Batch Archives"}
+                qa_mode := RibbonBtn{draw_icon.svg:crate_resource("self:resources/modeling/pulse.svg") text:"Sign-off"}
             }
             ev_ribbon_sep := RibbonSep{}
             ev_ribbon_actions := View{width:Fit height:Fit flow:Right spacing:3 align:Align{y:0.5}
-                ev_mode := RibbonBtn{draw_icon.svg:crate_resource("self:resources/modeling/collection.svg") text:"Batch archives"}
-                ev_ribbon_folder := RibbonBtn{draw_icon.svg:crate_resource("self:resources/modeling/folder.svg") text:"Folder"}
-                ev_ribbon_export := RibbonPrimary{draw_icon.svg:crate_resource("self:resources/modeling/export.svg") text:"Export"}
+                ev_ribbon_folder := RibbonBtn{visible:false draw_icon.svg:crate_resource("self:resources/modeling/folder.svg") text:"Folder"}
+                ev_ribbon_export := RibbonBtn{draw_icon.svg:crate_resource("self:resources/modeling/export.svg") text:"Export Dataset"}
             }
-            ev_heading := InlineHeading{text:"Export & Metrics"}
+            ev_heading := InlineHeading{visible:false text:"Run Replay"}
         }
         PageBody{
         ev_release_header := Card{visible:false width:Fill height:Fit padding:Inset{left:14 right:14 top:8 bottom:8} spacing:6 flow:Down
@@ -979,7 +1031,9 @@ script_mod! {
             }
         }
         ev_catalog := TrialEvidence{visible:false}
-        standard_evidence := View{width:Fill height:Fill flow:Down spacing:6
+        standard_evidence := View{width:Fill height:Fill flow:Right spacing:8
+        ev_history_list := RunHistoryList{width:272 height:Fill}
+        standard_evidence_main := View{width:Fill height:Fill flow:Down spacing:6
         context_label := Section{visible:false}
         room_actions := Bar{room_baseline := mod.widgets.ux.ToolButton{text:"Use as room baseline"} room_details := mod.widgets.ux.ToolButton{text:"Trial details"}}
         device := Card{width:Fill height:Fill
@@ -998,35 +1052,128 @@ script_mod! {
             failure_bar := Bar{earlier_failure := mod.widgets.ux.ToolButton{text:"Previous failure"} later_failure := mod.widgets.ux.ToolButton{text:"Next failure"}}
             ScrollYView{width:Fill height:Fill flow:Down failure_detail := Body{max_lines:64}}
         }
-        summary := Card{width:Fill height:Fit padding:Inset{left:14 right:14 top:8 bottom:8} spacing:4
-            Bar{
-                summary_title := Section{width:Fit text:"Task outcome"}
-                verdict := Title{width:Fill}
-            }
-            detail_scroll := ScrollYView{width:Fill height:142 flow:Down
-                scroll_bars +:{scroll_bar_y +:{bar_size:8.0 bar_side_margin:2.0}}
-                detail := Body{max_lines:0}
-            }
-            prepare_evidence_bar := Bar{visible:false prepare_evidence := mod.widgets.ux.PrimaryButton{visible:false height:36 text:"Open Task"}}}
-        plot := Card{width:Fill height:Fill spacing:8
-            ev_view_bar := Bar{
-                ev_view_both := mod.widgets.ux.ToolButton{height:30 min_height:30 text:"Video + Curve"}
-                ev_view_video := mod.widgets.ux.ToolButton{height:30 min_height:30 text:"Video trace"}
-                ev_view_curve := mod.widgets.ux.ToolButton{height:30 min_height:30 text:"Curve"}
-                ev_video_status := Section{width:Fill max_lines:1 text_overflow:Ellipsis text:""}
-            }
-            ev_media_row := View{width:Fill height:Fill flow:Right spacing:10
-                ev_video_box := View{width:Fill height:Fill flow:Down spacing:4
-                    ev_video_label := Section{width:Fill visible:false text:"Legacy recorded frames"}
-                    ev_replay := MetalReplayView{width:Fill height:Fill show_scrubber:false compact_cam_labels:true}
+        plot := View{width:Fill height:Fill flow:Down spacing:6
+            ev_toolbar_card := Card{width:Fill height:Fit padding:Inset{left:10 right:10 top:6 bottom:6} spacing:6
+                ev_view_bar := Bar{spacing:6
+                    ev_view_both := mod.widgets.ux.ToolButton{height:28 min_height:28 padding:Inset{left:9 right:9 top:0 bottom:0} text:"⊞ 2×2"}
+                    ev_view_video := mod.widgets.ux.ToolButton{height:28 min_height:28 padding:Inset{left:9 right:9 top:0 bottom:0} text:"3D"}
+                    ev_view_curve := mod.widgets.ux.ToolButton{height:28 min_height:28 padding:Inset{left:9 right:9 top:0 bottom:0} text:"Telemetry"}
+                    ev_video_status := Section{width:Fill max_lines:1 text_overflow:Ellipsis text:""}
+                    trial_bar := View{width:Fit height:Fit flow:Right spacing:6 align:Align{y:0.5}
+                        trial_selector := AisleChoice{visible:false width:248 draw_text +:{max_lines:1 text_overflow:Ellipsis}}
+                        previous := mod.widgets.ux.IconButton{width:28 height:28 min_height:28 a11y_name:"Previous run" draw_icon.svg:crate_resource("self:resources/modeling/chevron-left.svg")}
+                        next := mod.widgets.ux.IconButton{width:28 height:28 min_height:28 a11y_name:"Next run" draw_icon.svg:crate_resource("self:resources/modeling/chevron-right.svg")}
+                        diagnose_ev := mod.widgets.ux.ToolButton{height:28 min_height:28 padding:Inset{left:9 right:9 top:0 bottom:0} text:"✦ Diagnose & Fix"
+                            draw_bg +:{promote:instance(0.0) pixel:fn(){
+                                let sdf=Sdf2d.viewport(self.pos*self.rect_size)
+                                sdf.box(0.5,0.5,self.rect_size.x-1.0,self.rect_size.y-1.0,4.0)
+                                let base=mix(#x2B2E35,#xFFFFFF,self.light)
+                                let hov=mix(#x19334D,#xE5F0FF,self.light)
+                                let dn=mix(#x234263,#xD5E5F9,self.light)
+                                let normal=mix(mix(base,hov,self.hover*0.5),dn,self.down)
+                                let accent_base=mix(#x0A84FF,#x007AFF,self.light)
+                                let accent_press=mix(#x0066CC,#x0055B8,self.light)
+                                let accent=mix(mix(accent_base,accent_press,self.hover*0.35),accent_press,self.down)
+                                let fill=mix(normal,accent,self.promote)
+                                sdf.fill_keep(mix(fill,mix(#x25272D,#xE5E5EA,self.light),self.disabled))
+                                let edge0=mix(#x3E424B,#xD1D1D6,self.light)
+                                sdf.stroke(mix(mix(edge0,accent_base,self.promote),mix(#x64B5FF,#x0060CC,self.light),self.focus),1.0)
+                                return sdf.result
+                            }}
+                            draw_text +:{promote:instance(0.0) get_color:fn(){
+                                let idle=mix(mix(#xE5E7EC,#x232933,self.light),#xFFFFFF,self.promote)
+                                return mix(idle,mix(#x7E8490,#x636366,self.light),self.disabled)
+                            }}
+                        }
+                        folder := mod.widgets.ux.IconButton{width:28 height:28 min_height:28 a11y_name:"Open run folder" draw_icon.svg:crate_resource("self:resources/modeling/folder.svg")}
+                        export := mod.widgets.ux.PrimaryButton{visible:false text:"Export episode"}
+                        replay := mod.widgets.ux.ToolButton{visible:false text:"Dataset view"}
+                    }
                 }
-                ev_curve_box := View{width:Fill height:Fill flow:Down spacing:4
-                    trace_label := Section{}
-                    trace := Spark{width:Fill height:Fill}
-                    Bar{scale_start := Section{width:Fill text:""} scale_end := Section{width:Fit text:""}}
+            }
+            ev_quad_grid := View{width:Fill height:Fill flow:Down spacing:8
+                ev_quad_top := View{width:Fill height:Fill flow:Right spacing:8
+                    ev_video_box := Card{width:Fill height:Fill padding:8 spacing:4
+                        ev_video_label := Section{width:Fill visible:false text:"Legacy recorded frames"}
+                        ev_replay := MetalReplayView{width:Fill height:Fill show_scrubber:false compact_cam_labels:true}
+                    }
+                    ev_aux_card := Card{visible:false width:Fill height:Fill padding:8 spacing:4
+                        ev_replay_aux := MetalReplayView{width:Fill height:Fill show_scrubber:false compact_cam_labels:true}
+                    }
+                }
+                ev_quad_bottom := View{width:Fill height:Fill flow:Right spacing:8
+                    ev_curve_box := Card{width:Fill height:Fill padding:8 spacing:4
+                        Bar{spacing:6 align:Align{y:0.5}
+                            trace_label := Section{width:Fill max_lines:1 text_overflow:Ellipsis}
+                            ev_lanes_time := Section{width:Fit text:""}
+                        }
+                        ev_lanes_box := View{visible:false width:Fill height:Fill flow:Down spacing:3
+                            ev_lane_0 := View{width:Fill height:Fill flow:Right spacing:6 align:Align{y:0.5}
+                                View{width:106 height:Fill flow:Down spacing:1 align:Align{y:0.5}
+                                    ev_lbl_0 := Label{width:Fill padding:0 max_lines:1 text_overflow:Ellipsis text:"Left Arm"
+                                        draw_text +:{light:mod.widgets.ux.LIGHT text_style:mod.widgets.ux.FONT_MEDIUM{font_size:10.5} get_color:fn(){return mix(#xE5E7EB,#x1F2937,self.light)}}}
+                                    ev_val_0 := Label{width:Fill padding:0 max_lines:1 text_overflow:Ellipsis text:""
+                                        draw_text +:{light:mod.widgets.ux.LIGHT text_style:mod.widgets.ux.FONT_REGULAR{font_size:9.5} get_color:fn(){return mix(#x9CA3AF,#x6B7280,self.light)}}}
+                                }
+                                ev_plot_0 := TimeSeriesPlot{width:Fill height:Fill header +:{visible:false}}
+                            }
+                            ev_lane_1 := View{width:Fill height:Fill flow:Right spacing:6 align:Align{y:0.5}
+                                View{width:106 height:Fill flow:Down spacing:1 align:Align{y:0.5}
+                                    ev_lbl_1 := Label{width:Fill padding:0 max_lines:1 text_overflow:Ellipsis text:"Right Arm"
+                                        draw_text +:{light:mod.widgets.ux.LIGHT text_style:mod.widgets.ux.FONT_MEDIUM{font_size:10.5} get_color:fn(){return mix(#xE5E7EB,#x1F2937,self.light)}}}
+                                    ev_val_1 := Label{width:Fill padding:0 max_lines:1 text_overflow:Ellipsis text:""
+                                        draw_text +:{light:mod.widgets.ux.LIGHT text_style:mod.widgets.ux.FONT_REGULAR{font_size:9.5} get_color:fn(){return mix(#x9CA3AF,#x6B7280,self.light)}}}
+                                }
+                                ev_plot_1 := TimeSeriesPlot{width:Fill height:Fill header +:{visible:false}}
+                            }
+                            ev_lane_2 := View{width:Fill height:Fill flow:Right spacing:6 align:Align{y:0.5}
+                                View{width:106 height:Fill flow:Down spacing:1 align:Align{y:0.5}
+                                    ev_lbl_2 := Label{width:Fill padding:0 max_lines:1 text_overflow:Ellipsis text:"Grippers"
+                                        draw_text +:{light:mod.widgets.ux.LIGHT text_style:mod.widgets.ux.FONT_MEDIUM{font_size:10.5} get_color:fn(){return mix(#xE5E7EB,#x1F2937,self.light)}}}
+                                    ev_val_2 := Label{width:Fill padding:0 max_lines:1 text_overflow:Ellipsis text:""
+                                        draw_text +:{light:mod.widgets.ux.LIGHT text_style:mod.widgets.ux.FONT_REGULAR{font_size:9.5} get_color:fn(){return mix(#x9CA3AF,#x6B7280,self.light)}}}
+                                }
+                                ev_plot_2 := TimeSeriesPlot{width:Fill height:Fill header +:{visible:false}}
+                            }
+                            ev_lane_3 := View{width:Fill height:Fill flow:Right spacing:6 align:Align{y:0.5}
+                                View{width:106 height:Fill flow:Down spacing:1 align:Align{y:0.5}
+                                    ev_lbl_3 := Label{width:Fill padding:0 max_lines:1 text_overflow:Ellipsis text:"Base & Head"
+                                        draw_text +:{light:mod.widgets.ux.LIGHT text_style:mod.widgets.ux.FONT_MEDIUM{font_size:10.5} get_color:fn(){return mix(#xE5E7EB,#x1F2937,self.light)}}}
+                                    ev_val_3 := Label{width:Fill padding:0 max_lines:1 text_overflow:Ellipsis text:""
+                                        draw_text +:{light:mod.widgets.ux.LIGHT text_style:mod.widgets.ux.FONT_REGULAR{font_size:9.5} get_color:fn(){return mix(#x9CA3AF,#x6B7280,self.light)}}}
+                                }
+                                ev_plot_3 := TimeSeriesPlot{width:Fill height:Fill header +:{visible:false}}
+                            }
+                            ev_lane_4 := View{width:Fill height:Fill flow:Right spacing:6 align:Align{y:0.5}
+                                View{width:106 height:Fill flow:Down spacing:1 align:Align{y:0.5}
+                                    ev_lbl_4 := Label{width:Fill padding:0 max_lines:1 text_overflow:Ellipsis text:"Tracking Error"
+                                        draw_text +:{light:mod.widgets.ux.LIGHT text_style:mod.widgets.ux.FONT_MEDIUM{font_size:10.5} get_color:fn(){return mix(#xE5E7EB,#x1F2937,self.light)}}}
+                                    ev_val_4 := Label{width:Fill padding:0 max_lines:1 text_overflow:Ellipsis text:""
+                                        draw_text +:{light:mod.widgets.ux.LIGHT text_style:mod.widgets.ux.FONT_REGULAR{font_size:9.5} get_color:fn(){return mix(#x9CA3AF,#x6B7280,self.light)}}}
+                                }
+                                ev_plot_4 := TimeSeriesPlot{width:Fill height:Fill header +:{visible:false}}
+                            }
+                        }
+                        trace := Spark{width:Fill height:Fill}
+                        ev_scale_bar := Bar{scale_start := Section{width:Fill max_lines:1 text_overflow:Ellipsis text:""} scale_end := Section{width:Fit text:""}}
+                    }
+                    summary := Card{width:Fill height:Fill padding:Inset{left:12 right:12 top:8 bottom:8} spacing:5
+                        Bar{spacing:8 align:Align{y:0.5}
+                            summary_title := Section{width:Fill max_lines:1 text_overflow:Ellipsis text:"Task outcome"}
+                            verdict := Label{width:Fit max_lines:1 text:"" draw_text +:{text_style:mod.widgets.ux.FONT_BOLD{font_size:15.0}}}
+                        }
+                        detail_scroll := ScrollYView{width:Fill height:Fill flow:Down
+                            scroll_bars +:{scroll_bar_y +:{bar_size:8.0 bar_side_margin:2.0}}
+                            detail := Body{max_lines:0}
+                        }
+                        prepare_evidence_bar := Bar{visible:false prepare_evidence := mod.widgets.ux.PrimaryButton{visible:false height:36 text:"Open Task"}}
+                    }
                 }
             }
-            run_scrubber := ReplayScrubber{visible:false}}
+            ev_scrubber_card := Card{visible:false width:Fill height:Fit padding:Inset{left:12 right:12 top:6 bottom:6} spacing:0
+                run_scrubber := ReplayScrubber{visible:false}
+            }
+        }
         decision_card := Card{width:Fill height:Fill
             decision_title := Title{}
             Body{text:"Camera order from left to right · Head, left wrist, right wrist"}
@@ -1038,34 +1185,8 @@ script_mod! {
             previous_change := mod.widgets.ux.ToolButton{text:"Previous revision"}
             current_change := mod.widgets.ux.ToolButton{text:"Current revision"}
         }
-        trial_bar := Bar{trial_selector := AisleChoice{width:248 draw_text +:{max_lines:1 text_overflow:Ellipsis}}
-            previous := mod.widgets.ux.IconButton{width:32 height:32 min_height:32 a11y_name:"Previous run" draw_icon.svg:crate_resource("self:resources/modeling/chevron-left.svg")}
-            next := mod.widgets.ux.IconButton{width:32 height:32 min_height:32 a11y_name:"Next run" draw_icon.svg:crate_resource("self:resources/modeling/chevron-right.svg")}
-            diagnose_ev := mod.widgets.ux.ToolButton{text:"✦ Diagnose & Fix"
-                draw_bg +:{promote:instance(0.0) pixel:fn(){
-                    let sdf=Sdf2d.viewport(self.pos*self.rect_size)
-                    sdf.box(0.5,0.5,self.rect_size.x-1.0,self.rect_size.y-1.0,4.0)
-                    let base=mix(#x2B2E35,#xFFFFFF,self.light)
-                    let hov=mix(#x19334D,#xE5F0FF,self.light)
-                    let dn=mix(#x234263,#xD5E5F9,self.light)
-                    let normal=mix(mix(base,hov,self.hover*0.5),dn,self.down)
-                    let accent_base=mix(#x0A84FF,#x007AFF,self.light)
-                    let accent_press=mix(#x0066CC,#x0055B8,self.light)
-                    let accent=mix(mix(accent_base,accent_press,self.hover*0.35),accent_press,self.down)
-                    let fill=mix(normal,accent,self.promote)
-                    sdf.fill_keep(mix(fill,mix(#x25272D,#xE5E5EA,self.light),self.disabled))
-                    let edge0=mix(#x3E424B,#xD1D1D6,self.light)
-                    sdf.stroke(mix(mix(edge0,accent_base,self.promote),mix(#x64B5FF,#x0060CC,self.light),self.focus),1.0)
-                    return sdf.result
-                }}
-                draw_text +:{promote:instance(0.0) get_color:fn(){
-                    let idle=mix(mix(#xE5E7EC,#x232933,self.light),#xFFFFFF,self.promote)
-                    return mix(idle,mix(#x7E8490,#x636366,self.light),self.disabled)
-                }}
-            }
-            folder := mod.widgets.ux.IconButton{width:32 height:32 min_height:32 a11y_name:"Open run folder" draw_icon.svg:crate_resource("self:resources/modeling/folder.svg")}
-            export := mod.widgets.ux.PrimaryButton{text:"Export episode"} replay := mod.widgets.ux.PrimaryButton{text:"Open in Replay"}}
         status := Body{visible:false}
+        }
         }
         }
     }
@@ -1093,6 +1214,7 @@ struct Panel {
     detailed_trial: Option<PathBuf>,
     joint_robot: Option<Robot>,
     joint_index: usize,
+    last_inspector_highlight: Option<String>,
     robot_mode: RobotMode,
     survey_open: bool,
     composer_open: bool,
@@ -1107,6 +1229,9 @@ struct Panel {
     run_replay: ReplayCursor,
     run_replay_key: Option<(Option<PathBuf>, usize)>,
     ev_view_mode: EvidenceViewMode,
+    ev_history_open: bool,
+    ev_aux_cam_inited: bool,
+    ev_lanes_upload_key: Option<PathBuf>,
     run_video_dir: Option<PathBuf>,
     run_video_frames: Vec<PathBuf>,
     run_video_shown: Option<(PathBuf, usize)>,
@@ -1132,11 +1257,13 @@ struct Panel {
     run_stage_video_dir: Option<PathBuf>,
     run_stage_video_frames: Vec<PathBuf>,
     run_stage_video_shown: Option<(PathBuf, usize)>,
-    run_stage_recording: Option<dorobot_studio_core::api::aisle::RecordingChannels>,
+    run_stage_recording: Option<std::sync::Arc<dorobot_studio_core::api::aisle::RecordingChannels>>,
     run_stage_plots_key: Option<PathBuf>,
     run_preview_key: Option<PathBuf>,
     run_preview_frame: Option<std::sync::Arc<dorobot_nexus_native::LiveSceneFrame>>,
     user_selected_browser_scenario: bool,
+    prepared_run: bool,
+    seen_prepared: Option<PathBuf>,
     pending_dora_job_finished: bool,
     scene_task_count_cache: Option<(String, u64, usize, std::time::Instant)>,
     ribbon_menu_lang_rev: u64,
@@ -1259,6 +1386,63 @@ impl Panel {
     }
 }
 impl PluginPanel for Panel {
+    fn sub_mode(&self, backend: &dyn Backend) -> Option<&'static str> {
+        Some(match self.page.as_str() {
+            "aisle_robot" => match self.robot_mode {
+                RobotMode::Model => "robot_mode",
+                RobotMode::Joints => "joint_mode",
+                RobotMode::Cameras => "cameras_mode",
+                RobotMode::Hardware => "hardware_mode",
+            },
+            "aisle_scene" if self.composer_open => "composer_mode",
+            "aisle_scene" if self.survey_open => "asset_mode",
+            "aisle_scene" => "conditions_mode",
+            "aisle_run" if self.dora_factory_open => "dora_factory",
+            "aisle_run" if self.experiment_open => "batch",
+            "aisle_run" => "live",
+            "aisle_evidence" if self.qualification.open => "qa_signoff_mode",
+            "aisle_evidence" if backend.aisle()?.show_evaluation => "evaluation_mode",
+            "aisle_evidence" if backend.aisle()?.show_device => "device_mode",
+            "aisle_evidence" if self.trial_catalog_open => "ev_mode",
+            "aisle_evidence" => "trial_mode",
+            _ => return None,
+        })
+    }
+    fn select_sub_mode(&mut self, mode: &str, backend: &mut dyn Backend) {
+        match self.page.as_str() {
+            "aisle_robot" => {
+                self.robot_mode = match mode {
+                    "robot_mode" => RobotMode::Model,
+                    "joint_mode" => RobotMode::Joints,
+                    "cameras_mode" => RobotMode::Cameras,
+                    "hardware_mode" => RobotMode::Hardware,
+                    _ => return,
+                }
+            }
+            "aisle_scene" => {
+                self.composer_open = mode == "composer_mode";
+                self.survey_open = mode == "asset_mode";
+                if mode == "conditions_mode" {
+                    backend.dispatch(Intent::Aisle(Action::EditRoom(false)));
+                }
+            }
+            "aisle_evidence" => {
+                if mode == "qa_signoff_mode" {
+                    self.qualification.open_signoff();
+                } else {
+                    self.qualification.open = false;
+                }
+                self.trial_catalog_open = mode == "ev_mode";
+                backend.dispatch(Intent::Aisle(if mode == "device_mode" {
+                    Action::ShowDevice
+                } else {
+                    Action::ShowEvaluation(mode == "evaluation_mode")
+                }));
+            }
+            _ => {}
+        }
+    }
+
     fn root(&self) -> WidgetRef {
         self.root.clone()
     }
@@ -1384,6 +1568,7 @@ impl PluginPanel for Panel {
                     (ids!(ev_view_both), Themed::Both),
                     (ids!(ev_view_video), Themed::Both),
                     (ids!(ev_view_curve), Themed::Both),
+                    (ids!(replay), Themed::Both),
                     (ids!(inspector), Themed::Bg),
                     (ids!(model_card), Themed::Bg),
                     (ids!(viewport), Themed::Bg),
@@ -1410,8 +1595,23 @@ impl PluginPanel for Panel {
                     (ids!(ev_catalog_bar), Themed::Bg),
                     (ids!(decision_card), Themed::Bg),
                     (ids!(joint_card), Themed::Bg),
-                    (ids!(standard_evidence.summary), Themed::Bg),
-                    (ids!(plot), Themed::Bg),
+                    (ids!(ev_toolbar_card), Themed::Bg),
+                    (ids!(ev_video_box), Themed::Bg),
+                    (ids!(ev_aux_card), Themed::Bg),
+                    (ids!(ev_curve_box), Themed::Bg),
+                    (ids!(ev_scrubber_card), Themed::Bg),
+                    (ids!(summary), Themed::Bg),
+                    (ids!(ev_lbl_0), Themed::Text),
+                    (ids!(ev_lbl_1), Themed::Text),
+                    (ids!(ev_lbl_2), Themed::Text),
+                    (ids!(ev_lbl_3), Themed::Text),
+                    (ids!(ev_lbl_4), Themed::Text),
+                    (ids!(ev_val_0), Themed::Text),
+                    (ids!(ev_val_1), Themed::Text),
+                    (ids!(ev_val_2), Themed::Text),
+                    (ids!(ev_val_3), Themed::Text),
+                    (ids!(ev_val_4), Themed::Text),
+                    (ids!(ev_lanes_time), Themed::Text),
                 ],
                 light,
             );
@@ -1455,8 +1655,30 @@ impl PluginPanel for Panel {
             let in_evaluation = !self.qualification.open && w.show_evaluation;
             let in_device = !self.qualification.open && !w.show_evaluation && w.show_device;
             let in_catalog = !in_release && self.trial_catalog_open;
+            let show_hist_toggle = !in_release && !in_catalog;
+            self.root
+                .widget(cx, ids!(ev_history_toggle))
+                .set_visible(cx, show_hist_toggle);
+            self.root
+                .button(cx, ids!(ev_history_toggle))
+                .set_text(cx, if zh_ev { "运行列表" } else { "Runs" });
+            controls::sync_ribbon_btn(
+                cx,
+                &self.root.widget(cx, ids!(ev_history_toggle)),
+                self.ev_history_open,
+                light,
+            );
+            self.root
+                .button(cx, ids!(trial_mode))
+                .set_text(cx, if zh_ev { "运行回放" } else { "Run Replay" });
+            self.root
+                .button(cx, ids!(ev_mode))
+                .set_text(cx, if zh_ev { "批量档案" } else { "Batch Archives" });
+            self.root
+                .button(cx, ids!(qa_mode))
+                .set_text(cx, if zh_ev { "上机签核" } else { "Sign-off" });
             for (id, selected) in [
-                (ids!(trial_mode) as &[LiveId], !in_release),
+                (ids!(trial_mode) as &[LiveId], !in_release && !in_catalog),
                 (ids!(qa_mode), in_release),
                 (ids!(qa_signoff_mode), in_signoff),
                 (ids!(evaluation_mode), in_evaluation),
@@ -1465,14 +1687,23 @@ impl PluginPanel for Panel {
             ] {
                 controls::sync_ribbon_btn(cx, &self.root.widget(cx, id), selected, light);
             }
-            controls::sync_ribbon_btn(cx, &self.root.widget(cx, ids!(ev_ribbon_folder)), false, light);
-            controls::sync_ribbon_primary(cx, &self.root.widget(cx, ids!(ev_ribbon_export)), light);
-            self.root.widget(cx, ids!(ev_ribbon_sep)).set_visible(cx, !in_release);
-            self.root.widget(cx, ids!(ev_ribbon_actions)).set_visible(cx, !in_release);
             let can_export = w.dataset.is_some() || w.evidence["recording"] == true;
-            self.root.widget(cx, ids!(ev_ribbon_export)).set_visible(cx, !in_release && can_export);
+            let show_export = !in_release && !in_catalog && can_export;
+            self.root.button(cx, ids!(ev_ribbon_export)).set_text(
+                cx,
+                if w.dataset.is_some() {
+                    if zh_ev { "查看数据集" } else { "View Dataset" }
+                } else if zh_ev {
+                    "导出数据集"
+                } else {
+                    "Export Dataset"
+                },
+            );
+            controls::sync_ribbon_btn(cx, &self.root.widget(cx, ids!(ev_ribbon_export)), false, light);
+            self.root.widget(cx, ids!(ev_ribbon_sep)).set_visible(cx, show_export);
+            self.root.widget(cx, ids!(ev_ribbon_actions)).set_visible(cx, show_export);
+            self.root.widget(cx, ids!(ev_ribbon_export)).set_visible(cx, show_export);
             self.root.button(cx, ids!(ev_ribbon_export)).set_enabled(cx, !w.busy() && can_export);
-            self.root.button(cx, ids!(ev_ribbon_folder)).set_enabled(cx, !w.busy() && w.selected.is_some());
             for id in [ids!(trial_mode) as &[LiveId], ids!(evaluation_mode), ids!(device_mode)] {
                 self.root.button(cx, id).set_enabled(cx, !w.busy());
             }
@@ -1509,7 +1740,16 @@ impl PluginPanel for Panel {
                 return;
             }
             if in_catalog {
-                self.root.trial_evidence(cx, ids!(ev_catalog)).update(cx, w);
+                let catalog = self.root.trial_evidence(cx, ids!(ev_catalog));
+                catalog.update(cx, w);
+                if let Some(dir) = context.control_bus.and_then(|b| {
+                    b.evidence
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take_catalog_selection()
+                }) {
+                    catalog.select_dir(cx, &dir);
+                }
                 return;
             }
         }
@@ -1544,8 +1784,17 @@ impl PluginPanel for Panel {
             "aisle_task" => self.sync_task(cx, w, robot_caps, light, transfer, mobile),
             "aisle_robot" => self.sync_robot(cx, w, robot_caps, light, standing, transfer, mobile),
             "aisle_scene" => self.sync_scene(cx, w, robot_caps, light, standing, transfer, mobile),
-            "aisle_run" => self.run(cx, w),
-            _ => self.sync_evidence(cx, w, robot_caps, light, standing, transfer, mobile),
+            "aisle_run" => self.run(cx, w, context.control_bus),
+            _ => self.sync_evidence(
+                cx,
+                w,
+                robot_caps,
+                light,
+                standing,
+                transfer,
+                mobile,
+                context.control_bus,
+            ),
         }
     }
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions, b: &mut dyn Backend) -> bool {
@@ -1583,6 +1832,7 @@ impl PluginPanel for Panel {
                             .import_scenario_file(cx, path)
                         {
                             Ok(imported_id) => {
+                                self.prepared_run = false;
                                 self.user_selected_browser_scenario = true;
                                 self.run_live_mode = true;
                                 self.user_pinned_replay = false;
@@ -1737,6 +1987,7 @@ impl PluginPanel for Panel {
                             fallback
                         };
                         b.dispatch(Intent::Aisle(Action::Prepare {
+                            onboard_rgb: None,
                             task,
                             planner: if idx == 4 { Planner::Reference } else { Planner::Codex },
                             revise: false,
@@ -1922,8 +2173,22 @@ impl PluginPanel for Panel {
                 self.trial_catalog_open = false;
             }
         }
-        if self.page=="aisle_evidence" && b.aisle().is_some_and(|w|self.qualification_actions(cx,actions,w)){return true;}
+        if self.page == "aisle_evidence"
+            && b.aisle()
+                .is_some_and(|w| self.qualification_actions(cx, actions, w))
+        {
+            return true;
+        }
         if self.page == "aisle_run" {
+            let arena = self
+                .root
+                .scene_task_browser(cx, ids!(scene_browser))
+                .arena_url(cx);
+            if b.aisle()
+                .is_some_and(|w| w.nexus_arena != arena && !w.busy())
+            {
+                b.dispatch(Intent::Aisle(Action::SetNexusArena(arena)));
+            }
             if self.pending_dora_job_finished {
                 self.pending_dora_job_finished = false;
                 self.root
@@ -1967,6 +2232,7 @@ impl PluginPanel for Panel {
                         self.live_gpu_state.reset_pose_cache();
                         self.live_gpu_aux_state.reset_pose_cache();
                     }
+                    self.prepared_run = false;
                     self.user_selected_browser_scenario = true;
                     self.run_live_mode = true;
                     self.user_pinned_replay = false;
@@ -2000,6 +2266,7 @@ impl PluginPanel for Panel {
                         if let Some(hidx) = replay_idx {
                             self.run_live_mode = false;
                             self.user_pinned_replay = true;
+                            self.prepared_run = false;
                             self.user_selected_browser_scenario = true;
                             b.dispatch(Intent::Aisle(Action::SelectTrial(hidx)));
                         } else {
@@ -2015,6 +2282,7 @@ impl PluginPanel for Panel {
                     self.experiment_open = false;
                     self.run_live_mode = false;
                     self.user_pinned_replay = true;
+                    self.prepared_run = false;
                     self.user_selected_browser_scenario = true;
                     b.dispatch(Intent::Aisle(Action::SelectTrial(history_idx)));
                     self.root.redraw(cx);
@@ -2052,7 +2320,7 @@ impl PluginPanel for Panel {
             {
                 let browser = self.root.scene_task_browser(cx, ids!(scene_browser));
                 if let Some(sc) = browser.selected_scenario() {
-                    if sc.frozen.is_some() {
+                    if sc.frozen.as_ref().is_some_and(|f| f.passed) {
                         let is_mujoco_skill = sc.is_mujoco();
                         let url = if is_mujoco_skill {
                             self.sim_engine = run_gpu::SimPhysicsEngine::MuJoCo;
@@ -2082,13 +2350,13 @@ impl PluginPanel for Panel {
                 return true;
             }
             if self.root.button(cx, ids!(stop_live_skill_btn)).clicked(actions) {
-                let url = self
-                    .root
-                    .scene_task_browser(cx, ids!(scene_browser))
-                    .arena_url(cx);
-                self.root
-                    .dora_factory_pane(cx, ids!(dora_factory_pane))
-                    .stop_active_or_external(&url);
+                let pane = self.root.dora_factory_pane(cx, ids!(dora_factory_pane));
+                let url = pane.running_arena_url().unwrap_or_else(|| {
+                    self.root
+                        .scene_task_browser(cx, ids!(scene_browser))
+                        .arena_url(cx)
+                });
+                pane.stop_active_or_external(&url);
                 self.root.redraw(cx);
                 return true;
             }
@@ -2161,8 +2429,23 @@ impl PluginPanel for Panel {
                 if let Some(act) = actions.find_widget_action(uid) {
                     if let TimeSeriesPlotAction::CursorMoved(t) = act.cast() {
                         self.run_stage_replay_cursor.pause();
-                        self.run_stage_replay_cursor
-                            .seek_norm((t / total_dur_s).clamp(0.0, 1.0));
+                        let view = self.root.metal_replay_view(cx, ids!(run_replay_view));
+                        let n = if view.has_gpu_frames() {
+                            view.frame_count()
+                        } else {
+                            self.run_stage_video_frames.len()
+                        };
+                        if let Some(idx) = self
+                            .run_stage_recording
+                            .as_ref()
+                            .filter(|r| r.video_steps.len() == n)
+                            .and_then(|r| r.frame_at_time(t))
+                        {
+                            self.run_stage_replay_cursor.seek_index(idx);
+                        } else {
+                            self.run_stage_replay_cursor
+                                .seek_norm((t / total_dur_s).clamp(0.0, 1.0));
+                        }
                         self.root.redraw(cx);
                         return true;
                     }
@@ -2192,6 +2475,15 @@ impl PluginPanel for Panel {
                 }
                 MetalReplayAction::Scrubber(ReplayScrubberAction::StepForward) => {
                     self.run_stage_replay_cursor.step_forward();
+                    return true;
+                }
+                MetalReplayAction::Scrubber(ReplayScrubberAction::CycleSpeed) => {
+                    self.run_stage_replay_cursor
+                        .cycle_speed(std::time::Instant::now());
+                    return true;
+                }
+                MetalReplayAction::Scrubber(ReplayScrubberAction::ToggleLoop) => {
+                    self.run_stage_replay_cursor.toggle_loop();
                     return true;
                 }
                 MetalReplayAction::Scrubber(ReplayScrubberAction::None)
@@ -2230,6 +2522,7 @@ impl PluginPanel for Panel {
                 } else {
                     run_gpu::SimPhysicsEngine::Nexus
                 };
+                self.prepared_run = false;
                 self.sim_engine = next_engine;
                 self.user_selected_browser_scenario = false;
                 self.user_pinned_replay = false;
@@ -2332,6 +2625,7 @@ impl PluginPanel for Panel {
                     return true;
                 }
                 dora_factory::DoraFactoryAction::OpenLiveSimulation(sid) => {
+                    self.prepared_run = false;
                     self.dora_factory_open = false;
                     self.experiment_open = false;
                     self.run_live_mode = true;
@@ -2348,6 +2642,19 @@ impl PluginPanel for Panel {
             }
         }
         if self.page == "aisle_evidence" {
+            if self.root.button(cx, ids!(ev_history_toggle)).clicked(actions) {
+                self.ev_history_open = !self.ev_history_open;
+                self.root.redraw(cx);
+                return true;
+            }
+            if let RunHistoryAction::Select(orig_idx) = self
+                .root
+                .run_history_list(cx, ids!(ev_history_list))
+                .action(actions)
+            {
+                b.dispatch(Intent::Aisle(Action::SelectTrial(orig_idx)));
+                return true;
+            }
             if self.root.button(cx, ids!(ev_view_both)).clicked(actions) {
                 self.ev_view_mode = EvidenceViewMode::Both;
                 return true;
@@ -2365,6 +2672,44 @@ impl PluginPanel for Panel {
             {
                 return true;
             }
+            if let MetalReplayAction::CameraChanged(_) =
+                self.root.metal_replay_view(cx, ids!(ev_replay_aux)).action(actions)
+            {
+                return true;
+            }
+            for plot_id in [
+                ids!(ev_plot_0) as &[LiveId],
+                ids!(ev_plot_1),
+                ids!(ev_plot_2),
+                ids!(ev_plot_3),
+                ids!(ev_plot_4),
+            ] {
+                let uid = self.root.time_series_plot(cx, plot_id).widget_uid();
+                if let Some(act) = actions.find_widget_action(uid) {
+                    if let TimeSeriesPlotAction::CursorMoved(t) = act.cast() {
+                        self.run_replay.pause();
+                        let ev_replay = self.root.metal_replay_view(cx, ids!(ev_replay));
+                        let video_len = if ev_replay.has_gpu_frames() {
+                            ev_replay.frame_count()
+                        } else {
+                            self.run_video_frames.len()
+                        };
+                        if let Some(rec) = b.aisle().and_then(|w| w.recording_channels.as_ref()) {
+                            let dur = rec.duration_s.max(0.1);
+                            if let Some(idx) = rec
+                                .frame_at_time(t)
+                                .filter(|_| rec.video_steps.len() == video_len && video_len > 0)
+                            {
+                                self.run_replay.seek_index(idx);
+                            } else {
+                                self.run_replay.seek_norm((t / dur).clamp(0.0, 1.0));
+                            }
+                        }
+                        self.root.redraw(cx);
+                        return true;
+                    }
+                }
+            }
             match self.root.replay_scrubber(cx, ids!(run_scrubber)).action(actions) {
                 ReplayScrubberAction::Seek(v) => {
                     self.run_replay.pause();
@@ -2381,6 +2726,14 @@ impl PluginPanel for Panel {
                 }
                 ReplayScrubberAction::StepForward => {
                     self.run_replay.step_forward();
+                    return true;
+                }
+                ReplayScrubberAction::CycleSpeed => {
+                    self.run_replay.cycle_speed(std::time::Instant::now());
+                    return true;
+                }
+                ReplayScrubberAction::ToggleLoop => {
+                    self.run_replay.toggle_loop();
                     return true;
                 }
                 ReplayScrubberAction::None => {}
@@ -2494,13 +2847,15 @@ impl PluginPanel for Panel {
             return true;
         }
         if self.root.button(cx, ids!(stop_run)).clicked(actions) {
-            let url = self
-                .root
-                .scene_task_browser(cx, ids!(scene_browser))
-                .arena_url(cx);
-            self.root
-                .dora_factory_pane(cx, ids!(dora_factory_pane))
-                .stop_active_or_external(&url);
+            if !b.aisle().is_some_and(|w| w.running_local_trial()) {
+                let pane = self.root.dora_factory_pane(cx, ids!(dora_factory_pane));
+                let url = pane.running_arena_url().unwrap_or_else(|| {
+                    self.root
+                        .scene_task_browser(cx, ids!(scene_browser))
+                        .arena_url(cx)
+                });
+                pane.stop_active_or_external(&url);
+            }
             b.dispatch(Intent::Aisle(Action::Stop));
             self.root.redraw(cx);
             return true;
@@ -2602,6 +2957,7 @@ impl PluginPanel for Panel {
                 fallback
             };
             b.dispatch(Intent::Aisle(Action::Prepare {
+                onboard_rgb: None,
                 task,
                 planner: if reference {
                     Planner::Reference

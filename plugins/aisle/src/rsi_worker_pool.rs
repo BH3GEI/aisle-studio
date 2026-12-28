@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const WORKER_PORTS: [u16; 4] = [8766, 8767, 8768, 8769];
+pub const WORKER_PORTS: [u16; 4] = [8766, 8768, 8769, 8770];
 
 /// Recursively collects all descendant PIDs (children before parents) using `pgrep -P`,
 /// immediately sends `SIGTERM`, and follows up with `SIGKILL` after 120 ms on a background
@@ -96,6 +96,8 @@ pub struct QueuedRsiTask {
     pub extra_args: Vec<String>,
     /// Optional preferred slot (`Some(0)` for Live Sim primary `:8766`).
     pub preferred_slot: Option<usize>,
+    /// Explicit MuJoCo engine flag so L2 MuJoCo skills never auto-spawn `nano_sim_server`.
+    pub is_mujoco: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -118,8 +120,64 @@ pub struct ActiveSlotJob {
 
 enum WorkerEvent {
     Log(String),
-    SpawnedChild(Arc<Mutex<Child>>),
-    Finished { ok: bool, summary: String },
+    Finished { summary: String },
+}
+
+// A stop can arrive during the health probe or between spawn and the first UI
+// poll. The slot and launcher share ownership before either operation starts.
+#[derive(Default)]
+struct WorkerProcess {
+    cancelled: bool,
+    child: Option<Child>,
+}
+
+impl WorkerProcess {
+    fn stop(&mut self) -> bool {
+        self.cancelled = true;
+        let Some(child) = self.child.as_mut() else { return false };
+        if !matches!(child.try_wait(), Ok(None)) {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            // Workers are spawned in their own process group, so signaling -pgid
+            // terminates the whole dora/node tree before reaping without PID-reuse hazards.
+            let pgid = format!("-{}", child.id());
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pgid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let deadline = Instant::now() + Duration::from_millis(120);
+            while Instant::now() < deadline {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &pgid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        true
+    }
+
+    fn start(&mut self, cmd: &mut std::process::Command) -> std::io::Result<Option<&mut Child>> {
+        if self.cancelled {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        self.child = Some(cmd.spawn()?);
+        Ok(self.child.as_mut())
+    }
 }
 
 pub struct WorkerSlot {
@@ -129,9 +187,19 @@ pub struct WorkerSlot {
     pub active: Option<ActiveSlotJob>,
     pub last_summary: String,
     pub log_lines: Vec<String>,
-    child: Option<Arc<Mutex<Child>>>,
+    process: Option<Arc<Mutex<WorkerProcess>>>,
     arena_child: Option<Child>,
     rx: Option<mpsc::Receiver<WorkerEvent>>,
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        self.kill_job();
+        if let Some(mut arena) = self.arena_child.take() {
+            let _ = arena.kill();
+            let _ = arena.wait();
+        }
+    }
 }
 
 impl WorkerSlot {
@@ -143,7 +211,7 @@ impl WorkerSlot {
             active: None,
             last_summary: String::new(),
             log_lines: Vec::new(),
-            child: None,
+            process: None,
             arena_child: None,
             rx: None,
         }
@@ -182,14 +250,11 @@ impl WorkerSlot {
     }
 
     fn kill_job(&mut self) {
-        if let Some(ch) = self.child.take() {
-            if let Ok(mut guard) = ch.lock() {
-                kill_process_tree(guard.id());
-                let _ = guard.kill();
-                let _ = guard.wait();
+        if let Some(process) = self.process.take() {
+            if process.lock().unwrap_or_else(|e| e.into_inner()).stop() {
+                send_arena_stop(&self.arena_url);
             }
         }
-        send_arena_stop(&self.arena_url);
         self.rx = None;
         if let Some(job) = self.active.take() {
             self.last_summary = format!("Stopped {}", job.scenario_title);
@@ -376,6 +441,7 @@ impl RsiWorkerPool {
                 gate_trials: s.gate_trials,
                 extra_args,
                 preferred_slot: None,
+                is_mujoco: sc_opt.is_some_and(|c| c.is_mujoco()),
             });
             queued += 1;
         }
@@ -392,15 +458,16 @@ impl RsiWorkerPool {
         arena_url: &str,
         zh: bool,
     ) {
+        // Stop the old job on its own endpoint before replacing that endpoint.
+        self.slots[0].kill_job();
         if !arena_url.trim().is_empty() {
             self.slots[0].arena_url = arena_url.trim().to_owned();
         }
         let is_mujoco_skill = sc.is_mujoco();
-        let is_l2 = !is_mujoco_skill
-            && sc
-                .frozen
-                .as_ref()
-                .is_some_and(|f| f.architecture.contains("l2"));
+        let is_l2 = sc
+            .frozen
+            .as_ref()
+            .is_some_and(|f| f.architecture.contains("l2"));
         let student_profile: Option<&str> = std::env::var_os("HOME")
             .map(PathBuf::from)
             .and_then(|h| {
@@ -413,7 +480,7 @@ impl RsiWorkerPool {
                 }
             });
         let mut extra = Vec::new();
-        let agent_tag = if is_mujoco_skill {
+        let agent_tag = if is_mujoco_skill && !is_l2 {
             let script = sc
                 .mujoco_runner_script()
                 .unwrap_or("tools/mujoco_sim_server/bimanual_tshirt_fold_runner.py")
@@ -474,7 +541,6 @@ impl RsiWorkerPool {
         let title = dorobot_studio_core::api::skill_registry::friendly_scenario_title(
             &sc.id, &sc.title, zh,
         );
-        self.slots[0].kill_job();
         let task = QueuedRsiTask {
             experiment_id: format!("live_{}", sc.id),
             experiment_name: title.clone(),
@@ -492,6 +558,7 @@ impl RsiWorkerPool {
             gate_trials: 1,
             extra_args: extra,
             preferred_slot: Some(0),
+            is_mujoco: is_mujoco_skill,
         };
         self.spawn_on_slot(0, task, studio_root, aisle_root);
     }
@@ -527,8 +594,7 @@ impl RsiWorkerPool {
                 while let Ok(ev) = rx.try_recv() {
                     match ev {
                         WorkerEvent::Log(line) => slot.push_log(line),
-                        WorkerEvent::SpawnedChild(ch) => slot.child = Some(ch),
-                        WorkerEvent::Finished { ok: _, summary } => {
+                        WorkerEvent::Finished { summary } => {
                             finished_msg = Some(summary);
                             keep = false;
                         }
@@ -540,7 +606,7 @@ impl RsiWorkerPool {
             }
             if let Some(summary) = finished_msg {
                 slot.active = None;
-                slot.child = None;
+                slot.process = None;
                 slot.last_summary = summary.clone();
                 slot.push_log(format!("[worker W{}] {summary}", slot.idx + 1));
                 any_finished = true;
@@ -560,6 +626,14 @@ impl RsiWorkerPool {
             let Some(next) = self.queue.front() else {
                 break;
             };
+            if next.is_mujoco
+                && self
+                    .slots
+                    .iter()
+                    .any(|s| s.is_busy() && s.arena_url == dora_factory::mujoco_arena_url())
+            {
+                break;
+            }
             let target_slot = if let Some(pref) = next.preferred_slot {
                 if pref < self.slots.len() && !self.slots[pref].is_busy() {
                     Some(pref)
@@ -585,16 +659,33 @@ impl RsiWorkerPool {
         aisle_root: &Path,
     ) {
         let slot = &mut self.slots[slot_idx];
-        let arena_url = slot.arena_url.clone();
         let is_mujoco_runner = task
             .extra_args
             .first()
             .is_some_and(|s| s == "--mujoco-runner");
+        let is_mujoco = task.is_mujoco || is_mujoco_runner;
+        // Route MuJoCo jobs exclusively to the dedicated MuJoCo arena and restore
+        // Nexus slots to their dedicated WORKER_PORTS so L2 MuJoCo never hits Nexus.
+        let arena_url = if is_mujoco {
+            dora_factory::mujoco_arena_url()
+        } else if slot.arena_url == dora_factory::mujoco_arena_url() {
+            format!("http://127.0.0.1:{}", slot.port)
+        } else {
+            slot.arena_url.clone()
+        };
+        slot.arena_url = arena_url.clone();
+
+        // Reap any previously exited arena child before potentially spawning a new one.
+        if let Some(prev) = slot.arena_child.as_mut() {
+            if !matches!(prev.try_wait(), Ok(None)) {
+                slot.arena_child = None;
+            }
+        }
 
         // Ensure this slot's physics arena port is online (auto-start MuJoCo or Nexus server on demand).
-        if is_mujoco_runner {
+        if is_mujoco {
             crate::run_gpu::ensure_mujoco_server_running(&arena_url);
-        } else if dora_factory::probe_arena_health(&arena_url).is_err() {
+        } else if dora_factory::probe_nexus_arena_health(&arena_url).is_err() {
             if let Ok(mut cmd) = dora_factory::build_start_arena_command(studio_root, &arena_url) {
                 cmd.stdout(Stdio::null()).stderr(Stdio::null());
                 if let Ok(arena_proc) = cmd.spawn() {
@@ -602,9 +693,7 @@ impl RsiWorkerPool {
                         "[worker W{}] Auto-started nano_sim_server at {arena_url}",
                         slot_idx + 1
                     ));
-                    if slot_idx > 0 {
-                        slot.arena_child = Some(arena_proc);
-                    }
+                    slot.arena_child = Some(arena_proc);
                 }
             }
         }
@@ -638,13 +727,33 @@ impl RsiWorkerPool {
         let studio_root_owned = studio_root.to_path_buf();
         let aisle_root_owned = aisle_root.to_path_buf();
         let extra = task.extra_args;
+        let process = Arc::new(Mutex::new(WorkerProcess::default()));
+        slot.process = Some(Arc::clone(&process));
         std::thread::spawn(move || {
-            // Wait up to 6s if the physics arena was just auto-started on this slot's port.
-            for _ in 0..24 {
-                if dora_factory::probe_arena_health(&arena_url).is_ok() {
+            // Wait up to 8s for the matching physics engine (MuJoCo vs Nexus) on this slot's port.
+            let mut engine_ready = false;
+            for _ in 0..32 {
+                if process.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
+                    return;
+                }
+                let ok = if is_mujoco {
+                    dora_factory::probe_mujoco_arena_health(&arena_url).is_ok()
+                } else {
+                    dora_factory::probe_nexus_arena_health(&arena_url).is_ok()
+                };
+                if ok {
+                    engine_ready = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(250));
+            }
+            if !engine_ready {
+                let expected = if is_mujoco { "MuJoCo" } else { "Nexus 3D" };
+                let _ = tx.send(WorkerEvent::Finished {
+                    summary: format!("{expected} simulator unavailable at {arena_url}"),
+                });
+                SignalToUI::set_ui_signal();
+                return;
             }
             let mut cmd = if is_mujoco_runner {
                 let home = std::env::var("HOME").unwrap_or_default();
@@ -699,13 +808,15 @@ impl RsiWorkerPool {
                 let arg_refs: Vec<&str> = extra.iter().map(String::as_str).collect();
                 dora_factory::build_orchestrate_command(&studio_root_owned, &arena_url, &arg_refs)
             };
-            match cmd.spawn() {
-                Ok(mut child) => {
-                    let stdout = child.stdout.take();
-                    let stderr = child.stderr.take();
-                    let child_arc = Arc::new(Mutex::new(child));
-                    let _ = tx.send(WorkerEvent::SpawnedChild(Arc::clone(&child_arc)));
-
+            let streams = {
+                let mut guard = process.lock().unwrap_or_else(|e| e.into_inner());
+                guard.start(&mut cmd).map(|child| {
+                    child.map(|c| (c.stdout.take(), c.stderr.take()))
+                })
+            };
+            match streams {
+                Ok(None) => return,
+                Ok(Some((stdout, stderr))) => {
                     let tx_out = tx.clone();
                     let t_out = std::thread::spawn(move || {
                         if let Some(out) = stdout {
@@ -725,8 +836,10 @@ impl RsiWorkerPool {
                         }
                     });
                     let status = loop {
-                        if let Ok(mut g) = child_arc.lock() {
-                            match g.try_wait() {
+                        {
+                            let mut guard = process.lock().unwrap_or_else(|e| e.into_inner());
+                            let Some(child) = guard.child.as_mut() else { return };
+                            match child.try_wait() {
                                 Ok(Some(st)) => break Ok(st),
                                 Ok(None) => {}
                                 Err(e) => break Err(e),
@@ -736,25 +849,35 @@ impl RsiWorkerPool {
                     };
                     let _ = t_out.join();
                     let _ = t_err.join();
-                    let (ok, summary) = match status {
-                        Ok(st) if st.success() => (true, "Completed · Gate passed".into()),
-                        Ok(st) => (
-                            false,
-                            format!("Finished with exit code {}", st.code().unwrap_or(1)),
-                        ),
-                        Err(e) => (false, format!("Wait error: {e}")),
+                    let summary = match status {
+                        Ok(st) if st.success() => "Completed · Gate passed".into(),
+                        Ok(st) => format!("Finished with exit code {}", st.code().unwrap_or(1)),
+                        Err(e) => format!("Wait error: {e}"),
                     };
-                    let _ = tx.send(WorkerEvent::Finished { ok, summary });
+                    let _ = tx.send(WorkerEvent::Finished { summary });
                     SignalToUI::set_ui_signal();
                 }
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::Finished {
-                        ok: false,
                         summary: format!("Spawn failed: {e}"),
                     });
                     SignalToUI::set_ui_signal();
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[test]
+    fn stop_before_spawn_prevents_late_launch() {
+        let mut process = WorkerProcess::default();
+        assert!(!process.stop());
+        let mut cmd = std::process::Command::new("must-not-be-started");
+        assert!(process.start(&mut cmd).unwrap().is_none());
+        assert!(process.child.is_none());
     }
 }

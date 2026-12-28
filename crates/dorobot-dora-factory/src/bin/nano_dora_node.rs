@@ -20,6 +20,11 @@ use dora_node_api::arrow_v59::array::{Array, AsArray, Float32Array, StringArray,
 use dora_node_api::arrow_v59::datatypes::UInt8Type;
 use dora_node_api::dora_core::config::DataId;
 use dora_node_api::{DoraArray, DoraNode, Event, EventStream, MetadataParameters, Parameter};
+use dorobot_dora_factory::bimanual_fold::{
+    exec_bimanual_fold_garment, exec_clean_zone_pat_garment, perceive_garment_from_rgb_png,
+    CalibratedCameraFk, L2BimanualClient, L2BimanualFoldRule, RgbGarmentObservation,
+    MAT_TOP_Z_DEFAULT,
+};
 use dorobot_dora_factory::http::{http_bytes, http_json};
 use dorobot_dora_factory::l2_graph::{
     audit_l2_plan, L2ManipPrimitive, L2Obstacle, L2Plan, L2ReceptacleSpec, L2SkillStep,
@@ -27,8 +32,8 @@ use dorobot_dora_factory::l2_graph::{
 use dorobot_dora_factory::l2_skills::{
     dist2, exec_face_heading, exec_safe_nav_corridor, exec_visual_align_and_push,
     exec_visual_dock_and_place_with_policy, exec_visual_dock_and_toss_with_policy,
-    exec_visual_servo_grasp_with_policy, safe_retreat_from_receptacle, scan_for_color, sense_pose,
-    L2ServiceClient,
+    exec_visual_open_drawer, exec_visual_servo_grasp_with_policy, safe_retreat_from_receptacle,
+    scan_for_color, sense_pose, L2ServiceClient,
 };
 use dorobot_dora_factory::pose_tree::NanoPoseTree;
 use dorobot_dora_factory::real_nano::{
@@ -154,6 +159,8 @@ fn is_nav_op(op: &str) -> bool {
             | "nav_plan"
             | "drive_to_xy"
             | "follow_waypoints"
+            | "act_base"
+            | "hud"
             | "stop"
     )
 }
@@ -257,12 +264,14 @@ fn run_arena_role(arena_url: &str) -> Result<(), String> {
                 let res = match op {
                     "sense" => http_json(arena_url, "GET", "/sense", None),
                     "act_wheel" => http_json(arena_url, "POST", "/act/wheel", Some(args)),
+                    "act_base" => http_json(arena_url, "POST", "/act/base", Some(args)),
                     "act_joint" => http_json(arena_url, "POST", "/act/joint", Some(args)),
                     "act_stop" => http_json(arena_url, "POST", "/act/stop", Some(&json!({}))),
                     "act_step" => http_json(arena_url, "POST", "/act/step", Some(args)),
                     "fk" => http_json(arena_url, "POST", "/kinematics/fk", Some(args)),
                     "ik" => http_json(arena_url, "POST", "/kinematics/ik", Some(args)),
                     "nav_plan" => http_json(arena_url, "POST", "/nav/plan", Some(args)),
+                    "hud" => http_json(arena_url, "POST", "/hud", Some(args)),
                     other => Err(std::io::Error::other(format!("Unknown arena op: {other}"))),
                 };
                 let result_val = match res {
@@ -594,6 +603,42 @@ fn run_perception_role(arena_url: &str) -> Result<(), String> {
                 }
                 (Err(e), _) | (_, Err(e)) => json!({ "ok": false, "error": e.to_string() }),
             },
+            "perceive_garment_rgb" => {
+                let color_hex = args["color_hex"].as_str().unwrap_or("#38BDF8");
+                let mat_top_z = args["mat_top_z_m"].as_f64().unwrap_or(MAT_TOP_Z_DEFAULT);
+                let hint_y = args["hint_y"].as_f64();
+                match (
+                    http_json(arena_url, "GET", "/sense", None),
+                    http_bytes(arena_url, "/camera/head.png?w=640&h=400"),
+                ) {
+                    (Ok(sense), Ok(png_bytes)) => {
+                        let _ = call_pose_tree(
+                            &mut node,
+                            &mut events,
+                            &mut pending,
+                            &mut closed,
+                            "update_sense",
+                            sense.clone(),
+                        );
+                        let cam_val = &sense["cameras"]["head"];
+                        match serde_json::from_value::<CalibratedCameraFk>(cam_val.clone()) {
+                            Ok(cam_fk) => {
+                                match perceive_garment_from_rgb_png(
+                                    &png_bytes, &cam_fk, color_hex, mat_top_z, hint_y,
+                                ) {
+                                    Ok(obs) => json!({ "ok": true, "observation": obs }),
+                                    Err(e) => json!({ "ok": false, "error": e }),
+                                }
+                            }
+                            Err(e) => json!({
+                                "ok": false,
+                                "error": format!("Calibrated head camera FK missing in /sense: {e}")
+                            }),
+                        }
+                    }
+                    (Err(e), _) | (_, Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                }
+            }
             "snapshot" => {
                 let cam = args["camera"].as_str().unwrap_or("head");
                 let out = args["out_path"].as_str().unwrap_or("");
@@ -1929,6 +1974,29 @@ impl MotionExecutor {
                 3.0,
             ),
             "nav_plan" => self.arena_call("nav_plan", args.clone()),
+            "act_base" => {
+                let x_m = args["x_m"].as_f64().unwrap_or(0.015);
+                let y_m = args["y_m"].as_f64().unwrap_or(0.0);
+                let yaw_deg = args["yaw_deg"].as_f64().unwrap_or(0.0);
+                let base_steps = args["steps"].as_u64().unwrap_or(44) as usize;
+                let (_, cur_y, _) = self.get_odom();
+                let dy = (y_m - cur_y).abs();
+                let steps = base_steps.max((dy * 72.0) as usize + 20);
+                let settle = if dy > 0.35 { 12usize } else { 6usize };
+                self.arena_call(
+                    "act_base",
+                    json!({
+                        "x_m": x_m,
+                        "y_m": y_m,
+                        "yaw_deg": yaw_deg,
+                        "steps": steps,
+                        "settle_steps": settle,
+                    }),
+                )
+            }
+            "hud" => self.arena_call("hud", args.clone()),
+            "sense" => self.arena_call("sense", json!({})),
+            "ik_dual" => self.arena_call("ik", args.clone()),
             "drive_to_xy" => {
                 let xy = &args["target_xy"];
                 self.drive_to_xy(
@@ -1958,7 +2026,7 @@ impl MotionExecutor {
             }
             "move_arm_ik" => {
                 let xyz = &args["target_xyz"];
-                self.move_arm_ik(
+                self.move_arm_ik_yaw(
                     [
                         xyz[0].as_f64().unwrap_or(0.31),
                         xyz[1].as_f64().unwrap_or(0.17),
@@ -1969,6 +2037,7 @@ impl MotionExecutor {
                     args["steps"].as_u64().unwrap_or(60) as usize,
                     args["settle_steps"].as_u64().unwrap_or(12) as usize,
                     args["gripper"].as_f64(),
+                    args["jaw_close_yaw_base"].as_f64(),
                 )
             }
             "arm_relative" => {
@@ -2449,7 +2518,14 @@ fn run_real_nano_adapter_role(arena_url: &str) -> Result<(), String> {
                 .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
             "nav_plan" if sim_shadow => http_json(arena_url, "POST", "/nav/plan", Some(args))
                 .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
-            other => json!({ "ok": true, "mode": "real-nano", "op": other, "robot_gate": gate.status_json() }),
+            "hud" => json!({ "ok": true, "mode": "real-nano", "op": "hud" }),
+            other => json!({
+                "ok": false,
+                "error": format!("Unsupported op '{other}' on real-nano-adapter"),
+                "mode": "real-nano",
+                "op": other,
+                "robot_gate": gate.status_json(),
+            }),
         };
 
         send_json(
@@ -2580,6 +2656,133 @@ impl L2ServiceClient for DoraL2Client {
     }
 }
 
+impl L2BimanualClient for DoraL2Client {
+    fn sense(&mut self) -> Result<Value, String> {
+        let res = self.call_manip("sense", json!({}))?;
+        if res.get("ok").and_then(Value::as_bool) == Some(false) {
+            return Err(res["error"]
+                .as_str()
+                .unwrap_or("sense failed")
+                .to_owned());
+        }
+        Ok(res)
+    }
+
+    fn perceive_garment_rgb(
+        &mut self,
+        color_hex: &str,
+        mat_top_z: f64,
+        hint_y: Option<f64>,
+    ) -> Result<RgbGarmentObservation, String> {
+        let mut payload = json!({
+            "color_hex": color_hex,
+            "mat_top_z_m": mat_top_z,
+        });
+        if let Some(hy) = hint_y {
+            payload["hint_y"] = json!(hy);
+        }
+        let res = self.call_perception("perceive_garment_rgb", payload)?;
+        if !res["ok"].as_bool().unwrap_or(false) {
+            return Err(res["error"]
+                .as_str()
+                .unwrap_or("perceive_garment_rgb failed")
+                .to_owned());
+        }
+        serde_json::from_value(res["observation"].clone())
+            .map_err(|e| format!("Decode RgbGarmentObservation failed: {e}"))
+    }
+
+    fn act_base(&mut self, x_m: f64, y_m: f64, yaw_deg: f64, steps: usize) -> Result<Value, String> {
+        let res = self.call_nav(
+            "act_base",
+            json!({
+                "x_m": x_m,
+                "y_m": y_m,
+                "yaw_deg": yaw_deg,
+                "steps": steps,
+            }),
+        )?;
+        if res.get("ok").and_then(Value::as_bool) == Some(false) {
+            return Err(res["error"]
+                .as_str()
+                .unwrap_or("act_base failed")
+                .to_owned());
+        }
+        Ok(res)
+    }
+
+    fn act_joint(&mut self, values: Value, steps: usize, settle_steps: usize) -> Result<Value, String> {
+        let res = self.call_manip(
+            "set_joints",
+            json!({
+                "values": values,
+                "steps": steps,
+                "settle_steps": settle_steps,
+            }),
+        )?;
+        if res.get("ok").and_then(Value::as_bool) == Some(false) {
+            return Err(res["error"]
+                .as_str()
+                .unwrap_or("act_joint failed")
+                .to_owned());
+        }
+        Ok(res)
+    }
+
+    fn ik_dual(
+        &mut self,
+        left_xyz: Option<[f64; 3]>,
+        right_xyz: Option<[f64; 3]>,
+        mode: &str,
+        left_roll: Option<f64>,
+        right_roll: Option<f64>,
+    ) -> Result<BTreeMap<String, f64>, String> {
+        let requested_any = left_xyz.is_some() || right_xyz.is_some();
+        let mut payload = Map::new();
+        if let Some(l) = left_xyz {
+            let mut sub = Map::new();
+            sub.insert("target_xyz".to_owned(), json!(l));
+            sub.insert("mode".to_owned(), json!(mode));
+            if let Some(r) = left_roll {
+                sub.insert("roll_rad".to_owned(), json!(r));
+            }
+            payload.insert("left".to_owned(), Value::Object(sub));
+        }
+        if let Some(r_xyz) = right_xyz {
+            let mut sub = Map::new();
+            sub.insert("target_xyz".to_owned(), json!(r_xyz));
+            sub.insert("mode".to_owned(), json!(mode));
+            if let Some(r) = right_roll {
+                sub.insert("roll_rad".to_owned(), json!(r));
+            }
+            payload.insert("right".to_owned(), Value::Object(sub));
+        }
+        let res = self.call_manip("ik_dual", Value::Object(payload))?;
+        if res.get("ok").and_then(Value::as_bool) == Some(false) {
+            return Err(res["error"]
+                .as_str()
+                .unwrap_or("ik_dual failed")
+                .to_owned());
+        }
+        let mut out = BTreeMap::new();
+        if let Some(obj) = res["values"].as_object() {
+            for (k, v) in obj {
+                if let Some(f) = v.as_f64() {
+                    out.insert(k.clone(), f);
+                }
+            }
+        }
+        if requested_any && out.is_empty() {
+            return Err("ik_dual returned empty joint values".to_owned());
+        }
+        Ok(out)
+    }
+
+    fn set_hud(&mut self, note: &str) {
+        let _ = self.call_nav("hud", json!({ "hud_note": note }));
+    }
+}
+
 fn parse_obstacles(val: &Value) -> Vec<L2Obstacle> {
     serde_json::from_value(val.clone()).unwrap_or_default()
 }
@@ -2589,6 +2792,7 @@ fn run_l2_skill_node_role(skill_role: &str) -> Result<(), String> {
         DoraNode::init_from_env().map_err(|e| format!("DoraNode::init_from_env: {e}"))?;
     let has_pose_tree = skill_role != "skill-safe-nav";
     let mut client = DoraL2Client::new(node, events, has_pose_tree);
+    let mut delivered_fold_rules: Vec<L2BimanualFoldRule> = Vec::new();
 
     while let Some(req) = client.next_skill_request() {
         let req_id = req["req_id"].as_str().unwrap_or("").to_owned();
@@ -2684,27 +2888,87 @@ fn run_l2_skill_node_role(skill_role: &str) -> Result<(), String> {
             }
             "skill-align-push" => {
                 let obs = parse_obstacles(&args["obstacles"]);
-                let color = args["color"].as_str().unwrap_or("yellow");
-                let hint = [
-                    args["crate_hint_xy"][0].as_f64().unwrap_or(0.3),
-                    args["crate_hint_xy"][1].as_f64().unwrap_or(0.0),
-                ];
-                let yaw = args["push_yaw_deg"].as_f64().unwrap_or(0.0);
-                let ch = args["crate_height_m"].as_f64().unwrap_or(0.10);
-                let dist = args["push_dist_m"].as_f64().unwrap_or(0.45);
-                let min_along = args["target_min_along_m"].as_f64().unwrap_or(0.75);
-                match exec_visual_align_and_push(
-                    &mut client,
-                    &obs,
-                    color,
-                    hint,
-                    yaw,
-                    ch,
-                    dist,
-                    min_along,
-                ) {
-                    Ok(()) => json!({ "ok": true }),
-                    Err(e) => json!({ "ok": false, "error": e }),
+                if op == "visual_open_drawer" {
+                    let handle_color = args["handle_color"].as_str().unwrap_or("cyan");
+                    let hint = [
+                        args["handle_hint_xy"][0].as_f64().unwrap_or(1.13),
+                        args["handle_hint_xy"][1].as_f64().unwrap_or(0.05),
+                    ];
+                    let handle_z = args["handle_z_m"].as_f64().unwrap_or(0.257);
+                    let approach_yaw = args["approach_yaw_deg"].as_f64().unwrap_or(0.0);
+                    let pull_dist = args["pull_distance_m"].as_f64().unwrap_or(0.24);
+                    match exec_visual_open_drawer(
+                        &mut client,
+                        &obs,
+                        handle_color,
+                        hint,
+                        handle_z,
+                        approach_yaw,
+                        pull_dist,
+                    ) {
+                        Ok((handle_world_xy, pulled_m)) => json!({
+                            "ok": true,
+                            "handle_world_xy": handle_world_xy,
+                            "pulled_m": pulled_m,
+                        }),
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    }
+                } else {
+                    let color = args["color"].as_str().unwrap_or("yellow");
+                    let hint = [
+                        args["crate_hint_xy"][0].as_f64().unwrap_or(0.3),
+                        args["crate_hint_xy"][1].as_f64().unwrap_or(0.0),
+                    ];
+                    let yaw = args["push_yaw_deg"].as_f64().unwrap_or(0.0);
+                    let ch = args["crate_height_m"].as_f64().unwrap_or(0.10);
+                    let dist = args["push_dist_m"].as_f64().unwrap_or(0.45);
+                    let min_along = args["target_min_along_m"].as_f64().unwrap_or(0.75);
+                    match exec_visual_align_and_push(
+                        &mut client,
+                        &obs,
+                        color,
+                        hint,
+                        yaw,
+                        ch,
+                        dist,
+                        min_along,
+                    ) {
+                        Ok(()) => json!({ "ok": true }),
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    }
+                }
+            }
+            "skill-bimanual-fold" => {
+                let idx = args["index"].as_u64().unwrap_or(0) as usize;
+                let total = args["total"].as_u64().unwrap_or(1) as usize;
+                match serde_json::from_value::<L2BimanualFoldRule>(args["rule"].clone()) {
+                    Ok(rule) => match exec_bimanual_fold_garment(&mut client, &rule, idx, total) {
+                        Ok(obs) => {
+                            if total > 1 {
+                                if idx == 0 {
+                                    delivered_fold_rules.clear();
+                                }
+                                if idx + 1 < total {
+                                    delivered_fold_rules.push(rule);
+                                } else {
+                                    // Final Clean-Zone RGB inspection & smoothing pat on earlier
+                                    // garments (Coral -> Sky) to eliminate slow elastic spring-back.
+                                    for prev in delivered_fold_rules.iter().rev() {
+                                        if let Err(e) = exec_clean_zone_pat_garment(&mut client, prev) {
+                                            eprintln!(
+                                                "[l2:bimanual] clean_zone_pat '{}' warning: {e}",
+                                                prev.garment_name
+                                            );
+                                        }
+                                    }
+                                    delivered_fold_rules.clear();
+                                }
+                            }
+                            json!({ "ok": true, "final_observation": obs })
+                        }
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    },
+                    Err(e) => json!({ "ok": false, "error": format!("Invalid bimanual fold rule: {e}") }),
                 }
             }
             other => json!({ "ok": false, "error": format!("Unknown L2 skill role: {other}") }),
@@ -2742,17 +3006,24 @@ fn run_l2_orchestrator_role() -> Result<(), String> {
     // Verify `pose_tree_node` (`dorobot-org/dora-pose-tree`) is alive in the graph.
     let tf_info = client.call_pose_tree("frames", json!({}))?;
     println!(
-        "[l2:orchestrator] plan={} rules={} steps={} perception={} target={} pose_tree={}",
+        "[l2:orchestrator] plan={} rules={} steps={} bimanual_fold_rules={} perception={} target={} pose_tree={}",
         plan.scenario_id,
         plan.rules.len(),
         plan.steps.len(),
+        plan.bimanual_fold_rules.len(),
         plan.perception_mode.as_str(),
         plan.execution_target.as_str(),
         tf_info["backend"].as_str().unwrap_or("dora-pose-tree"),
     );
 
+    let is_bimanual_only = !plan.bimanual_fold_rules.is_empty()
+        && plan.open_drawer_rules.is_empty()
+        && plan.rules.is_empty()
+        && plan.steps.is_empty();
     let _ = sense_pose(&mut client)?;
-    let _ = client.call_manip("nav_posture", json!({ "steps": 55 }))?;
+    if !is_bimanual_only {
+        let _ = client.call_manip("nav_posture", json!({ "steps": 55 }))?;
+    }
 
     // Optional targeted single-rule preflight (`L2_ONLY_RULE_INDEX=<0-based>`) used by
     // `--substep-fast-verify` so multi-object RSI iterations fast-check a failing rule in ~45s
@@ -2763,8 +3034,132 @@ fn run_l2_orchestrator_role() -> Result<(), String> {
     if let Some(idx) = only_rule_idx {
         println!(
             "[l2:orchestrator] sub-step preflight active: testing only rule_idx={idx} of {}",
-            plan.rules.len()
+            plan.rules.len().max(plan.bimanual_fold_rules.len())
         );
+    }
+
+    // 0. Execute parameterized bimanual garment-folding rules (`plan.bimanual_fold_rules`)
+    //    strictly using onboard RGB perception (`skill_bimanual_fold` -> `perception_node`).
+    for (g_idx, b_rule) in plan.bimanual_fold_rules.iter().enumerate() {
+        if let Some(target_idx) = only_rule_idx {
+            if g_idx != target_idx {
+                continue;
+            }
+        }
+        println!(
+            "[l2:phase] rule={}/{} garment={} stage=bimanual_fold_start slot_y={:.2}",
+            g_idx + 1,
+            plan.bimanual_fold_rules.len(),
+            b_rule.garment_name,
+            b_rule.clean_slot_y_m
+        );
+        let fold_res = client.call_port(
+            "bimanual_fold_req",
+            "bimanual_fold_res",
+            "bimanual_fold_garment",
+            json!({
+                "index": g_idx,
+                "total": plan.bimanual_fold_rules.len(),
+                "rule": b_rule,
+            }),
+        )?;
+        if !fold_res["ok"].as_bool().unwrap_or(false) {
+            println!(
+                "[l2:failed_rule] idx={g_idx} garment={} stage=bimanual_fold",
+                b_rule.garment_name
+            );
+            return Err(format!(
+                "L2 skill_bimanual_fold({}) failed: {}",
+                b_rule.garment_name,
+                fold_res["error"].as_str().unwrap_or("unknown")
+            ));
+        }
+        println!(
+            "[l2:phase] rule={}/{} garment={} stage=delivered",
+            g_idx + 1,
+            plan.bimanual_fold_rules.len(),
+            b_rule.garment_name
+        );
+    }
+
+    // 0B. Execute closed-drawer opening rules (`plan.open_drawer_rules`) before sorting rules,
+    //     then dynamically sync the opened drawer's live receptacle pose & obstacle footprint!
+    let mut active_obstacles = plan.obstacles.clone();
+    let mut opened_drawers: std::collections::BTreeMap<String, ([f64; 2], f64, f64)> =
+        std::collections::BTreeMap::new();
+    for (d_idx, dr) in plan.open_drawer_rules.iter().enumerate() {
+        let obs_val = serde_json::to_value(&active_obstacles).unwrap_or_else(|_| json!([]));
+        println!(
+            "[l2:phase] drawer={}/{} name={} stage=visual_open_drawer pull={:.2}m",
+            d_idx + 1,
+            plan.open_drawer_rules.len(),
+            dr.drawer_name,
+            dr.pull_distance_m
+        );
+        let open_res = client.call_port(
+            "push_req",
+            "push_res",
+            "visual_open_drawer",
+            json!({
+                "obstacles": obs_val,
+                "handle_color": dr.handle_color,
+                "handle_hint_xy": dr.handle_hint_xy,
+                "handle_z_m": dr.handle_z_m,
+                "approach_yaw_deg": dr.approach_yaw_deg,
+                "pull_distance_m": dr.pull_distance_m,
+            }),
+        )?;
+        if !open_res["ok"].as_bool().unwrap_or(false) {
+            return Err(format!(
+                "L2 visual_open_drawer({}) failed: {}",
+                dr.drawer_name,
+                open_res["error"].as_str().unwrap_or("unknown")
+            ));
+        }
+        let pulled_m = open_res["pulled_m"].as_f64().unwrap_or(dr.pull_distance_m);
+        let (sy, cy) = dr.approach_yaw_deg.to_radians().sin_cos();
+        let fwd = [cy, sy];
+        let handle_xy = [
+            open_res["handle_world_xy"][0]
+                .as_f64()
+                .unwrap_or(dr.handle_hint_xy[0] - fwd[0] * pulled_m),
+            open_res["handle_world_xy"][1]
+                .as_f64()
+                .unwrap_or(dr.handle_hint_xy[1] - fwd[1] * pulled_m),
+        ];
+        // Tray front outer wall sits +0.080 m behind the handle bar along `+fwd`.
+        let tray_front = [handle_xy[0] + fwd[0] * 0.080, handle_xy[1] + fwd[1] * 0.080];
+        let half_depth = (dr.tray_depth_m * 0.5).clamp(0.14, 0.30);
+        let tray_center = [
+            tray_front[0] + fwd[0] * half_depth,
+            tray_front[1] + fwd[1] * half_depth,
+        ];
+        println!(
+            "[l2:phase] drawer={}/{} name={} stage=opened pulled={:.3}m handle=[{:.3},{:.3}] tray_center=[{:.3},{:.3}]",
+            d_idx + 1,
+            plan.open_drawer_rules.len(),
+            dr.drawer_name,
+            pulled_m,
+            handle_xy[0],
+            handle_xy[1],
+            tray_center[0],
+            tray_center[1]
+        );
+        opened_drawers.insert(
+            dr.drawer_name.to_ascii_lowercase(),
+            (tray_center, half_depth, dr.approach_yaw_deg),
+        );
+        // Add the pulled-open tray + protruding handle to `active_obstacles` so A* stays clear!
+        let obs_center = [
+            handle_xy[0] + fwd[0] * (half_depth + 0.03),
+            handle_xy[1] + fwd[1] * (half_depth + 0.03),
+        ];
+        active_obstacles.push(L2Obstacle {
+            name: format!("{} (open)", dr.drawer_name),
+            center: obs_center,
+            half: [half_depth + 0.05, 0.27],
+            yaw_deg: dr.approach_yaw_deg,
+        });
     }
 
     // 1. Execute personalized TidyBot sort rules across independent L2 skill nodes.
@@ -2774,7 +3169,7 @@ fn run_l2_orchestrator_role() -> Result<(), String> {
                 continue;
             }
         }
-        let mut step_obs = plan.obstacles.clone();
+        let mut step_obs = active_obstacles.clone();
         for rem in &plan.rules[(rule_idx + 1)..] {
             if dist2(rem.search_hint_xy, rule.search_hint_xy) >= 0.62 {
                 step_obs.push(L2Obstacle {
@@ -2789,10 +3184,21 @@ fn run_l2_orchestrator_role() -> Result<(), String> {
 
         match rule.primitive {
             L2ManipPrimitive::Place | L2ManipPrimitive::Toss => {
-                let rec = rule
+                let mut rec = rule
                     .receptacle
-                    .as_ref()
+                    .clone()
                     .ok_or_else(|| format!("Rule '{}' missing receptacle", rule.color))?;
+                // If this receptacle is a drawer we just physically opened via onboard RGB,
+                // sync its live opened center/front depth and ensure safe handle standoff!
+                if let Some(&(tray_center, half_depth, app_yaw)) =
+                    opened_drawers.get(&rec.name.to_ascii_lowercase())
+                {
+                    rec.center_xy = tray_center;
+                    rec.front_half_depth_m = half_depth;
+                    rec.approach_yaw_deg = app_yaw;
+                    rec.dock_standoff_m = rec.dock_standoff_m.max(0.385);
+                }
+                let rec = &rec;
                 let rec_val = serde_json::to_value(rec).map_err(|e| e.to_string())?;
                 let mut delivered = false;
                 for delivery_try in 0..2 {
@@ -2942,7 +3348,7 @@ fn run_l2_orchestrator_role() -> Result<(), String> {
     }
 
     // 2. Execute any explicit free-form L2 skill invocations (`plan.steps`).
-    let obs_all = serde_json::to_value(&plan.obstacles).unwrap_or_else(|_| json!([]));
+    let obs_all = serde_json::to_value(&active_obstacles).unwrap_or_else(|_| json!([]));
     for step in &plan.steps {
         let res = match step {
             L2SkillStep::SafeNav { goal_xy, clearance_m, speed_m_s } => client.call_port(
@@ -3027,6 +3433,26 @@ fn run_l2_orchestrator_role() -> Result<(), String> {
                     "target_min_along_m": target_min_along_m,
                 }),
             )?,
+            L2SkillStep::OpenDrawer {
+                drawer_name: _,
+                handle_color,
+                handle_hint_xy,
+                handle_z_m,
+                approach_yaw_deg,
+                pull_distance_m,
+            } => client.call_port(
+                "push_req",
+                "push_res",
+                "visual_open_drawer",
+                json!({
+                    "obstacles": obs_all,
+                    "handle_color": handle_color,
+                    "handle_hint_xy": handle_hint_xy,
+                    "handle_z_m": handle_z_m,
+                    "approach_yaw_deg": approach_yaw_deg,
+                    "pull_distance_m": pull_distance_m,
+                }),
+            )?,
         };
         if !res["ok"].as_bool().unwrap_or(false) {
             return Err(format!(
@@ -3036,7 +3462,14 @@ fn run_l2_orchestrator_role() -> Result<(), String> {
         }
     }
 
-    let _ = client.call_manip("nav_posture", json!({ "steps": 55 }))?;
+    if !is_bimanual_only {
+        let _ = client.call_manip("nav_posture", json!({ "steps": 55 }))?;
+    } else {
+        let _ = client.call_nav(
+            "act_base",
+            json!({ "x_m": 0.015, "y_m": -0.68, "yaw_deg": 0.0, "steps": 28 }),
+        );
+    }
     let _ = client.call_nav("stop", json!({}))?;
     let _ = sense_pose(&mut client)?;
     let dpt1 = client.call_pose_tree("dpt1_snapshot", json!({}))?;
@@ -3059,7 +3492,7 @@ fn run_skill_bridge_role() -> Result<(), String> {
     let bridge_addr = listener.local_addr().map_err(|e| e.to_string())?.to_string();
 
     let runtime = std::env::var("SKILL_RUNTIME").unwrap_or_else(|_| "binary".to_owned());
-    let mut child = if runtime == "relax" {
+    let child = if runtime == "relax" {
         let relax_bin = std::env::var("RELAX_BIN")
             .map_err(|_| "SKILL_RUNTIME=relax requires RELAX_BIN".to_owned())?;
         let pkg_dir = std::env::var("SKILL_PKG_DIR")
@@ -3102,6 +3535,19 @@ fn run_skill_bridge_role() -> Result<(), String> {
             .map_err(|e| format!("Failed to launch frozen Rust skill ({skill_bin}): {e}"))?
     };
 
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                if matches!(c.try_wait(), Ok(None)) {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+    }
+    let mut child_guard = ChildGuard(Some(child));
+
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let stream = loop {
         match listener.accept() {
@@ -3110,7 +3556,14 @@ fn run_skill_bridge_role() -> Result<(), String> {
                 break s;
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                if let Some(status) = child_guard
+                    .0
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .map_err(|e| e.to_string())?
+                {
+                    child_guard.0 = None;
                     return Err(format!("Skill process exited before connecting ({status})"));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -3204,6 +3657,7 @@ fn run_skill_bridge_role() -> Result<(), String> {
         writer.flush().map_err(|e| e.to_string())?;
     }
 
+    let mut child = child_guard.0.take().unwrap();
     let status = child.wait().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err(format!("Skill exited with {status}"));
@@ -3259,11 +3713,12 @@ fn main() {
         | "skill-visual-grasp"
         | "skill-dock-place"
         | "skill-dock-toss"
-        | "skill-align-push" => run_l2_skill_node_role(role.as_str()),
+        | "skill-align-push"
+        | "skill-bimanual-fold" => run_l2_skill_node_role(role.as_str()),
         "skill-orchestrator" => run_l2_orchestrator_role(),
         "skill-bridge" => run_skill_bridge_role(),
         other => Err(format!(
-            "Usage: nano_dora_node --role <arena|pose-tree|perception|nav|manip|motion|feetech-base|real-nano-adapter|skill-safe-nav|skill-visual-grasp|skill-dock-place|skill-dock-toss|skill-align-push|skill-orchestrator|skill-bridge> (got '{other}')"
+            "Usage: nano_dora_node --role <arena|pose-tree|perception|nav|manip|motion|feetech-base|real-nano-adapter|skill-safe-nav|skill-visual-grasp|skill-dock-place|skill-dock-toss|skill-align-push|skill-bimanual-fold|skill-orchestrator|skill-bridge> (got '{other}')"
         )),
     };
     if let Err(e) = res {

@@ -7,6 +7,8 @@ use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EditSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_id: Option<String>,
     pub provider: String,
     pub model: Option<String>,
     pub instruction: String,
@@ -192,6 +194,7 @@ impl Proposal {
         Ok((
             scene,
             EditSource {
+                tx_id: None,
                 instruction: self.instruction.clone(),
                 provider: self.provider.clone(),
                 model: Some(self.model.clone()),
@@ -209,6 +212,7 @@ impl Proposal {
 impl EditSource {
     pub fn local(instruction: String, before: &Scene, after: &Scene) -> Self {
         Self {
+            tx_id: None,
             provider: "local".into(),
             model: None,
             instruction,

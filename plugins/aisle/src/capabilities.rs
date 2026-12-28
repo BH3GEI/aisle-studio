@@ -1,6 +1,4 @@
 use dorobot_studio_core::api::aisle::Robot;
-use serde_json::Value;
-use std::path::Path;
 
 /// Typed capability descriptor for a supported robot platform so generic UI
 /// pages avoid ad-hoc robot identity branches.
@@ -52,25 +50,7 @@ pub(crate) fn surveyed_camera_line(label: &str, camera: &serde_json::Value) -> O
     Some(line)
 }
 
-/// Shared worker registry loader backed by `DOROBOT_AISLE_WORKERS`, used by
-/// both Run -> Simulation's remote worker drawer and Run -> Experiments.
-pub(crate) fn registered_worker_aliases() -> Result<Vec<String>, String> {
-    let mut aliases = vec!["local".to_string()];
-    if let Some(path) = std::env::var_os("DOROBOT_AISLE_WORKERS") {
-        let bytes = std::fs::read(Path::new(&path))
-            .map_err(|e| format!("Cannot open worker registry: {e}"))?;
-        let data: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("Cannot parse worker registry: {e}"))?;
-        aliases.extend(
-            data.as_object()
-                .ok_or("Invalid worker registry")?
-                .keys()
-                .filter(|n| *n != "local")
-                .cloned(),
-        );
-    }
-    Ok(aliases)
-}
+pub(crate) use dorobot_studio_core::api::aisle::registered_worker_aliases;
 
 #[cfg(test)]
 mod tests {

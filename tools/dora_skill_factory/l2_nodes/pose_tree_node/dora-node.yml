@@ -20,6 +20,8 @@ inputs:
     type: arrow/json
   - name: req_push
     type: arrow/json
+  - name: req_bimanual_fold
+    type: arrow/json
   - name: req_orchestrator
     type: arrow/json
 outputs:
@@ -32,6 +34,8 @@ outputs:
   - name: res_toss
     type: arrow/json
   - name: res_push
+    type: arrow/json
+  - name: res_bimanual_fold
     type: arrow/json
   - name: res_orchestrator
     type: arrow/json

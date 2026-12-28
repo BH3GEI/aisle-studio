@@ -530,6 +530,12 @@ pub struct AuditRecord {
     pub approval_id: Option<String>,
     pub state_rev_before: u64,
     pub state_rev_after: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_hash: Option<String>,
     pub outcome: String,
     /// Safety policy in force when the entry was written (absent in logs written before it existed).
     #[serde(default, skip_serializing_if = "Option::is_none")]

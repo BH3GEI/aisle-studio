@@ -155,6 +155,114 @@ def replay_samples(path, plan, model, weights=None):
     )
 
 
+def verify_shadow_controller(trial, plan, result, source, model, weights):
+    """A native trial and the DDS shadow use different implementations.
+
+    Require the shadow to reproduce every native command on the original
+    encoder and IMU stream. Earlier Python trials use the same implementation.
+    """
+    script_sha = digest(HERE / "g1_stand.py")
+    if source.get("adapter") != "dorobot_nexus_native::g1_standing":
+        if source.get("control_sha256") != script_sha:
+            raise ValueError("G1 standing controller differs from the selected trial")
+        return {}
+
+    import numpy as np
+    from g1_dds_state import JOINTS
+    from g1_stand import StandingController
+
+    recording = trial / "standing-inputs.f32"
+    info = source.get("standing_inputs", {})
+    names = info.get("joints", [])
+    if (
+        not source.get("control_sha256")
+        or not isinstance(info, dict)
+        or not isinstance(names, list)
+        or not all(isinstance(n, str) for n in names)
+        or info.get("layout") != "q,quat_wxyz,target:f32le"
+        or info.get("steps") != 2200
+        or info.get("warmup") != 200
+        or sorted(names) != sorted(JOINTS)
+        or not recording.is_file()
+        or recording.stat().st_size != 2200 * (2 * len(names) + 4) * 4
+        or digest(recording) != result.get("standing_inputs_sha256")
+    ):
+        raise ValueError("Re-run the G1 standing trial to record its controller inputs")
+    values = np.fromfile(recording, dtype="<f4").reshape(2200, -1)
+    if not np.isfinite(values).all():
+        raise ValueError("Invalid native G1 control trace")
+    q, quat, targets = np.split(values, [len(names), len(names) + 4], axis=1)
+    tree = ET.parse(model)
+    limits = [tree.find(f"joint[@name='{n}']/limit") for n in names]
+    if any(e is None for e in limits):
+        raise ValueError("G1 URDF is missing required joint limit definitions")
+    low, high, speed = np.asarray(
+        [[float(e.get(k)) for k in ("lower", "upper", "velocity")] for e in limits]
+    ).T
+    shadow = StandingController(plan, names, low, high, speed, 0.005, 200, weights)
+    replay = np.asarray([shadow.advance(a, b).copy() for a, b in zip(q, quat)])
+    deviation = float(np.abs(replay - targets).max())
+    if not np.isfinite(deviation) or deviation > 1e-5:
+        raise ValueError("DDS shadow does not reproduce the native standing controller")
+    return {
+        "shadow_control_sha256": script_sha,
+        "standing_inputs_sha256": result["standing_inputs_sha256"],
+        "max_shadow_target_difference_rad": deviation,
+    }
+
+
+def load_loopback_inputs(trial, source, result, out_dir=None):
+    """Load verified G1 loopback inputs from `.npz` (Python) or `.f32` (native Rust)."""
+    import numpy as np
+    from g1_dds_state import JOINTS
+
+    npz_path = trial / "standing-inputs.npz"
+    if npz_path.is_file():
+        if result.get("standing_inputs_sha256") != digest(npz_path):
+            raise ValueError("Simulation input digest mismatch")
+        with np.load(npz_path, allow_pickle=False) as inputs:
+            names = inputs["joints"].tolist()
+            order = [names.index(n) for n in JOINTS]
+            targets = inputs["target"][:, order].copy()
+        return npz_path, targets
+
+    f32_path = trial / "standing-inputs.f32"
+    info = source.get("standing_inputs", {})
+    names = info.get("joints", []) if isinstance(info, dict) else []
+    if (
+        not f32_path.is_file()
+        or not isinstance(names, list)
+        or not all(isinstance(n, str) for n in names)
+        or sorted(names) != sorted(JOINTS)
+        or f32_path.stat().st_size != 2200 * (2 * len(names) + 4) * 4
+        or result.get("standing_inputs_sha256") != digest(f32_path)
+    ):
+        raise ValueError(
+            "Replay needs a recorded G1 episode with verified encoder and IMU inputs"
+        )
+    values = np.fromfile(f32_path, dtype="<f4").reshape(2200, -1)
+    if not np.isfinite(values).all():
+        raise ValueError("Invalid native G1 control trace")
+    q, quat, raw_targets = np.split(values, [len(names), len(names) + 4], axis=1)
+    order = [names.index(n) for n in JOINTS]
+    targets = raw_targets[:, order].copy()
+    fixture_path = f32_path
+    if out_dir is not None:
+        dq = np.zeros_like(q)
+        dq[1:] = (q[1:] - q[:-1]) / 0.005
+        fixture_path = out_dir / "loopback-inputs.npz"
+        np.savez_compressed(
+            fixture_path,
+            joints=np.asarray(names),
+            q=q,
+            dq=dq,
+            quat=quat,
+            target=raw_targets,
+            dt=0.005,
+        )
+    return fixture_path, targets
+
+
 def run(args):
     import numpy as np
     from g1_dds_state import JOINTS
@@ -207,10 +315,6 @@ def run(args):
             state="Adapter incomplete",
             reason="Select a G1 standing-reach trial for the 29-joint LowState dry run",
         )
-    if source.get("control_sha256") != digest(HERE / "g1_stand.py"):
-        raise ValueError(
-            "Run this G1 revision again in Nexus to bind the same standing controller implementation"
-        )
     weights = None
     if "reach_checkpoint" in plan:
         from g1_reach_checkpoint import load
@@ -220,32 +324,32 @@ def run(args):
             (out / name).write_bytes((trial / name).read_bytes())
     loopback = args.device_mode == "loopback"
     sdk = os.environ.get("DOROBOT_G1_DDS_PYTHON", sys.executable)
-    if loopback:
-        interface = "lo0" if sys.platform == "darwin" else "lo"
-        domain = 32 + secrets.randbelow(160)
-        recording = trial / "standing-inputs.npz"
-        if not recording.is_file() or result.get("standing_inputs_sha256") != digest(
-            recording
-        ):
-            raise ValueError(
-                "Replay needs a recorded G1 episode with verified encoder and IMU inputs"
-            )
-    else:
-        interface = args.device_interface
-        domain = args.dds_domain
-        if interface not in {n for _, n in socket.if_nameindex()}:
-            raise ValueError(
-                "Choose a local network interface for the G1 DDS subscriber"
-            )
     receipt.update(
         adapter="Unitree G1 HG LowState",
-        interface=interface,
-        domain=domain,
         source_kind="Nexus loopback replay" if loopback else "External DDS telemetry",
         control_sha256=source["control_sha256"],
     )
     sender = None
     try:
+        receipt.update(
+            verify_shadow_controller(trial, plan, result, source, meta["model"], weights)
+        )
+        loopback_targets = None
+        recording = None
+        if loopback:
+            interface = "lo0" if sys.platform == "darwin" else "lo"
+            domain = 32 + secrets.randbelow(160)
+            recording, loopback_targets = load_loopback_inputs(
+                trial, source, result, out_dir=out
+            )
+        else:
+            interface = args.device_interface
+            domain = args.dds_domain
+            if interface not in {n for _, n in socket.if_nameindex()}:
+                raise ValueError(
+                    "Choose a local network interface for the G1 DDS subscriber"
+                )
+        receipt.update(interface=interface, domain=domain)
         with (out / "transport.log").open("w") as log:
             try:
                 if loopback:
@@ -284,9 +388,7 @@ def run(args):
             out / "lowstate.jsonl", plan, meta["model"], weights
         )
         if loopback:
-            with np.load(recording, allow_pickle=False) as inputs:
-                order = [inputs["joints"].tolist().index(n) for n in JOINTS]
-                deviation = float(np.abs(inputs["target"][:, order] - targets).max())
+            deviation = float(np.abs(loopback_targets - targets).max())
             metrics["max_nexus_target_difference_rad"] = deviation
             if deviation > 1e-5:
                 raise ValueError(
@@ -330,7 +432,6 @@ def verify_evidence(directory, trial):
         or receipt["trial"] != trial.name
         or receipt["simulation_result_sha256"] != digest(trial / "result.json")
         or receipt["control_sha256"] != source["control_sha256"]
-        or receipt["control_sha256"] != digest(HERE / "g1_stand.py")
     ):
         raise ValueError(
             "Preflight identity differs from its selected simulation or controller"
@@ -342,6 +443,9 @@ def verify_evidence(directory, trial):
     ):
         raise ValueError("Preflight evidence digest mismatch")
     weights = load(trial, plan) if "reach_checkpoint" in plan else None
+    parity = verify_shadow_controller(trial, plan, result, source, meta["model"], weights)
+    if any(receipt.get(k) != v for k, v in parity.items()):
+        raise ValueError("Preflight shadow controller differs from the measured trial")
     replay, idx, metrics = replay_samples(raw, plan, meta["model"], weights)
     with np.load(target, allow_pickle=False) as saved:
         if saved["joints"].tolist() != list(JOINTS) or float(saved["dt_s"]) != 0.005:
@@ -349,12 +453,8 @@ def verify_evidence(directory, trial):
         np.testing.assert_array_equal(replay, saved["target_rad"])
         np.testing.assert_array_equal(idx, saved["sample_index"])
     if receipt["source_kind"] == "Nexus loopback replay":
-        original = trial / "standing-inputs.npz"
-        if digest(original) != result["standing_inputs_sha256"]:
-            raise ValueError("Simulation input digest mismatch")
-        with np.load(original, allow_pickle=False) as sim:
-            order = [sim["joints"].tolist().index(n) for n in JOINTS]
-            delta = float(np.max(np.abs(replay - sim["target"][:, order])))
+        _, expected_targets = load_loopback_inputs(trial, source, result, out_dir=None)
+        delta = float(np.max(np.abs(replay - expected_targets)))
         if delta > 1e-5 or delta != receipt["max_nexus_target_difference_rad"]:
             raise ValueError(
                 "Reconstructed targets differ from the original Nexus targets"

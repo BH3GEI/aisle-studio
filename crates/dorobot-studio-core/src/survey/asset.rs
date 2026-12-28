@@ -10,6 +10,8 @@ use std::{
 
 pub type Pixel = [f64; 2];
 
+static ASSET_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Markup {
     pub outline: Vec<Pixel>,
@@ -455,7 +457,7 @@ impl Survey {
             assets.iter().map(|a| a.name.as_str()),
         )
     }
-    fn persist_asset(
+    fn prepare_asset(
         &self,
         draft: &Asset,
         save_as: bool,
@@ -570,6 +572,71 @@ impl Survey {
                 })
             });
         }
+        Ok(saved)
+    }
+
+    /// Derive geometry and a provisional revision in memory. A later op in the
+    /// same patch can read this revision before it exists in the library.
+    pub(crate) fn plan_revision(&self, asset: &Asset, prior: &[Asset]) -> Result<Asset> {
+        let mut draft = self.prepare_asset(asset, false, None)?;
+        let latest = match prior.iter().rev().find(|a| a.id == draft.id) {
+            Some(asset) => asset.revision,
+            None => {
+                self.assets()?
+                    .into_iter()
+                    .find(|a| a.id == draft.id)
+                    .context("The base asset is missing")?
+                    .revision
+            }
+        };
+        draft.revision = latest.checked_add(1).context("Invalid asset revision")?;
+        Ok(draft)
+    }
+
+    /// Fully validate and stage all writes before any asset is discoverable.
+    /// Commit without replacing another writer's revisions. Roll back only
+    /// the new files of this patch if a later publish fails.
+    pub(crate) fn publish_revisions(&self, assets: &[Asset]) -> Result<()> {
+        if assets.is_empty() {
+            return Ok(());
+        }
+        let _guard = ASSET_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = Vec::new();
+        for (i, draft) in assets.iter().enumerate() {
+            let prepared = self.plan_revision(draft, &assets[..i])?;
+            ensure!(
+                &prepared == draft,
+                "Asset changed since preview. Reopen it before saving"
+            );
+            let dir = self.asset_path(&draft.id)?;
+            let path = dir.join(format!("{}.json", draft.revision));
+            ensure!(!path.exists(), "Asset revision already exists");
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            file.write_all(&serde_json::to_vec_pretty(draft)?)?;
+            file.as_file().sync_all()?;
+            pending.push((file, path));
+        }
+        let mut published = Vec::new();
+        for (file, path) in pending {
+            if let Err(e) = file.persist_noclobber(&path) {
+                for new in published.iter().rev() {
+                    let _ = fs::remove_file(new);
+                }
+                return Err(e.error.into());
+            }
+            published.push(path);
+        }
+        Ok(())
+    }
+
+    fn persist_asset(
+        &self,
+        draft: &Asset,
+        save_as: bool,
+        import_key: Option<&str>,
+    ) -> Result<Asset> {
+        let _guard = ASSET_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = self.prepare_asset(draft, save_as, import_key)?;
         let root = self.root.join("assets");
         fs::create_dir_all(&root)?;
         let dir = if saved.revision == 0 {

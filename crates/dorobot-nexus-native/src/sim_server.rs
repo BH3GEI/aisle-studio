@@ -584,23 +584,42 @@ impl NanoSimSession {
                     rp::Vector::new(px, py, z_init),
                     rp::Rotation::from_rotation_z(yaw_rad),
                 ));
-                let (lin_damp, ang_damp) = match obj.shape {
-                    crate::NexusObjectShape::Sphere => (1.2, 4.5),
-                    crate::NexusObjectShape::Capsule | crate::NexusObjectShape::Mesh => (0.65, 2.8),
-                    _ => (0.06, 0.12),
+                let is_plastic_drawer = obj.asset_id.as_deref().is_some_and(|a| {
+                    crate::object_library::canonical_preset_id(a) == "plastic_drawer_tray"
+                });
+                let (lin_damp, ang_damp) = if is_plastic_drawer {
+                    (0.45, 3.0)
+                } else {
+                    match obj.shape {
+                        crate::NexusObjectShape::Sphere => (1.2, 4.5),
+                        crate::NexusObjectShape::Capsule | crate::NexusObjectShape::Mesh => (0.65, 2.8),
+                        _ => (0.06, 0.12),
+                    }
                 };
                 let body = rp::RigidBodyBuilder::dynamic()
                     .pose(obj_pose)
                     .linear_damping(lin_damp)
                     .angular_damping(ang_damp)
                     .build();
-                let fric = obj.friction.clamp(0.25, 2.0);
+                let fric = if is_plastic_drawer {
+                    obj.friction.clamp(0.08, 2.0)
+                } else {
+                    obj.friction.clamp(0.25, 2.0)
+                };
                 if obj.shape == crate::NexusObjectShape::HollowBin && !obj.colliders.is_empty() {
-                    // Pushable dynamic hollow crate: single dynamic RigidBody with 5 thin wall colliders!
+                    // Pushable dynamic hollow crate or sliding lightweight plastic drawer tray:
+                    // single dynamic RigidBody with compound thin-wall (+ handle) colliders!
                     let world = state.rbd_world_mut(0);
                     let rb_h = world.bodies.insert(body);
-                    let sub_mass = obj.mass_kg.unwrap_or(0.35) / (obj.colliders.len() as f32);
+                    let default_mass = if is_plastic_drawer { 0.10 } else { 0.35 };
+                    let min_sub_mass = if is_plastic_drawer { 0.012 } else { 0.02 };
+                    let sub_mass = obj.mass_kg.unwrap_or(default_mass) / (obj.colliders.len() as f32);
                     for sub in &obj.colliders {
+                        let sub_fric = if is_plastic_drawer && sub.name == "handle_bar" {
+                            1.35
+                        } else {
+                            fric
+                        };
                         let c = rp::ColliderBuilder::cuboid(
                             (sub.size_m[0] as f32 * 0.5).max(0.005),
                             (sub.size_m[1] as f32 * 0.5).max(0.005),
@@ -611,8 +630,8 @@ impl NanoSimSession {
                             sub.center_m[1] as f32,
                             sub.center_m[2] as f32 - dz * 0.5,
                         ))
-                        .mass(sub_mass.max(0.02))
-                        .friction(fric)
+                        .mass(sub_mass.max(min_sub_mass))
+                        .friction(sub_fric)
                         .restitution(0.0)
                         .collision_groups(env_groups)
                         .build();
@@ -695,7 +714,7 @@ impl NanoSimSession {
                     ));
                     let body = rp::RigidBodyBuilder::fixed().pose(obj_pose).build();
                     let col = rp::ColliderBuilder::cuboid(sx * 0.5, sy_dim * 0.5, sz * 0.5)
-                        .friction(obj.friction.clamp(0.2, 2.0))
+                        .friction(obj.friction.clamp(0.08, 2.0))
                         .restitution(0.0)
                         .collision_groups(env_groups)
                         .build();
@@ -2288,7 +2307,7 @@ impl NanoSimSession {
                 .get(c.name())
                 .copied()
                 .unwrap_or(default_height_m)
-                .clamp(0.02, 0.40);
+                .clamp(0.02, 1.20);
             let center_z_base = BASE_FLOOR_Z_OFFSET_M + obj_h * 0.5;
             let h_obs = detect_objects_in_camera(
                 OnboardCameraId::Head,
@@ -2467,7 +2486,7 @@ impl NanoSimSession {
             "supported" => self
                 .kin
                 .solve_supported_grasp_with_offset(target_xyz, grip_off, seed)?,
-            "nearby" => self
+            "nearby" | "hook_nearby" => self
                 .kin
                 .solve_left_arm_ik_from_seed_with_offset(target_xyz, grip_off, true, seed)?,
             "push" => self.kin.solve_left_arm_push(target_xyz, seed)?,
@@ -2479,7 +2498,28 @@ impl NanoSimSession {
                 .solve_left_arm_ik_with_offset(target_xyz, grip_off, true, seed)?,
         };
         if let Some(close_yaw) = jaw_close_yaw_base.filter(|v| v.is_finite()) {
-            if matches!(mode, "down" | "nearby") {
+            if matches!(mode, "hook" | "hook_nearby") {
+                // Directed 2*pi jaw alignment: puts fixed `left_finger_a` on `-close_yaw` side
+                // (inside drawer handle pocket) and moving `left_finger_b` on `+close_yaw` side.
+                let aligned0 = self
+                    .kin
+                    .align_left_jaw_to_closing_yaw_base_directed(&sol, close_yaw);
+                if let Ok(re_sol) = self.kin.solve_left_arm_ik_from_seed_with_offset(
+                    target_xyz,
+                    grip_off,
+                    true,
+                    &aligned0,
+                ) {
+                    let margin = self.kin.left_arm_self_collision_report(&re_sol).min_margin_m;
+                    if margin >= -0.0035 {
+                        sol = re_sol;
+                    } else {
+                        sol = aligned0;
+                    }
+                } else {
+                    sol = aligned0;
+                }
+            } else if matches!(mode, "down" | "nearby") {
                 let aligned0 = self.kin.align_left_jaw_to_closing_yaw_base(&sol, close_yaw);
                 let mut cands = vec![aligned0.clone()];
                 if let Some(&j5_idx) = self.kin.name_to_idx.get("left_j5_roll") {
@@ -2641,6 +2681,11 @@ impl NanoSimSession {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        if aid == "plastic_drawer_tray" {
+            // Must rest strictly INSIDE the open plastic drawer tray (below the rim / cabinet
+            // roof), never on top of the closed cabinet roof.
+            return pos[2] >= surf.position_m[2] + 0.008 && pos[2] <= top_z + 0.015;
+        }
         let multi_level_or_hollow = surf.shape == crate::NexusObjectShape::HollowBin
             || matches!(
                 aid.as_str(),
@@ -2653,6 +2698,37 @@ impl NanoSimSession {
         } else {
             (pos[2] - top_z) >= 0.006 && (pos[2] - top_z) <= 0.18
         }
+    }
+
+    fn live_surface_object(&self, surf: &NexusEnvObject) -> NexusEnvObject {
+        if !surf.movable {
+            return surf.clone();
+        }
+        let bidx_opt = self
+            .dynamic_body_by_name
+            .get(&surf.name)
+            .copied()
+            .or_else(|| {
+                self.dynamic_body_by_name
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&surf.name) || k.eq_ignore_ascii_case(&surf.id))
+                    .map(|(_, &idx)| idx)
+            });
+        let Some(p) = bidx_opt.and_then(|idx| self.body_poses.get(idx)) else {
+            return surf.clone();
+        };
+        let mut live = surf.clone();
+        live.position_m = [
+            p.translation.x as f64,
+            p.translation.y as f64,
+            p.translation.z as f64 - surf.dimensions_m[2] * 0.5,
+        ];
+        let tf = Transform3::from_pos_quat_xyzw(
+            [p.translation.x as f64, p.translation.y as f64, p.translation.z as f64],
+            [p.rotation.x as f64, p.rotation.y as f64, p.rotation.z as f64, p.rotation.w as f64],
+        );
+        live.yaw_deg = tf.yaw().to_degrees();
+        live
     }
 
     fn object_live_pose(&self, name: &str) -> Option<[f64; 3]> {
@@ -2851,7 +2927,8 @@ impl NanoSimSession {
                     let lift_m = (peak_z - init_z).max(0.0);
                     match (self.object_live_pose(obj_name), surf) {
                         (Some(pos), Some(s)) => {
-                            let on = Self::point_on_rotated_surface(pos, s);
+                            let live_s = self.live_surface_object(s);
+                            let on = Self::point_on_rotated_surface(pos, &live_s);
                             let lifted = lift_m >= min_lift;
                             let ok = on && lifted;
                             (
@@ -2861,7 +2938,7 @@ impl NanoSimSession {
                                     pos[0],
                                     pos[1],
                                     pos[2],
-                                    s.position_m[2] + s.dimensions_m[2]
+                                    live_s.position_m[2] + live_s.dimensions_m[2]
                                 ),
                                 json!({ "xyz_m": pos, "on_surface": on, "peak_z_m": peak_z, "lift_m": lift_m }),
                             )
@@ -2903,7 +2980,7 @@ impl NanoSimSession {
                         Some(pos) if !matching_surfs.is_empty() => {
                             let hit = matching_surfs
                                 .iter()
-                                .find(|s| Self::point_on_rotated_surface(pos, s));
+                                .find(|s| Self::point_on_rotated_surface(pos, &self.live_surface_object(s)));
                             let on = hit.is_some();
                             let lifted = lift_m >= min_lift;
                             let ok = on && lifted;
@@ -3784,6 +3861,8 @@ pub fn run_visual_approach_simulation(
 
     let result_json = json!({
         "kind": "visual-approach",
+        "engine": "nexus3d-native",
+        "perception_mode": "onboard_rgb",
         "robot": req.robot,
         "color": target_color.name(),
         "standoff_m": standoff_m,
@@ -4091,5 +4170,236 @@ mod tests {
         assert!(!skinned.0.is_empty() && !skinned.2.is_empty());
         let png = sim.render_camera_png("observer", Some(320), Some(200)).expect("render cloth observer png");
         assert!(png.len() > 1000);
+    }
+
+    #[test]
+    fn plastic_drawer_closed_then_nano_pulls_open_and_holds_cube() {
+        let urdf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/adora_nano/adora_nano.urdf");
+        if !urdf.exists() {
+            return;
+        }
+        let mut env = NexusEnvironment::default();
+        // Nano spawns at [0.0, 0.0, yaw=0]. Place closed cabinet at [0.665, 0.175, 0.0] and
+        // closed tray at [0.645, 0.175, 0.172] (yaw=180 deg) so the cyan handle bar sits at
+        // base_xy = [0.355, 0.175] (local +0.290 m from tray center) and 80 mm in front of
+        // the cabinet front face (`x = 0.435`).
+        env.objects = vec![
+            NexusEnvObject {
+                id: "plastic_cabinet".into(),
+                name: "Plastic Drawer Cabinet".into(),
+                shape: crate::NexusObjectShape::Mesh,
+                asset_id: Some("plastic_drawer_cabinet".into()),
+                position_m: [0.665, 0.175, 0.0],
+                dimensions_m: [0.46, 0.58, 0.36],
+                yaw_deg: 180.0,
+                movable: false,
+                friction: 0.12,
+                color: Some("#DCE6F0".into()),
+                ..Default::default()
+            },
+            NexusEnvObject {
+                id: "plastic_tray".into(),
+                name: "Plastic Drawer Tray".into(),
+                shape: crate::NexusObjectShape::HollowBin,
+                asset_id: Some("plastic_drawer_tray".into()),
+                position_m: [0.645, 0.175, 0.172],
+                dimensions_m: [0.42, 0.50, 0.146],
+                yaw_deg: 180.0,
+                movable: true,
+                mass_kg: Some(0.10),
+                friction: 0.12,
+                color: Some("#EEF4FA".into()),
+                ..Default::default()
+            },
+            // Distractor cube sitting ON TOP of the closed cabinet roof (`z = 0.365`):
+            // MUST NOT satisfy `object_on_surface("Plastic Drawer Tray")`!
+            NexusEnvObject {
+                id: "roof_cube".into(),
+                name: "Roof Cube".into(),
+                position_m: [0.645, 0.175, 0.365],
+                dimensions_m: [0.04, 0.04, 0.04],
+                movable: true,
+                friction: 0.9,
+                color: Some("#EE221C".into()),
+                ..Default::default()
+            },
+        ];
+
+        let mut sim = NanoSimSession::new(&urdf, env, None, 320, 200)
+            .expect("spawn closed plastic drawer session");
+        // 1. Settle closed drawer at rest: must remain closed & stable inside cabinet rails.
+        sim.act_step(45).expect("settle closed drawer");
+        let p0 = sim.object_live_pose("Plastic Drawer Tray").expect("tray pose");
+        assert!(
+            (p0[0] - 0.645).abs() < 0.015 && (p0[1] - 0.175).abs() < 0.015 && (p0[2] - 0.245).abs() < 0.02,
+            "Closed plastic drawer drifted at rest: {p0:?}"
+        );
+        // Verify roof cube does NOT cheat `object_on_surface("Plastic Drawer Tray")`!
+        let roof_judge = sim
+            .debug_judge_json(&json!({
+                "predicates": [{
+                    "name": "roof_not_inside",
+                    "type": "object_on_surface",
+                    "object": "Roof Cube",
+                    "surface": "Plastic Drawer Tray",
+                    "min_lift_m": 0.0
+                }]
+            }))
+            .expect("roof judge");
+        assert!(
+            !roof_judge["passed"].as_bool().unwrap_or(true),
+            "Cube on closed cabinet roof must NOT pass object_on_surface for Plastic Drawer Tray: {roof_judge}"
+        );
+
+        // 2. Verify onboard RGB head camera sees the protruding cyan pull handle accurately!
+        let mut obs_q = HashMap::new();
+        obs_q.insert("head_pan_joint".into(), 0.32);
+        obs_q.insert("head_tilt_joint".into(), 0.36);
+        obs_q.insert("left_j1_yaw".into(), 0.0);
+        obs_q.insert("left_j2_pitch".into(), 0.15);
+        obs_q.insert("left_j3_pitch".into(), -1.40);
+        obs_q.insert("left_j4_pitch".into(), -0.65);
+        obs_q.insert("right_j1_yaw".into(), 0.0);
+        obs_q.insert("right_j2_pitch".into(), 0.15);
+        obs_q.insert("right_j3_pitch".into(), -1.40);
+        obs_q.insert("right_j4_pitch".into(), -0.65);
+        sim.act_joint(&obs_q, 45, 8).expect("observe posture");
+
+        let mut hmap = HashMap::new();
+        // Top-lit 36 mm handle bar visible centroid sits ~14 mm above bar geometric center.
+        let proj_h = (0.257 + 0.014) * 2.0;
+        hmap.insert("cyan".into(), proj_h);
+        let det = sim
+            .vision_detect_multi_json(&[TargetColor::Cyan], proj_h, &hmap, false, false)
+            .expect("detect cyan handle");
+        println!("[plastic_drawer det] {}", det["cubes"]["cyan"]);
+        let fused = &det["cubes"]["cyan"]["fused"];
+        let bx = fused["base_xy_m"][0]
+            .as_f64()
+            .unwrap_or_else(|| panic!("Onboard RGB failed to detect cyan drawer handle: {det}"));
+        let by = fused["base_xy_m"][1].as_f64().unwrap();
+        assert!(
+            (bx - 0.355).abs() < 0.035 && (by - 0.175).abs() < 0.035,
+            "Cyan handle onboard RGB detection [{bx:.3},{by:.3}] too far from expected [0.355,0.175]: {det}"
+        );
+
+        // 3. Execute exact `exec_visual_open_drawer` hook + pinch + reverse-pull sequence!
+        let mut cw_q = HashMap::new();
+        cw_q.insert("right_j1_yaw".into(), -2.55);
+        cw_q.insert("right_j2_pitch".into(), 1.80);
+        cw_q.insert("right_j3_pitch".into(), -1.55);
+        cw_q.insert("right_j4_pitch".into(), -0.40);
+        cw_q.insert("right_j5_roll".into(), 0.0);
+        cw_q.insert("right_j6_gripper".into(), 0.40);
+        cw_q.insert("left_j6_gripper".into(), 0.06);
+        sim.act_joint(&cw_q, 55, 8).expect("counterweight");
+
+        let ik_to_map = |ik: &Value, grip: f64| -> HashMap<String, f64> {
+            let mut m = HashMap::new();
+            for (k, v) in ik["values"].as_object().expect("ik values") {
+                if let Some(f) = v.as_f64() {
+                    m.insert(k.clone(), f);
+                }
+            }
+            m.insert("left_j6_gripper".into(), grip);
+            m
+        };
+
+        let handle_z_base = 0.257 - 0.034;
+        // Stage clear of cabinet roof first, then use directed `hook` mode (`jaw=PI`: fixed
+        // `left_finger_a` drops cleanly into the `+X` pocket behind the bar while moving
+        // `left_finger_b` opens freely along `-X` into open air!).
+        let stage_ik = sim
+            .kinematics_ik_json([0.24, by, handle_z_base + 0.14], "hook", Some(0.024), None, Some(std::f64::consts::PI))
+            .expect("stage IK");
+        sim.act_joint(&ik_to_map(&stage_ik, 0.06), 50, 6).expect("move stage");
+
+        let pre_ik = sim
+            .kinematics_ik_json([bx, by, handle_z_base + 0.085], "hook_nearby", Some(0.024), None, Some(std::f64::consts::PI))
+            .expect("pre-hook IK");
+        sim.act_joint(&ik_to_map(&pre_ik, 0.06), 45, 6).expect("move pre-hook");
+
+        let hook_ik = sim
+            .kinematics_ik_json([bx, by, handle_z_base], "hook_nearby", Some(0.024), None, Some(std::f64::consts::PI))
+            .expect("hook IK");
+        sim.act_joint(&ik_to_map(&hook_ik, 0.06), 45, 8).expect("descend onto handle");
+        let fa_idx = sim.link_body_by_name["left_finger_a"];
+        let fb_idx = sim.link_body_by_name["left_finger_b"];
+        let fa_p = sim.body_poses[fa_idx].translation;
+        let fb_p = sim.body_poses[fb_idx].translation;
+        let b_before = [sim.odom_x_m, sim.odom_y_m];
+        println!(
+            "[plastic_drawer diag] rgb=[{bx:.3},{by:.3}] hook_ach={} base={b_before:?} fa=[{:.3},{:.3},{:.3}] fb=[{:.3},{:.3},{:.3}] contacts={:?}",
+            hook_ik["achieved_xyz_base"], fa_p.x, fa_p.y, fa_p.z, fb_p.x, fb_p.y, fb_p.z, sim.env_contacts
+        );
+
+        let mut pinch = HashMap::new();
+        pinch.insert("left_j6_gripper".into(), 0.64);
+        sim.act_joint(&pinch, 35, 12).expect("pinch handle");
+
+        // Smooth closed-loop reverse pull (`0.265 m` along -X with yaw hold, matching `drive_distance`).
+        for _ in 0..16 {
+            if sim.odom_x_m <= -0.265 {
+                break;
+            }
+            let yaw_corr = (-sim.odom_yaw_rad * 1.4).clamp(-0.25, 0.25);
+            sim.act_wheel(-0.11, yaw_corr, 40, false).expect("pull drawer step");
+        }
+        sim.act_stop().expect("stop after pull");
+        let b_after = [sim.odom_x_m, sim.odom_y_m];
+        let p_mid = sim.object_live_pose("Plastic Drawer Tray").expect("tray mid");
+        println!(
+            "[plastic_drawer after_pull] base={b_after:?} tray={p_mid:?} contacts={:?} peak_tilt={:.2}",
+            sim.env_contacts, sim.peak_tilt_deg
+        );
+
+        // Release + lift straight up clear of handle + back up
+        let mut rel = HashMap::new();
+        rel.insert("left_j6_gripper".into(), 0.06);
+        sim.act_joint(&rel, 30, 8).expect("release handle");
+
+        let lift_ik = sim
+            .kinematics_ik_json([bx, by, handle_z_base + 0.11], "hook_nearby", Some(0.024), None, Some(std::f64::consts::PI))
+            .expect("lift IK");
+        sim.act_joint(&ik_to_map(&lift_ik, 0.06), 45, 8).expect("lift clear");
+        sim.act_wheel(-0.12, 0.0, 60, true).expect("back up clear");
+
+        // 4. Verify physical pull outcome: >= 0.18 m open, level on rails, 0 cabinet contacts, < 5 deg tilt!
+        let p1 = sim.object_live_pose("Plastic Drawer Tray").expect("tray pose after pull");
+        let pulled_m = p0[0] - p1[0];
+        let tray_live = sim.live_surface_object(
+            &sim.env.objects.iter().find(|o| o.name == "Plastic Drawer Tray").unwrap().clone(),
+        );
+        let total_contacts: usize = sim.env_contacts.values().sum();
+        println!(
+            "[plastic_drawer test] rgb_handle=[{bx:.3},{by:.3}] tray p0={p0:?} -> p1={p1:?} pulled={pulled_m:.3}m contacts={:?} peak_tilt={:.2}deg",
+            sim.env_contacts, sim.peak_tilt_deg
+        );
+        assert!(
+            pulled_m >= 0.18,
+            "Nano must physically pull plastic drawer open >= 0.18m (pulled={pulled_m:.3}m, p0={p0:?}, p1={p1:?})"
+        );
+        assert!(
+            (p1[1] - p0[1]).abs() < 0.06 && (p1[2] - p0[2]).abs() < 0.03,
+            "Opened plastic drawer must stay aligned & level on cabinet rails (p0={p0:?}, p1={p1:?})"
+        );
+        assert_eq!(
+            total_contacts, 0,
+            "Opening plastic drawer must have 0 cabinet contacts (contacts={:?}, forensics={:?})",
+            sim.env_contacts, sim.env_contact_forensics
+        );
+        assert!(
+            sim.peak_tilt_deg < 5.0,
+            "Peak base tilt {:.2}deg exceeded 5.0deg",
+            sim.peak_tilt_deg
+        );
+        // Verify a cube resting inside the pulled-open front half passes live `point_on_rotated_surface`!
+        let inside_open_front = [p1[0] - 0.12, p1[1], 0.208];
+        assert!(
+            NanoSimSession::point_on_rotated_surface(inside_open_front, &tray_live),
+            "Cube inside opened front half {inside_open_front:?} should pass live tray containment (tray_live={:?})",
+            tray_live.position_m
+        );
     }
 }

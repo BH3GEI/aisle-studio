@@ -121,6 +121,11 @@ impl SurfaceTarget {
         lx.abs() <= self.half[0] + margin && ly.abs() <= self.half[1] + margin
     }
 
+    fn supports(&self, position: [f64; 3], height: f64) -> bool {
+        self.contains_xy(position[0], position[1], 0.02)
+            && (position[2] - (self.top_z + height * 0.5)).abs() <= 0.045
+    }
+
     /// Picks a side-by-side placement slot near the edge facing `approach_from`, returning
     /// `(slot_world_xy, dock_world_xy, dock_yaw_rad)`.
     /// Faces Nano straight into the table edge (`dock_gap = 0.35 m`, leaving >7 cm clearance in
@@ -316,6 +321,11 @@ pub fn is_pickup_task_text(task: &str) -> bool {
         || ((task.contains("搬到") || task.contains("放到"))
             && (task.contains("方块") || task.contains("桌") || task.contains("台")));
     has_verb
+}
+
+/// Use the same support volume for recorded trial attribution and scoring.
+pub fn supports_placement(obj: &NexusEnvObject, position: [f64; 3], height: f64) -> bool {
+    !obj.movable && SurfaceTarget::from_obj(obj).supports(position, height)
 }
 
 fn is_placement_surface_object(o: &NexusEnvObject, floor_z: f32) -> bool {
@@ -1736,9 +1746,7 @@ pub fn run_pickup_simulation(
                     if let Some(surf) = assigned_surf {
                         let [lx, ly] = surf.local_from_world(cur[0], cur[1]);
                         let edge_inset = (surf.half[0] - lx.abs()).min(surf.half[1] - ly.abs());
-                        let expected_z = surf.top_z + cube.dims[2] * 0.5;
-                        let on_surface = surf.contains_xy(cur[0], cur[1], 0.02)
-                            && (cur[2] - expected_z).abs() <= 0.045
+                        let on_surface = surf.supports(cur, cube.dims[2])
                             && move_delta < 0.008
                             && !robot_touching;
                         if on_surface {
@@ -3092,13 +3100,19 @@ pub fn run_pickup_simulation(
     let requested_names: Vec<String> = cubes_final.iter().map(|c| c.name.clone()).collect();
     let cubes_report: serde_json::Map<String, Value> = cubes_final
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(index, c)| {
+            let assigned = cube_surfaces
+                .get(index)
+                .and_then(|a| a.as_ref().map(|(s, _, _)| s))
+                .or(surface.as_ref());
             let tail_true = c.table_contact_tail.iter().filter(|&&v| v).count();
             let tail_ticks = (tail_true * CONTROL_STRIDE).min(100);
             let mut rec = json!({
                 "picked_up": c.picked_up,
                 "placed": c.placed,
                 "passed": c.picked_up && c.placed,
+                "target_surface":assigned.map(|s| &s.name),
                 "table_contact_tail_ticks": tail_ticks,
                 "initial_pos_m": c.initial_pos,
                 "final_pos_m": c.final_pos,
@@ -3130,7 +3144,9 @@ pub fn run_pickup_simulation(
         "robot": req.robot,
         "kind": "table-transfer",
         "requested": requested_names,
-        "seed": 0,
+        "seed": req.bound_scene_path.as_ref()
+            .and_then(|p| fs::read(p).ok()).and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .and_then(|v| v["seed"].as_u64()).unwrap_or(0),
         "physics_ticks": executed_steps,
         "wheel_supported_ticks": wheel_supported_ticks.min(executed_steps),
         "peak_tilt_deg": peak_tilt_deg,
@@ -3159,6 +3175,7 @@ pub fn run_pickup_simulation(
         "gravity_z": gravity_z,
         "friction": nexus_env.friction,
         "environment_objects": env_summary,
+        "environment_sha256": crate::sha256_file(&req.out_dir.join("environment.json"))?,
         "environment_source": environment_source,
         "environment_contacts": env_contacts,
         "backend": backend_name,

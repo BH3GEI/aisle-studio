@@ -71,7 +71,7 @@ impl StudioControlBus {
     pub fn new(aisle_root: PathBuf) -> Self {
         Self {
             shell: Mutex::new(ShellStore::default()),
-            robot: Mutex::new(RobotStore::default()),
+            robot: Mutex::new(RobotStore::new(aisle_root.clone())),
             scene: Mutex::new(SceneStore::new(aisle_root.clone())),
             survey: Mutex::new(SurveyStore::new(aisle_root.clone())),
             task: Mutex::new(TaskStore::new(aisle_root.clone())),
@@ -146,10 +146,8 @@ impl StudioControlBus {
         for spec in self.arp.lock().unwrap_or_else(|e| e.into_inner()).tool_specs() {
             reg.register(spec);
         }
-        // Unhobble LLM tool discovery: hide narrow UI micro-ops and low-level ARP session plumbing
-        // from `tools/list` while keeping every canonical tool 100% authorized & dispatchable for
-        // backward compatibility (`--ctl`, tests, and explicit callers).
-        // Cuts `tools/list` from 83 overlapping tools (~33 KB) down to ~35 composable tools (~13 KB).
+        // Keep the first page small. The second MCP page and shell.list_tools
+        // expose the remaining workflow controls without advertising raw ARP sessions.
         for compat_hidden in [
             // Raw ARP session plumbing (replaced in tools/list by host-managed `robot_v2_exec`)
             "robot_v2_discover",
@@ -166,7 +164,6 @@ impl StudioControlBus {
             "robot_v2_get_stop",
             // Narrow single-field / viewport micro-ops in Scene
             "scene.import_mesh",
-            "scene.resolve_preview",
             "scene.set_viewport_overlays",
             "scene.set_fixed_camera",
             "scene.set_start_area",
@@ -264,8 +261,10 @@ impl StudioControlBus {
         let scene = self.scene.lock().unwrap_or_else(|e| e.into_inner());
         let survey = self.survey.lock().unwrap_or_else(|e| e.into_inner());
         let task = self.task.lock().unwrap_or_else(|e| e.into_inner());
-        let run = self.run.lock().unwrap_or_else(|e| e.into_inner());
-        let evidence = self.evidence.lock().unwrap_or_else(|e| e.into_inner());
+        let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
+        run.refresh_batches();
+        let mut evidence = self.evidence.lock().unwrap_or_else(|e| e.into_inner());
+        evidence.refresh_batches();
 
         let scene_snap = scene.snapshot();
         let issue_count = scene_snap["issue_count"].as_u64().unwrap_or(0);
@@ -335,7 +334,7 @@ impl StudioControlBus {
                 "robot": "ready",
                 "scene": scene_status,
                 "task": if task_ready { "ready" } else { "next" },
-                "run": if run.sim_running { "running" } else if task_ready { "next" } else { "waiting" },
+                "run": if run.sim_running || crate::api::native_batch::is_active(&self.aisle_root) { "running" } else if task_ready { "next" } else { "waiting" },
                 "evidence": if trial_count > 0 { "ready" } else { "waiting" },
             },
             "state_revs": {
@@ -404,6 +403,13 @@ impl StudioControlBus {
 }
 
 impl ToolHandler for StudioControlBus {
+    fn configured_batch_count(&self) -> u64 {
+        self.run
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .configured_batch_count()
+    }
+
     fn execute(
         &self,
         spec: &ToolSpec,
@@ -411,14 +417,76 @@ impl ToolHandler for StudioControlBus {
         expected_state_rev: Option<u64>,
     ) -> Result<(Value, u64), AgentError> {
         let tx_num = self.next_tx.fetch_add(1, Ordering::Relaxed);
+        self.execute_transaction(
+            spec,
+            arguments,
+            expected_state_rev,
+            &format!("local-{tx_num:06}"),
+        )
+    }
+
+    fn audit_snapshot(&self, target_page: &str) -> Option<Value> {
+        let snapshot = match target_page {
+            "shell" => self
+                .shell
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(),
+            "robot" => self
+                .robot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(),
+            "scene" => self
+                .scene
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(),
+            "survey" => self
+                .survey
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(),
+            "task" => self
+                .task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(),
+            "run" => self
+                .run
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(),
+            "evidence" => self
+                .evidence
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(),
+            "arp" => self
+                .arp
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(),
+            _ => return None,
+        };
+        Some(snapshot)
+    }
+
+    fn execute_transaction(
+        &self,
+        spec: &ToolSpec,
+        arguments: &Value,
+        expected_state_rev: Option<u64>,
+        tx_id: &str,
+    ) -> Result<(Value, u64), AgentError> {
         let policy = *self.policy.lock().unwrap_or_else(|e| e.into_inner());
         let mode = match policy {
-            AgentPolicy::AutoApplyWithUndo => ApplyMode::AutoCommitWithUndo,
+            AgentPolicy::PreviewFirst => ApplyMode::PreviewOnly,
             _ => ApplyMode::AutoCommitWithUndo,
         };
         let origin = self.origin.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let cmd = AgentCommand {
-            tx_id: format!("tx-{tx_num:06}"),
+            tx_id: tx_id.to_owned(),
             target_page: spec.target_page.clone(),
             op: spec.name.clone(),
             args: arguments.clone(),
@@ -429,12 +497,34 @@ impl ToolHandler for StudioControlBus {
         };
 
         // Special cross-store operations
+        if cmd.op == "shell.list_tools" {
+            let page = arguments.get("page").and_then(Value::as_str);
+            let additional = arguments["additional_only"].as_bool().unwrap_or(false);
+            let registry = self.build_registry();
+            let primary = registry.list_visible();
+            let tools = registry.list().into_iter()
+                .filter(|t| page.is_none_or(|p| t.target_page == p))
+                .filter(|t| {
+                    let first = primary.iter().any(|p| p.name == t.name);
+                    if first { !additional } else { t.target_page != "arp" }
+                })
+                .map(|t| json!({
+                    "name": t.name, "wire_name": dorobot_agent_bridge::mcp_wire_tool_name(&t.name),
+                    "description": t.description, "inputSchema": t.input_schema,
+                    "target_page": t.target_page, "safety_tier": t.safety_tier,
+                })).collect::<Vec<_>>();
+            return Ok((json!({"tools":tools}), self.current_state_rev("shell")));
+        }
         if cmd.op == "shell.get_workflow_state" {
             let rev = self.current_state_rev("shell");
             return Ok((self.workflow_snapshot(), rev));
         }
         if cmd.op == "shell.stop_all" {
-            self.run.lock().unwrap_or_else(|e| e.into_inner()).stop_all_runs();
+            let stop = self
+                .run
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stop_all_runs();
             self.arp
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -449,7 +539,11 @@ impl ToolHandler for StudioControlBus {
                 refresh_pipeline_badges: true,
                 refresh_viewport: false,
             });
-            return Ok((res.payload, res.state_rev));
+            let mut payload = res.payload;
+            for key in ["status", "stopped", "batches_signalled"] {
+                payload[key] = stop[key].clone();
+            }
+            return Ok((payload, res.state_rev));
         }
 
         let res = match spec.target_page.as_str() {
@@ -459,6 +553,15 @@ impl ToolHandler for StudioControlBus {
                 .unwrap_or_else(|e| e.into_inner())
                 .execute_command(&cmd)?,
             "robot" => {
+                if cmd.op == "robot.select" {
+                    let task = self.task.lock().unwrap_or_else(|e| e.into_inner());
+                    let run = self.run.lock().unwrap_or_else(|e| e.into_inner());
+                    if task.changing_controller() || run.workbench_in_use() {
+                        return Err(AgentError::InvalidArgs(
+                            "Wait for the active workbench job".into(),
+                        ));
+                    }
+                }
                 let res = self
                     .robot
                     .lock()
@@ -477,14 +580,25 @@ impl ToolHandler for StudioControlBus {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .set_robot(&robot_name);
+                    self.run
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .changing_setup();
                 }
                 res
             }
-            "scene" => self
-                .scene
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .execute_command(&cmd)?,
+            "scene" => {
+                let head = (cmd.op == "scene.render_view" && cmd.args["view"] == "robot_head")
+                    .then(|| {
+                        let robot = self.robot.lock().unwrap_or_else(|e| e.into_inner());
+                        (robot.robot.clone(), robot.joint_positions_rad.clone())
+                    });
+                let mut scene = self.scene.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((name, pose)) = head {
+                    scene.update_head_pose(&name, &pose)?;
+                }
+                scene.execute_command(&cmd)?
+            }
             "survey" => {
                 let res = self
                     .survey
@@ -499,11 +613,26 @@ impl ToolHandler for StudioControlBus {
                 }
                 res
             }
-            "task" => self
-                .task
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .execute_command(&cmd)?,
+            "task" => {
+                let result = self
+                    .task
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .execute_command(&cmd)?;
+                if matches!(
+                    cmd.op.as_str(),
+                    "task.prepare_controller"
+                        | "task.select_revision"
+                        | "task.clear_binding"
+                        | "task.bind_scene"
+                ) {
+                    self.run
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .changing_setup();
+                }
+                result
+            }
             "run" => self
                 .run
                 .lock()
@@ -561,12 +690,16 @@ impl ToolHandler for StudioControlBus {
             "survey" => self.survey.lock().unwrap_or_else(|e| e.into_inner()).state_rev(),
             "task" => self.task.lock().unwrap_or_else(|e| e.into_inner()).state_rev(),
             "run" => self.run.lock().unwrap_or_else(|e| e.into_inner()).state_rev(),
-            "evidence" => self
-                .evidence
+            "evidence" => {
+                let mut evidence = self.evidence.lock().unwrap_or_else(|e| e.into_inner());
+                evidence.refresh_batches();
+                evidence.state_rev()
+            }
+            "arp" => self
+                .arp
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .state_rev(),
-            "arp" => self.arp.lock().unwrap_or_else(|e| e.into_inner()).state_rev(),
             _ => 1,
         }
     }
@@ -630,6 +763,12 @@ pub fn request_run_sub_mode(sub_mode: &str) {
 pub fn take_pending_run_sub_mode() -> Option<String> {
     let slot = PENDING_RUN_SUB_MODE.get_or_init(|| Mutex::new(None));
     slot.lock().ok().and_then(|mut g| g.take())
+}
+
+/// Returns whether a Run tab sub-mode switch is still waiting to be applied by the UI.
+pub fn has_pending_run_sub_mode() -> bool {
+    let slot = PENDING_RUN_SUB_MODE.get_or_init(|| Mutex::new(None));
+    slot.lock().ok().is_some_and(|g| g.is_some())
 }
 
 /// Requests that Dora Skill Factory pre-select a specific scenario/skill ID when opened.

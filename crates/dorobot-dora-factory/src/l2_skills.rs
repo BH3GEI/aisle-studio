@@ -1217,3 +1217,257 @@ pub fn exec_visual_align_and_push(
     }
     Ok(())
 }
+
+// ============================================================================
+// L2 Skill 5B: `visual_open_drawer` (`tidybot.manip.visual_open_drawer`)
+// ============================================================================
+
+fn scan_for_elevated_color(
+    c: &mut impl L2ServiceClient,
+    color: &str,
+    center_z_world_m: f64,
+    reference_world: Option<XY>,
+) -> Result<(XY, XY, f64), String> {
+    // `vision::detect_objects_in_camera` projects onto `plane_z_base = obj_h * 0.5 - 0.036`.
+    // Adding +14 mm compensates for top-lit visible face centroid on a 36 mm tall pull bar.
+    let proj_h = ((center_z_world_m + 0.014) * 2.0).clamp(0.16, 1.10);
+    if let Some(hit) = perceive_floor_color(c, color, proj_h, reference_world)? {
+        return Ok(hit);
+    }
+    for (pan, tilt) in [
+        (0.28_f64, 0.36_f64),
+        (0.0, 0.36),
+        (0.22, 0.44),
+        (0.0, 0.48),
+        (0.36, 0.28),
+        (-0.22, 0.36),
+        (0.0, 0.24),
+    ] {
+        let _ = c.call_manip("head_look", json!({ "pan_rad": pan, "tilt_rad": tilt, "steps": 24 }))?;
+        if let Some(hit) = perceive_floor_color(c, color, proj_h, reference_world)? {
+            return Ok(hit);
+        }
+    }
+    Err(format!(
+        "scan_for_elevated_color({color}) at z={center_z_world_m:.3}m could not see drawer handle"
+    ))
+}
+
+/// Visually locates a closed lightweight plastic drawer's colored pull handle via onboard RGB,
+/// aligns the base & left gripper over the bar pocket, pinches the handle bar cleanly with zero
+/// cabinet contact, pulls the tray smoothly open along `-approach_yaw`, and verifies the real
+/// opening distance via post-pull onboard RGB detection.
+#[allow(clippy::too_many_arguments)]
+pub fn exec_visual_open_drawer(
+    c: &mut impl L2ServiceClient,
+    obstacles: &[L2Obstacle],
+    handle_color: &str,
+    handle_hint_xy: XY,
+    handle_z_m: f64,
+    approach_yaw_deg: f64,
+    pull_distance_m: f64,
+) -> Result<(XY, f64), String> {
+    const GRIP_HANDLE_OPEN_RAD: f64 = 0.06; // ~54 mm opening: clears 24 mm bar AND stays 34 mm clear of tray front wall
+    const GRIP_HANDLE_PINCH_RAD: f64 = 0.64; // firm compliant pinch on 24 mm handle bar
+    const TARGET_BX: f64 = 0.355;
+    const TARGET_BY: f64 = 0.175;
+
+    let (s, cs) = approach_yaw_deg.to_radians().sin_cos();
+    let fwd = [cs, s];
+    let left = [-s, cs];
+    let target_pull = pull_distance_m.clamp(0.14, 0.30);
+
+    let _ = c.call_manip("nav_posture", json!({ "steps": 55 }))?;
+    let stage_xy = [
+        handle_hint_xy[0] - fwd[0] * 0.60 - left[0] * TARGET_BY,
+        handle_hint_xy[1] - fwd[1] * 0.60 - left[1] * TARGET_BY,
+    ];
+    exec_safe_nav_corridor(c, obstacles, stage_xy, 0.30, 0.22)?;
+    exec_face_heading(c, approach_yaw_deg, 0.55)?;
+    let _ = c.call_manip("observe_posture", json!({ "steps": 55 }))?;
+    let _ = c.call_manip("head_look", json!({ "pan_rad": 0.28, "tilt_rad": 0.36, "steps": 24 }))?;
+
+    let (_, w_init, _) =
+        scan_for_elevated_color(c, handle_color, handle_z_m, Some(handle_hint_xy))
+            .or_else(|_| scan_for_elevated_color(c, handle_color, handle_z_m, None))?;
+    let mut ref_w = w_init;
+    let mut last_w = w_init;
+
+    for attempt in 0..2 {
+        // Closed-loop onboard RGB alignment so handle bar lands at base [0.355, 0.175]
+        // (base front bumper remains ~21 cm clear of cabinet and ~14 cm clear of handle).
+        let mut handle_b = [TARGET_BX, TARGET_BY];
+        for _ in 0..7 {
+            let (b, w, yaw) = scan_for_elevated_color(c, handle_color, handle_z_m, Some(ref_w))
+                .or_else(|_| scan_for_elevated_color(c, handle_color, handle_z_m, None))?;
+            ref_w = w;
+            handle_b = b;
+            if wrap_deg(approach_yaw_deg - yaw).abs() > 2.5 {
+                exec_face_heading(c, approach_yaw_deg, 0.45)?;
+                continue;
+            }
+            let dx = b[0] - TARGET_BX;
+            let dy = b[1] - TARGET_BY;
+            if (TARGET_BX - 0.014..=TARGET_BX + 0.016).contains(&b[0])
+                && (TARGET_BY - 0.016..=TARGET_BY + 0.016).contains(&b[1])
+            {
+                break;
+            }
+            if dy.abs() > 0.010 {
+                let _ = c.call_nav(
+                    "strafe_distance",
+                    json!({ "distance_m": clamp(dy * 0.92, -0.18, 0.18), "speed_m_s": 0.075 }),
+                )?;
+            }
+            if dx.abs() > 0.010 {
+                let _ = c.call_nav(
+                    "drive_distance",
+                    json!({ "distance_m": clamp(dx * 0.92, -0.18, 0.24), "speed_m_s": 0.085 }),
+                )?;
+            }
+        }
+        // Final fresh onboard RGB measurement right before descent.
+        let _ = c.call_manip("step", json!({ "steps": 8 }))?;
+        if let Ok((b_fresh, w_fresh, _)) =
+            scan_for_elevated_color(c, handle_color, handle_z_m, Some(ref_w))
+        {
+            handle_b = b_fresh;
+            ref_w = w_fresh;
+        }
+
+        // Plant right arm behind base as counterweight (matching `grasp_floor_object`) for <1° tilt.
+        let _ = c.call_manip(
+            "set_joints",
+            json!({
+                "values": {
+                    "right_j1_yaw": -2.55,
+                    "right_j2_pitch": 1.80,
+                    "right_j3_pitch": -1.55,
+                    "right_j4_pitch": -0.40,
+                    "right_j5_roll": 0.0,
+                    "right_j6_gripper": 0.40,
+                    "left_j6_gripper": GRIP_HANDLE_OPEN_RAD,
+                },
+                "steps": 60,
+                "settle_steps": 8,
+            }),
+        )?;
+
+        let bx = handle_b[0].clamp(0.320, 0.405);
+        let by = handle_b[1].clamp(0.135, 0.215);
+        let handle_z_base = (handle_z_m - 0.034).clamp(0.10, 0.44);
+        let hover_z_base = (handle_z_base + 0.085).min(0.52);
+
+        // First stage back clear of cabinet roof with directed `hook` orientation (`jaw = PI`):
+        // fixed rigid `left_finger_a` sits on the `+X` side (inside the handle pocket) while
+        // moving `left_finger_b` opens freely along `-X` into empty room air!
+        let _ = c.call_manip(
+            "move_arm_ik",
+            json!({
+                "target_xyz": [0.24, by, (handle_z_base + 0.14).min(0.54)],
+                "mode": "hook",
+                "cube_width_m": 0.024,
+                "jaw_close_yaw_base": std::f64::consts::PI,
+                "steps": 50,
+                "settle_steps": 6,
+                "gripper": GRIP_HANDLE_OPEN_RAD,
+            }),
+        )?;
+
+        // Pre-hook directly above the cyan pull bar.
+        let hov = c.call_manip(
+            "move_arm_ik",
+            json!({
+                "target_xyz": [bx, by, hover_z_base],
+                "mode": "hook_nearby",
+                "cube_width_m": 0.024,
+                "jaw_close_yaw_base": std::f64::consts::PI,
+                "steps": 45,
+                "settle_steps": 6,
+                "gripper": GRIP_HANDLE_OPEN_RAD,
+            }),
+        )?;
+        if !hov["ok"].as_bool().unwrap_or(false) {
+            return Err(format!(
+                "exec_visual_open_drawer pre-hook IK failed at [{bx:.3},{by:.3},{hover_z_base:.3}]: {hov}"
+            ));
+        }
+
+        // Descend straight down so fixed `left_finger_a` hooks into the 6.8 cm pocket behind the bar.
+        let desc = c.call_manip(
+            "move_arm_ik",
+            json!({
+                "target_xyz": [bx, by, handle_z_base],
+                "mode": "hook_nearby",
+                "cube_width_m": 0.024,
+                "jaw_close_yaw_base": std::f64::consts::PI,
+                "steps": 45,
+                "settle_steps": 8,
+                "gripper": GRIP_HANDLE_OPEN_RAD,
+            }),
+        )?;
+        if !desc["ok"].as_bool().unwrap_or(false) {
+            return Err(format!(
+                "exec_visual_open_drawer descend IK failed at [{bx:.3},{by:.3},{handle_z_base:.3}]: {desc}"
+            ));
+        }
+
+        // Pinch the handle bar firmly and pull straight backward along `-fwd`.
+        let _ = c.call_manip("close_gripper", json!({ "val": GRIP_HANDLE_PINCH_RAD }))?;
+        let _ = c.call_manip("step", json!({ "steps": 10 }))?;
+
+        let pulled_so_far = ((w_init[0] - ref_w[0]) * fwd[0] + (w_init[1] - ref_w[1]) * fwd[1]).max(0.0);
+        let remaining = (target_pull - pulled_so_far).clamp(0.08, 0.28);
+        // Add +35 mm slack take-up between fixed `left_finger_a` inside the pocket and the bar back face.
+        let pull_cmd = if attempt == 0 {
+            (target_pull + 0.035).clamp(0.18, 0.31)
+        } else {
+            (remaining + 0.035).clamp(0.09, 0.26)
+        };
+        let _ = c.call_nav(
+            "drive_distance",
+            json!({ "distance_m": -pull_cmd, "speed_m_s": 0.072 }),
+        )?;
+        let _ = sense_pose(c)?;
+
+        // Release bar cleanly, lift straight up clear of the handle, and back up.
+        let _ = c.call_manip("open_gripper", json!({ "val": GRIP_HANDLE_OPEN_RAD }))?;
+        let _ = c.call_manip("step", json!({ "steps": 10 }))?;
+        let _ = c.call_manip(
+            "move_arm_ik",
+            json!({
+                "target_xyz": [bx, by, (handle_z_base + 0.11).min(0.54)],
+                "mode": "hook_nearby",
+                "cube_width_m": 0.024,
+                "jaw_close_yaw_base": std::f64::consts::PI,
+                "steps": 45,
+                "settle_steps": 8,
+                "gripper": GRIP_HANDLE_OPEN_RAD,
+            }),
+        )?;
+        let _ = c.call_nav("drive_distance", json!({ "distance_m": -0.18, "speed_m_s": 0.11 }))?;
+        let _ = c.call_manip("observe_posture", json!({ "steps": 55 }))?;
+        let _ = c.call_manip("head_look", json!({ "pan_rad": 0.28, "tilt_rad": 0.36, "steps": 24 }))?;
+
+        // Re-detect the handle via live onboard RGB to verify true physical pull displacement!
+        if let Ok((_, w_after, _)) = scan_for_elevated_color(c, handle_color, handle_z_m, None) {
+            last_w = w_after;
+            ref_w = w_after;
+            let pulled = (w_init[0] - w_after[0]) * fwd[0] + (w_init[1] - w_after[1]) * fwd[1];
+            if pulled >= target_pull * 0.72 {
+                let _ = c.call_manip("nav_posture", json!({ "steps": 55 }))?;
+                return Ok((w_after, pulled));
+            }
+        }
+    }
+
+    let _ = c.call_manip("nav_posture", json!({ "steps": 55 }))?;
+    let pulled = (w_init[0] - last_w[0]) * fwd[0] + (w_init[1] - last_w[1]) * fwd[1];
+    if pulled >= 0.12 {
+        Ok((last_w, pulled))
+    } else {
+        Err(format!(
+            "exec_visual_open_drawer({handle_color}) only opened drawer by {pulled:.3}m (target {target_pull:.3}m)"
+        ))
+    }
+}

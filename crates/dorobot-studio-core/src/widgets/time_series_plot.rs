@@ -69,17 +69,17 @@ script_mod! {
 
             // Y-axis labels (left side)
             y_axis := View{
-                width: 48
+                width: 40
                 height: Fill
                 flow: Down
-                padding: Inset{left: 6. top: 6. bottom: 6.}
+                padding: Inset{left: 3. right: 2. top: 2. bottom: 2.}
 
                 show_bg: true
                 draw_bg +: {
                     dark_mode: instance(0.0)
                     pixel: fn() {
-                        let light_bg = vec4(0.949, 0.949, 0.969, 1.0)
-                        let dark_bg = vec4(0.110, 0.110, 0.118, 1.0)
+                        let light_bg = vec4(0.949, 0.955, 0.969, 1.0)
+                        let dark_bg = vec4(0.110, 0.118, 0.135, 1.0)
                         return mix(light_bg, dark_bg, self.dark_mode)
                     }
                 }
@@ -124,9 +124,15 @@ script_mod! {
                 draw_bg +: {
                     dark_mode: instance(0.0)
                     pixel: fn() {
-                        let light_bg = vec4(1.000, 1.000, 1.000, 1.0)
-                        let dark_bg = vec4(0.110, 0.110, 0.118, 1.0)
-                        return mix(light_bg, dark_bg, self.dark_mode)
+                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                        sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 3.0)
+                        let light_bg = vec4(0.976, 0.980, 0.988, 1.0)
+                        let dark_bg = vec4(0.098, 0.106, 0.125, 1.0)
+                        let light_edge = vec4(0.875, 0.894, 0.922, 1.0)
+                        let dark_edge = vec4(0.200, 0.220, 0.265, 1.0)
+                        sdf.fill_keep(mix(light_bg, dark_bg, self.dark_mode))
+                        sdf.stroke(mix(light_edge, dark_edge, self.dark_mode), 1.0)
+                        return sdf.result
                     }
                 }
             }
@@ -338,7 +344,7 @@ impl Widget for TimeSeriesPlot {
         self.plot_rect = plot_area.area().rect(cx);
 
         // Draw the waveforms on top of the plot area
-        if !self.channels.is_empty() && self.plot_rect.size.x > 10.0 && self.plot_rect.size.y > 10.0
+        if !self.channels.is_empty() && self.plot_rect.size.x > 10.0 && self.plot_rect.size.y > 8.0
         {
             self.draw_waveforms(cx);
             self.draw_playhead(cx);
@@ -609,8 +615,8 @@ impl TimeSeriesPlot {
             return;
         }
 
-        // Use full height with small padding
-        let padding = 6.0;
+        // Use full height with adaptive compact padding for dense multi-lane views
+        let padding = if rect.size.y < 52.0 { 3.0 } else { 5.0 };
         let draw_top = rect.pos.y + padding;
         let draw_height = rect.size.y - (padding * 2.0);
 
@@ -620,6 +626,7 @@ impl TimeSeriesPlot {
 
         let visible_start = self.time_range.0;
         let visible_end = self.time_range.1;
+        let stroke = if rect.size.y < 52.0 { 1.8 } else { 2.1 };
 
         // Draw each channel as a smooth continuous polyline using 2px interpolated steps
         // so sparse 20-30 Hz trajectories never break into chunky blocks or dropped segments.
@@ -661,7 +668,6 @@ impl TimeSeriesPlot {
                     let dy = y - py;
                     let dist = dx.hypot(dy);
                     let steps = (dist / 2.0).ceil().clamp(1.0, 64.0) as usize;
-                    let stroke = 2.2;
                     for s in 0..steps {
                         let t0 = s as f64 / steps as f64;
                         let t1 = (s + 1) as f64 / steps as f64;

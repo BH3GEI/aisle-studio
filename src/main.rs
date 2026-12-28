@@ -18,7 +18,7 @@ use dorobot_agent_bridge::{
 };
 use dorobot_plugin_aisle::{
     scene_editor::SceneEditorPaneWidgetRefExt, task_binding::TaskBindingWidgetRefExt,
-    trial_evidence::TrialEvidenceWidgetRefExt, AislePlugin,
+    trial_evidence::TrialEvidenceWidgetRefExt, AislePlugin, DoraFactoryPaneWidgetRefExt,
 };
 use dorobot_studio_core::{
     api::{
@@ -683,6 +683,10 @@ struct App {
     last_synced_editor_scene: Option<(String, u64)>,
     #[rust(1280.0)]
     window_width: f64,
+    #[rust(800.0)]
+    window_height: f64,
+    #[rust(400.0)]
+    applied_dock_extent: f64,
     /// How the header is laid out now: 0 tabs centred, 1 tabs moved left, 2 short brand, 3 no brand.
     #[rust]
     header_fit: u8,
@@ -710,7 +714,7 @@ struct App {
     #[rust]
     agent_open_override: Option<bool>,
     #[rust]
-    agent_dock_bottom: bool,
+    agent_dock_bottom: Option<bool>,
     #[rust]
     applied_dock_bottom: bool,
     #[rust]
@@ -1058,19 +1062,44 @@ impl App {
         }
     }
 
+    fn stoppable_work(&self, cx: &mut Cx) -> bool {
+        self.backend.aisle().is_some_and(|w| w.busy())
+            || self.agent_turn_in_flight()
+            || self
+                .ui
+                .dora_factory_pane(cx, ids!(aisle_run.dora_factory_pane))
+                .is_running()
+            || dorobot_studio_core::api::native_batch::is_active(
+                &dorobot_studio_core::runtime::user_data().join("aisle"),
+            )
+    }
+
+    fn dock_layout(&self) -> (bool, f64) {
+        let bottom = self.agent_dock_bottom.unwrap_or(self.window_width < 1100.0);
+        let extent = if bottom {
+            (self.window_height * 0.45).clamp(220.0, 248.0)
+        } else {
+            (self.window_width * 0.42).clamp(300.0, 400.0)
+        };
+        (bottom, extent)
+    }
+
     /// ADR 0003 D1: Push live semantic readiness indicators onto the 5 pipeline stage tabs.
     /// 0.0 = muted waiting, 1.0 = ok (green), 2.0 = next required (blue), 3.0 = warn/failed (amber), 4.0 = optional default ring.
     fn sync_pipeline_readiness(&self, cx: &mut Cx) {
         let Some(w) = self.backend.aisle() else {
             return;
         };
-        let turn_in_flight = self.agent_turn_in_flight();
+        let stoppable = self.stoppable_work(cx);
         let has_custom_scene = self.bound_status.is_some();
         let has_prepared = w.prepared.is_some();
-        let controller_matches = has_prepared
-            && w.plan["bound_task_sha256"].as_str() == self.bound_digest.as_deref();
-        let has_evidence = w.evidence["robot"].as_str() == Some(w.robot.name())
-            && w.evidence["task_success"].is_boolean();
+        let controller_matches =
+            has_prepared && w.plan["bound_task_sha256"].as_str() == self.bound_digest.as_deref();
+        let has_evidence = w.evidence["task_success"].is_boolean();
+        let current_run = has_evidence
+            && w.evidence["robot"].as_str() == Some(w.robot.name())
+            && w.prepared_digest()
+                .is_some_and(|digest| w.evidence["controller_hash"] == digest);
         let evidence_failed = has_evidence && w.evidence["task_success"] == false;
 
         let robot_st = 1.0_f64;
@@ -1093,9 +1122,9 @@ impl App {
         };
         let run_st = if !has_prepared || !controller_matches {
             0.0
-        } else if w.busy() {
+        } else if stoppable {
             2.0
-        } else if has_evidence {
+        } else if current_run {
             1.0
         } else {
             2.0
@@ -1118,7 +1147,6 @@ impl App {
             script_apply_eval!(cx, tab, {draw_bg +: {status: #(status)}});
         }
         // Stop All is offered while anything it stops is running: a job, or an agent turn.
-        let stoppable = w.busy() || turn_in_flight;
         self.ui
             .widget(cx, ids!(shell_stop_all))
             .set_visible(cx, stoppable);
@@ -1490,7 +1518,7 @@ impl App {
                     .unwrap_or("en0@0");
                 (
                     i18n::text(self.language, "Run read-only hardware preflight over DDS"),
-                    format!("{robot} · {ep}"),
+                    format!("{} · {ep}", pending.args["robot"].as_str().unwrap_or(robot)),
                     i18n::text(
                         self.language,
                         "Connects to live robot network (read-only telemetry; no motor commands)",
@@ -1558,6 +1586,49 @@ impl App {
         };
         let mut changed = false;
 
+        if let Some(w) = self.backend.aisle() {
+            bus.robot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .poll_preflight(w);
+        }
+
+        if let Some((tx, rev, commit, scene)) = self
+            .ui
+            .scene_editor_pane(cx, ids!(aisle_scene.composer))
+            .take_preview_choice()
+        {
+            let resolved = bus
+                .scene
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resolve_editor_preview(&tx, rev, commit, &scene);
+            if let Some(disp) = &self.security_dispatcher {
+                let outcome = match &resolved {
+                    Ok(_) if commit => format!("applied_by_operator:{tx}"),
+                    Ok(_) => format!("discarded_by_operator:{tx}"),
+                    Err(e) => format!("error:{e}"),
+                };
+                disp.audit_agent_event(
+                    "scene.resolve_preview",
+                    SafetyTier::DraftMutation,
+                    &outcome,
+                );
+            }
+            self.agent_feed.push(AgentFeedItem::Tool {
+                name: "scene.resolve_preview".into(),
+                warn: resolved.is_err(),
+                detail: match resolved {
+                    Ok(_) if commit => format!("Applied scene preview {tx}"),
+                    Ok(_) => format!("Discarded scene preview {tx}"),
+                    Err(e) => e.to_string(),
+                },
+            });
+            self.update_bound_status();
+            self.sync_scene_export_to_ui(cx);
+            changed = true;
+        }
+
         // 1. Check live ApprovalGate waiting entries from MCP socket or in-process calls.
         if let Some(disp) = &self.security_dispatcher {
             let waiting = disp.waiting_approvals();
@@ -1584,8 +1655,51 @@ impl App {
                 .stop_counter;
             if stop_n != self.last_stop_counter {
                 self.last_stop_counter = stop_n;
-                self.stop_agent_work();
+                self.stop_agent_work(cx);
                 self.backend.dispatch(Intent::Aisle(AisleAction::Stop));
+            }
+
+            // Apply explicit robot selections/fixture/calibration/preflight before shell.navigate
+            // so switching robots and navigating to a robot sub-mode in the same tick preserves
+            // the requested sub-mode.
+            let (selection, fixture, compact, reload, preflight_ep) = {
+                let mut robot = bus.robot.lock().unwrap_or_else(|e| e.into_inner());
+                let selection = std::mem::take(&mut robot.pending_selection).then_some(
+                    if robot.robot == "G1" {
+                        Robot::G1
+                    } else {
+                        Robot::Nano
+                    },
+                );
+                (
+                    selection,
+                    robot.pending_fixture.take(),
+                    robot.pending_compact.take(),
+                    std::mem::take(&mut robot.reload_calibration),
+                    robot.pending_preflight_endpoint.take(),
+                )
+            };
+            if let Some(r) = selection {
+                self.backend.dispatch(Intent::Aisle(AisleAction::Select(r)));
+                self.update_bound_status();
+            }
+            if let Some(value) = fixture {
+                self.backend
+                    .dispatch(Intent::Aisle(AisleAction::Fixture(value)));
+            }
+            if let Some(value) = compact {
+                self.backend
+                    .dispatch(Intent::Aisle(AisleAction::CompactVisuals(value)));
+            }
+            if reload {
+                self.backend
+                    .dispatch(Intent::Aisle(AisleAction::ReloadCalibration));
+            }
+            if let Some(ep) = preflight_ep {
+                let _ = self.run_authorized_effect(
+                    "robot.run_hardware_preflight",
+                    &serde_json::json!({ "endpoint": ep }),
+                );
             }
 
             // Navigation requested via `shell.navigate` (page + optional sub_mode)
@@ -1595,6 +1709,7 @@ impl App {
             };
             if desired_page != self.last_nav_page && !desired_page.is_empty() {
                 self.last_nav_page = desired_page.clone();
+                self.last_nav_sub_mode.clear();
                 self.navigate(&desired_page);
             }
             if !desired_sub.is_empty() && desired_sub != self.last_nav_sub_mode {
@@ -1619,7 +1734,22 @@ impl App {
                         }
                         _ => {}
                     }
+                } else {
+                    self.pages.select_sub_mode(&sub_lc, &mut self.backend);
                 }
+            }
+
+            // An inspect or replay request for any trial (standalone run or derived
+            // batch variant) must switch the visible Evidence selection to that trial.
+            let requested_trial_dir = self.backend.aisle().and_then(|w| {
+                bus.evidence
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_requested_trial_dir(w)
+            });
+            if let Some(dir) = requested_trial_dir {
+                self.backend
+                    .dispatch(Intent::Aisle(AisleAction::SelectTrialPath(dir)));
             }
 
             // SceneStore updates -> push live into Makepad 3D SceneEditorPane
@@ -1652,25 +1782,44 @@ impl App {
                 .unwrap_or_else(|e| e.into_inner())
                 .pending_prepare_request
                 .take();
-            if let Some((instruction, _provider, revise)) = prep {
+            let selected = bus
+                .task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending_revision
+                .take();
+            if let Some(index) = selected {
+                self.backend
+                    .dispatch(Intent::Aisle(AisleAction::SelectPlan(index)));
+            }
+            if let Some((instruction, provider, revise, onboard_rgb)) = prep {
                 self.update_bound_status();
                 self.backend.dispatch(Intent::Aisle(AisleAction::Prepare {
+                    onboard_rgb,
                     task: instruction,
-                    planner: AislePlanner::Reference,
+                    planner: match provider.as_str() {
+                        "reference" => AislePlanner::Reference,
+                        "octos" | "octos-deepseek" => AislePlanner::OctosDeepSeek,
+                        _ => AislePlanner::Codex, // uses the selected agent profile
+                    },
                     revise,
                 }));
             }
 
             // RunStore simulation start/stop -> dispatch to real Backend
-            let sim_act = bus
-                .run
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pending_sim_action
-                .take();
+            let (sim_act, tx) = {
+                let mut run = bus.run.lock().unwrap_or_else(|e| e.into_inner());
+                (run.pending_sim_action.take(), run.pending_sim_tx.take())
+            };
             if let Some(act) = sim_act {
                 if act == "start" {
+                    let idle = self.backend.aisle().is_some_and(|w| !w.busy());
                     self.backend.dispatch(Intent::Aisle(AisleAction::Run));
+                    if let (Some(tx), Some(w)) = (tx.filter(|_| idle), self.backend.aisle()) {
+                        if let Err(e) = w.record_control_launch(&tx) {
+                            eprintln!("Could not link trial to the control audit · {e}");
+                        }
+                    }
                 } else if act == "stop" {
                     self.reset_aisle_loop_state();
                     self.backend.dispatch(Intent::Aisle(AisleAction::Stop));
@@ -1683,33 +1832,31 @@ impl App {
                 }
             }
 
-            // RobotStore selection -> sync to Backend
-            let desired_robot = bus
-                .robot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .robot
-                .clone();
-            if let Some(w) = self.backend.aisle() {
-                let target_r = if desired_robot.eq_ignore_ascii_case("G1") {
-                    Robot::G1
-                } else {
-                    Robot::Nano
-                };
-                if w.robot != target_r {
-                    self.backend
-                        .dispatch(Intent::Aisle(AisleAction::Select(target_r)));
-                }
-            }
         } else {
             // Sync manual UI edits back into lifted stores so optimistic CAS detects manual edits!
-            if let Some(page) = self.pages.selected() {
-                self.last_nav_page = page.to_owned();
-                self.last_nav_sub_mode.clear();
-                bus.shell
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .sync_from_ui(page, "");
+            if !self.onboarding_open
+                && !self.replay
+                && !dorobot_studio_core::studio_state::has_pending_run_sub_mode()
+            {
+                if let Some(page) = self.pages.selected() {
+                    let mode = if page == "aisle_task" {
+                        match self.task_view {
+                            TaskView::Scene => "scene_binding",
+                            TaskView::Controller => "controller",
+                            TaskView::Skills => "skills",
+                        }
+                    } else {
+                        self.pages
+                            .selected_sub_mode(&self.backend)
+                            .unwrap_or("overview")
+                    };
+                    self.last_nav_page = page.to_owned();
+                    self.last_nav_sub_mode = mode.to_owned();
+                    bus.shell
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .sync_from_ui(page, mode);
+                }
             }
             if let Some(w) = self.backend.aisle() {
                 let rname = match w.robot {
@@ -1762,6 +1909,35 @@ impl App {
             self.persist_nexus_environment();
             self.update_bound_status();
             changed = true;
+        }
+
+        {
+            let mut robot = bus.robot.lock().unwrap_or_else(|e| e.into_inner());
+            dorobot_plugin_aisle::sync_robot_preview(cx, &self.ui, &mut robot);
+        }
+        if let Some(w) = self.backend.aisle() {
+            {
+                let mut robot = bus.robot.lock().unwrap_or_else(|e| e.into_inner());
+                robot.sync_calibration(&w.robot_calibration);
+                robot.sync_rendering(w.compact_visuals);
+            }
+            let ready = {
+                let mut task = bus.task.lock().unwrap_or_else(|e| e.into_inner());
+                task.sync_workbench(
+                    w,
+                    self.bound_digest.as_deref(),
+                    self.agent_profile.runtime.default_binary(),
+                );
+                task.prepared_controller_ready()
+            };
+            bus.run
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sync_workbench(w, ready);
+            bus.evidence
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sync_workbench(w);
         }
 
         let (current_task_rev, last_saved_task_id) = {
@@ -1927,7 +2103,13 @@ impl App {
 
     /// Stop All: the turn in flight ends, and every request still waiting for the operator is
     /// withdrawn (the host logs each one) and says so in its row.
-    fn stop_agent_work(&mut self) {
+    fn stop_agent_work(&mut self, cx: &mut Cx) {
+        let pane = self
+            .ui
+            .dora_factory_pane(cx, ids!(aisle_run.dora_factory_pane));
+        if pane.is_running() {
+            pane.stop_active_job();
+        }
         self.stop_agent_turn("Stop All");
         self.agent_rx = None;
         self.pending_native_actions.clear();
@@ -2002,25 +2184,58 @@ impl App {
                     warn: true,
                 });
             }
-            Ok(_) => {
+            Ok((result, _)) => {
+                let detail = self.run_authorized_effect(tool, &result);
                 self.agent_feed.push(AgentFeedItem::Tool {
                     name: format!("{tool}()"),
-                    detail: "host verified".into(),
+                    detail,
                     warn: false,
                 });
-                self.run_authorized_effect(tool);
             }
         }
     }
 
-    /// What the app itself does once the host has let a gated tool through.
-    fn run_authorized_effect(&mut self, tool: &str) {
-        if tool == "robot.run_hardware_preflight" {
-            self.backend.dispatch(Intent::Aisle(AisleAction::DevicePreflight(None)));
+    fn run_authorized_effect(&mut self, tool: &str, result: &serde_json::Value) -> String {
+        if tool != "robot.run_hardware_preflight" {
+            return "Approved once".into();
         }
+        if let Some(bus) = &self.control_bus {
+            bus.robot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending_preflight_endpoint = None;
+        }
+        let Some(endpoint) = result["endpoint"].as_str() else {
+            return "Device observation unavailable".into();
+        };
+        if self
+            .backend
+            .aisle()
+            .is_none_or(|w| w.busy() || w.robot != Robot::G1)
+        {
+            if let Some(bus) = &self.control_bus {
+                bus.robot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .preflight_unavailable();
+            }
+            return "Device observation unavailable while busy or without the selected G1".into();
+        }
+        self.backend
+            .dispatch(Intent::Aisle(AisleAction::DevicePreflight(Some(
+                endpoint.to_owned(),
+            ))));
+        if let (Some(bus), Some(w)) = (&self.control_bus, self.backend.aisle()) {
+            bus.robot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .watch_preflight(w);
+            return w.error.clone().unwrap_or_else(|| w.status.clone());
+        }
+        "Device observation unavailable".into()
     }
 
-    fn trigger_hardware_approval(&mut self) {
+    fn trigger_hardware_approval(&mut self, endpoint: &str) {
         let robot = self
             .backend
             .aisle()
@@ -2031,7 +2246,7 @@ impl App {
             .unwrap_or("Adora Nano");
         self.request_approval(
             "robot.run_hardware_preflight",
-            serde_json::json!({ "robot": robot, "endpoint": "en0@0" }),
+            serde_json::json!({ "robot": robot, "endpoint": endpoint }),
         );
     }
 
@@ -2134,14 +2349,14 @@ impl App {
             return;
         };
         match disp.dispatch_tool(&entry.tool, &entry.args, None, Some(&pending.request_id)) {
-            Ok(_) => {
+            Ok((result, _)) => {
                 self.set_approval_status(&pending.request_id, "Approved once");
+                let detail = self.run_authorized_effect(&entry.tool, &result);
                 self.agent_feed.push(AgentFeedItem::Tool {
                     name: format!("{}()", entry.tool),
-                    detail: "approved once · host verified".into(),
+                    detail,
                     warn: false,
                 });
-                self.run_authorized_effect(&entry.tool);
             }
             Err(err) => {
                 self.set_approval_status(&pending.request_id, "Approved, not run");
@@ -2371,6 +2586,14 @@ impl App {
         count
     }
 
+    fn scene_preview_message(&self) -> Option<String> {
+        let bus = self.control_bus.as_ref()?;
+        let store = bus.scene.lock().unwrap_or_else(|e| e.into_inner());
+        store.preview_id().map(|tx| {
+            format!("Scene preview {tx} is ready. Choose Apply proposal or Discard in Scene.")
+        })
+    }
+
     fn agent_add_object(&mut self, cx: &mut Cx, act: &serde_json::Value) -> Result<String, String> {
         let disp = self
             .security_dispatcher
@@ -2480,6 +2703,9 @@ impl App {
             )
             .map_err(|e| e.to_string())?;
         let count = self.sync_scene_export_to_ui(cx);
+        if let Some(message) = self.scene_preview_message() {
+            return Ok(message);
+        }
         self.agent_feed.push(AgentFeedItem::Tool {
             name: "nexus.add_object()".into(),
             detail: format!("{name} @ ({:.2}, {:.2}, {:.2})m · {count} obj", pos[0], pos[1], pos[2]),
@@ -2529,6 +2755,9 @@ impl App {
             )
             .map_err(|e| e.to_string())?;
         let _ = self.sync_scene_export_to_ui(cx);
+        if let Some(message) = self.scene_preview_message() {
+            return Ok(message);
+        }
         self.agent_feed.push(AgentFeedItem::Tool {
             name: "nexus.move_object()".into(),
             detail: format!("{target} → ({:.2}, {:.2}, {:.2})m", p[0], p[1], p[2]),
@@ -2615,6 +2844,9 @@ impl App {
             )
             .map_err(|e| e.to_string())?;
         let _ = self.sync_scene_export_to_ui(cx);
+        if let Some(message) = self.scene_preview_message() {
+            return Ok(message);
+        }
         let label = if targets.len() == 1 {
             targets[0].clone()
         } else {
@@ -2653,6 +2885,9 @@ impl App {
             )
             .map_err(|e| e.to_string())?;
         let count = self.sync_scene_export_to_ui(cx);
+        if let Some(message) = self.scene_preview_message() {
+            return Ok(message);
+        }
         self.agent_feed.push(AgentFeedItem::Tool {
             name: "nexus.remove_object()".into(),
             detail: format!("removed {target} · {count} left"),
@@ -2691,6 +2926,9 @@ impl App {
                 .map_err(|e| e.to_string())?;
         }
         let _ = self.sync_scene_export_to_ui(cx);
+        if let Some(message) = self.scene_preview_message() {
+            return Ok(message);
+        }
         self.agent_feed.push(AgentFeedItem::Tool {
             name: "nexus.clear_scene()".into(),
             detail: "0 objects".into(),
@@ -3253,6 +3491,7 @@ impl App {
             warn: false,
         });
         self.backend.dispatch(Intent::Aisle(AisleAction::Prepare {
+            onboard_rgb: None,
             task,
             planner,
             revise: false,
@@ -3335,10 +3574,13 @@ impl App {
                     }
                 } else if catalog {
                     focus = focus.fact("view", "experiment trials");
-                } else if self.backend.aisle().is_some_and(|w| w.evidence.as_object().is_some_and(|o| !o.is_empty())) {
-                    // Nothing to select here: the page shows the last run, which the request's
-                    // `last_run` state describes.
-                    focus = focus.fact("showing", "the last run");
+                } else if let Some(w) = self.backend.aisle() {
+                    if let Some(id) = w.selected.as_deref().and_then(|p| p.file_name()?.to_str()) {
+                        focus = focus.subject("trial", id);
+                        if let Some(robot) = w.evidence["robot"].as_str() {
+                            focus = focus.fact("recorded_robot", robot);
+                        }
+                    }
                 }
             }
         }
@@ -3394,7 +3636,7 @@ impl App {
         // prompt through the real live native stdio bridge so the agent reasons and emits AISLE_ACTIONs.
         if !self.agent_profile.connected {
             if lower.contains("hardware") || lower.contains("preflight") || lower.contains("dds") || prompt.contains("硬件") {
-                self.trigger_hardware_approval();
+                self.trigger_hardware_approval("en0@0");
                 self.persist_agent_session();
                 return;
             }
@@ -4575,6 +4817,7 @@ impl App {
                     self.aisle_loop_stage = 1;
                     self.navigate("aisle_task");
                     self.backend.dispatch(Intent::Aisle(AisleAction::Prepare {
+                        onboard_rgb: None,
                         task: AISLE_REFERENCE.into(),
                         planner: AislePlanner::Reference,
                         revise: false,
@@ -4732,7 +4975,7 @@ impl App {
                     return;
                 }
                 "hardware_preflight" => {
-                    self.trigger_hardware_approval();
+                    self.trigger_hardware_approval(act["endpoint"].as_str().unwrap_or("en0@0"));
                     return;
                 }
                 "start_simulation" => {
@@ -4768,6 +5011,7 @@ impl App {
                         self.navigate("aisle_task");
                         self.task_view = TaskView::Controller;
                         self.backend.dispatch(Intent::Aisle(AisleAction::Prepare {
+                            onboard_rgb: None,
                             task,
                             planner,
                             revise: false,
@@ -5117,6 +5361,7 @@ impl App {
                         AislePlanner::Codex
                     };
                     self.backend.dispatch(Intent::Aisle(AisleAction::Prepare {
+                        onboard_rgb: None,
                         task: repair_task,
                         planner,
                         revise: true,
@@ -5167,6 +5412,7 @@ impl App {
                             AislePlanner::Codex
                         };
                         self.backend.dispatch(Intent::Aisle(AisleAction::Prepare {
+                            onboard_rgb: None,
                             task: repair_task,
                             planner,
                             revise: true,
@@ -5678,11 +5924,14 @@ impl App {
             self.brand_full_w = self.brand_full_w.max(brand.size.x);
             self.header_lead = (brand.pos.x - left.pos.x).max(0.0);
         }
-        let busy = self.backend.aisle().is_some_and(|w| w.busy()) || self.agent_turn_in_flight();
+        let busy = self.stoppable_work(cx);
         let shown = [
             (ids!(shell_stop_all), busy),
             (ids!(agent_setup_btn), !self.replay),
-            (ids!(agent_toggle_btn), !self.replay && self.window_width >= 940.0),
+            (
+                ids!(agent_toggle_btn),
+                !self.replay && (!busy || self.window_width >= 940.0),
+            ),
             (ids!(back), self.replay),
             (ids!(lang_toggle), true),
             (ids!(theme_toggle), true),
@@ -5740,15 +5989,20 @@ impl App {
         frame::sync_nav_button(cx, &self.ui.widget(cx, ids!(agent_setup_btn)), self.onboarding_open, light);
         frame::sync_icon_button(cx, &self.ui.widget(cx, ids!(theme_toggle)), light);
 
-        let toggle_label = if self.window_width >= 1180.0 {
+        let toggle_label = if self.window_width < 940.0 {
+            "AI".to_owned()
+        } else if self.window_width >= 1180.0 {
             format!("{} ⌘J", i18n::text(self.language, "Agent"))
         } else {
             i18n::text(self.language, "Agent")
         };
-        self.ui.button(cx, ids!(agent_toggle_btn)).set_text(cx, &toggle_label);
+        self.ui
+            .button(cx, ids!(agent_toggle_btn))
+            .set_text(cx, &toggle_label);
+        let show_agent = !self.replay && (!self.stoppable_work(cx) || self.window_width >= 940.0);
         self.ui
             .widget(cx, ids!(agent_toggle_btn))
-            .set_visible(cx, !self.replay && self.window_width >= 940.0);
+            .set_visible(cx, show_agent);
         self.sync_header_fit(cx);
         let mut toggle_w = self.ui.widget(cx, ids!(agent_toggle_btn));
         let on_f = if open { 1.0 } else { 0.0 };
@@ -5771,20 +6025,19 @@ impl App {
             );
         }
 
-        // Responsive layout: on narrow windows (< 1180px), automatically dock the Studio Agent
-        // panel to the bottom so the 3D URDF Preview and Scene viewport never get crushed!
-        let effective_dock_bottom = self.agent_dock_bottom || self.window_width < 1180.0;
-        if self.applied_dock_bottom != effective_dock_bottom {
+        // ADR 0003 D2. Auto-dock below 1100 px until the operator chooses a side.
+        let (effective_dock_bottom, extent) = self.dock_layout();
+        if self.applied_dock_bottom != effective_dock_bottom || self.applied_dock_extent != extent {
             self.applied_dock_bottom = effective_dock_bottom;
+            self.applied_dock_extent = extent;
             let mut split = self.ui.widget(cx, ids!(shell_split));
             let mut slot = self.ui.widget(cx, ids!(agent_pane_slot));
             if effective_dock_bottom {
-                let bottom_h = if self.window_width < 1180.0 { 184.0 } else { 224.0 };
                 script_apply_eval!(cx, split, {flow: mod.turtle.Down});
-                script_apply_eval!(cx, slot, {width: mod.turtle.Fill height: #(bottom_h)});
+                script_apply_eval!(cx, slot, {width: mod.turtle.Fill height: #(extent)});
             } else {
                 script_apply_eval!(cx, split, {flow: mod.turtle.Right});
-                script_apply_eval!(cx, slot, {width: 400.0 height: mod.turtle.Fill});
+                script_apply_eval!(cx, slot, {width: #(extent) height: mod.turtle.Fill});
             }
         }
 
@@ -5800,9 +6053,19 @@ impl App {
                 "aisle_run" => i18n::text(self.language, "Run"),
                 _ => i18n::text(self.language, "Evidence"),
             };
-            let robot_name = self.backend.aisle().map_or("Adora Nano", |w| match w.robot {
-                Robot::Nano => "Adora Nano",
-                Robot::G1 => "Unitree G1",
+            let replay_selected = page_id == "aisle_evidence"
+                && self.pages.selected_sub_mode(&self.backend) == Some("trial_mode");
+            let robot_name = self.backend.aisle().map_or("Adora Nano", |w| {
+                let name = if replay_selected {
+                    w.evidence["robot"].as_str().unwrap_or(w.robot.name())
+                } else {
+                    w.robot.name()
+                };
+                if name == "G1" {
+                    "Unitree G1"
+                } else {
+                    "Adora Nano"
+                }
             });
             let profile_badge = if connected {
                 format!(
@@ -5980,6 +6243,7 @@ impl App {
                 cx,
                 &PanelContext {
                     backend: &self.backend,
+                    control_bus: self.control_bus.as_deref(),
                     rig_editing: false,
                     show_help: false,
                     show_details: false,
@@ -6000,8 +6264,36 @@ impl App {
             .set_visible(cx, !composer_chrome);
         if !composer_chrome {
             if let Some(w) = self.backend.aisle() {
-                let raw_msg = if w.status.is_empty() { "Ready" } else { &w.status };
-                let msg = localize_shell_status(self.language, raw_msg);
+                let page = self.pages.selected();
+                let stale_completion = w.status.starts_with("Completed · ")
+                    && !w.busy()
+                    && match w.status.rsplit(" · ").next() {
+                        Some("prepare") => page != Some("aisle_task"),
+                        Some("scene" | "device-preflight" | "calibrate") => {
+                            page != Some("aisle_robot")
+                        }
+                        Some("run") => !matches!(page, Some("aisle_run" | "aisle_evidence")),
+                        Some("export") => page != Some("aisle_evidence"),
+                        _ => false,
+                    };
+                let raw_msg = if w.status.is_empty() || stale_completion {
+                    "Ready"
+                } else {
+                    &w.status
+                };
+                let msg = if !w.busy()
+                    && dorobot_studio_core::api::native_batch::is_active(
+                        &dorobot_studio_core::runtime::user_data().join("aisle"),
+                    ) {
+                    if self.language == Language::Chinese {
+                        "批量实验运行中"
+                    } else {
+                        "Batch running"
+                    }
+                    .to_owned()
+                } else {
+                    localize_shell_status(self.language, raw_msg)
+                };
                 self.ui.label(cx, ids!(shell_status)).set_text(cx, &msg);
                 let scene_ctx = self
                     .bound_status
@@ -6020,11 +6312,31 @@ impl App {
                 } else {
                     i18n::text(self.language, "Controller not ready")
                 };
-                let mode_label = i18n::text(self.language, if self.dark { "Dark" } else { "Light" });
-                self.ui.label(cx, ids!(shell_context)).set_text(
-                    cx,
-                    &format!("·  {} · {} · {} · {}", w.robot.name(), scene_ctx, ctrl_ctx, mode_label),
-                );
+                let mode_label =
+                    i18n::text(self.language, if self.dark { "Dark" } else { "Light" });
+                let replay_robot = w.evidence["robot"].as_str().filter(|_| {
+                    page == Some("aisle_evidence")
+                        && self.pages.selected_sub_mode(&self.backend) == Some("trial_mode")
+                });
+                let context = if let Some(robot) = replay_robot {
+                    let label = if self.language == Language::Chinese {
+                        "回放"
+                    } else {
+                        "Replay"
+                    };
+                    format!("·  {label} · {robot} · {mode_label}")
+                } else {
+                    format!(
+                        "·  {} · {} · {} · {}",
+                        w.robot.name(),
+                        scene_ctx,
+                        ctrl_ctx,
+                        mode_label
+                    )
+                };
+                self.ui
+                    .label(cx, ids!(shell_context))
+                    .set_text(cx, &context);
             }
         }
         self.sync_pipeline_readiness(cx);
@@ -6071,12 +6383,36 @@ impl App {
             let controller = self.task_view == TaskView::Controller;
             let binding = self.task_view == TaskView::Scene;
             self.ui.widget(cx, ids!(aisle_task.next_run)).set_visible(cx, controller);
-            self.ui.widget(cx, ids!(aisle_task.task_ribbon_sep)).set_visible(cx, controller);
-            self.ui.widget(cx, ids!(aisle_task.task_ribbon_actions)).set_visible(cx, controller);
-            frame::set_button_enabled(cx, &self.ui.widget(cx, ids!(aisle_task.next_run)), has_prepared && controller_matches);
-            self.ui.widget(cx, ids!(aisle_task.binding_stale)).set_visible(cx, controller && has_prepared && !controller_matches);
-            self.ui.widget(cx, ids!(aisle_task.project_task)).set_visible(cx, binding);
-            self.ui.widget(cx, ids!(aisle_task.row)).set_visible(cx, controller);
+            // The duplicate shortcuts are also in the Task menu. Reserve room
+            // for Open Run in either language, including a right-docked agent.
+            let (bottom, width) = self.dock_layout();
+            let task_width = self.window_width
+                - if self.agent_visible() && !bottom {
+                    width
+                } else {
+                    0.0
+                };
+            let shortcuts = controller && task_width >= 940.0;
+            self.ui
+                .widget(cx, ids!(aisle_task.task_ribbon_sep))
+                .set_visible(cx, shortcuts);
+            self.ui
+                .widget(cx, ids!(aisle_task.task_ribbon_actions))
+                .set_visible(cx, shortcuts);
+            frame::set_button_enabled(
+                cx,
+                &self.ui.widget(cx, ids!(aisle_task.next_run)),
+                has_prepared && controller_matches,
+            );
+            self.ui
+                .widget(cx, ids!(aisle_task.binding_stale))
+                .set_visible(cx, controller && has_prepared && !controller_matches);
+            self.ui
+                .widget(cx, ids!(aisle_task.project_task))
+                .set_visible(cx, binding);
+            self.ui
+                .widget(cx, ids!(aisle_task.row))
+                .set_visible(cx, controller);
             let light_task = frame::light_mode();
             for (id, view) in [
                 (ids!(aisle_task.task_controller) as &[LiveId], TaskView::Controller),
@@ -7051,14 +7387,32 @@ impl MatchEvent for App {
             return;
         }
         if self.ui.button(cx, ids!(shell_stop_all)).clicked(actions) {
-            self.stop_agent_work();
+            self.stop_agent_work(cx);
+            self.reset_aisle_loop_state();
             if let Some(bus) = &self.control_bus {
-                bus.run.lock().unwrap_or_else(|e| e.into_inner()).stop_all_runs();
+                bus.arp
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .trigger_emergency_stop("shell.stop_all");
+                {
+                    let mut run = bus.run.lock().unwrap_or_else(|e| e.into_inner());
+                    run.stop_all_runs();
+                    // UI dispatches AisleAction::Stop synchronously below; clear pending_sim_action
+                    // so subsequent control-bus runs are not wedged waiting on an unconsumed invalidation.
+                    run.pending_sim_action = None;
+                }
                 self.last_stop_counter = bus
                     .shell
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .trigger_stop_all();
+            } else {
+                dorobot_studio_core::api::native_batch::stop_all(
+                    &dorobot_studio_core::runtime::user_data().join("aisle"),
+                );
+            }
+            if let Some(disp) = &self.security_dispatcher {
+                disp.audit_agent_event("shell.stop_all", SafetyTier::ReadOnly, "operator_clicked");
             }
             self.backend.dispatch(Intent::Aisle(AisleAction::Stop));
             self.sync(cx);
@@ -7340,7 +7694,7 @@ impl MatchEvent for App {
                 return;
             }
             AgentPaneAction::ToggleDock => {
-                self.agent_dock_bottom = !self.agent_dock_bottom;
+                self.agent_dock_bottom = Some(!self.applied_dock_bottom);
                 self.agent_open_override = Some(true);
                 self.sync(cx);
                 return;
@@ -7662,8 +8016,24 @@ impl MatchEvent for App {
             self.toggle_theme(cx);
             return;
         }
-        if self.ui.button(cx, ids!(aisle_task.next_run)).clicked(actions)
-            || self.ui.button(cx, ids!(aisle_robot.run_preflight_trial)).clicked(actions) {
+        if self
+            .ui
+            .button(cx, ids!(aisle_task.next_run))
+            .clicked(actions)
+            || self
+                .ui
+                .button(cx, ids!(aisle_robot.run_preflight_trial))
+                .clicked(actions)
+        {
+            if self
+                .backend
+                .aisle()
+                .is_some_and(|w| w.workers_open && !w.busy())
+            {
+                self.backend
+                    .dispatch(Intent::Aisle(AisleAction::Workers(false)));
+            }
+            dorobot_studio_core::studio_state::request_run_sub_mode("prepared");
             self.navigate("aisle_run");
         } else if self.ui.button(cx, ids!(aisle_run.dora_open_evidence)).clicked(actions) {
             self.backend.dispatch(Intent::Aisle(AisleAction::RefreshHistory {
@@ -7686,20 +8056,74 @@ impl MatchEvent for App {
                     .open_by_name(cx, &name);
             }
             self.navigate("aisle_scene");
-        } else if self.ui.button(cx, ids!(aisle_robot.next_scene)).clicked(actions)
-            || self.ui.button(cx, ids!(aisle_run.check_scene)).clicked(actions)
-            || self.ui.button(cx, ids!(aisle_run.review_scene_empty)).clicked(actions)
-            || self.ui.button(cx, ids!(aisle_task.project_task.open_scene_btn)).clicked(actions) {
-            self.navigate("aisle_scene");
-        } else if self.ui.button(cx, ids!(aisle_run.check_robot)).clicked(actions)
-            || self.ui.button(cx, ids!(aisle_run.review_robot_empty)).clicked(actions) {
-            self.navigate("aisle_robot");
-        } else if self.ui.button(cx, ids!(aisle_task.skill_evolve_rsi)).clicked(actions)
-            || self.ui.button(cx, ids!(aisle_task.open_skill_factory)).clicked(actions)
-            || self.ui.button(cx, ids!(aisle_task.task_ribbon_rsi)).clicked(actions)
-            || self.ui.drop_down(cx, ids!(aisle_task.task_menu)).selected(actions) == Some(5)
+        } else if self
+            .ui
+            .button(cx, ids!(aisle_robot.next_scene))
+            .clicked(actions)
+            || self
+                .ui
+                .button(cx, ids!(aisle_run.check_scene))
+                .clicked(actions)
+            || self
+                .ui
+                .button(cx, ids!(aisle_run.review_scene_empty))
+                .clicked(actions)
+            || self
+                .ui
+                .button(cx, ids!(aisle_task.project_task.open_scene_btn))
+                .clicked(actions)
         {
-            self.ui.drop_down(cx, ids!(aisle_task.task_menu)).set_selected_item(cx, 0);
+            self.navigate("aisle_scene");
+        } else if self
+            .ui
+            .button(cx, ids!(aisle_run.check_robot))
+            .clicked(actions)
+            || self
+                .ui
+                .button(cx, ids!(aisle_run.review_robot_empty))
+                .clicked(actions)
+        {
+            self.navigate("aisle_robot");
+        } else if self
+            .ui
+            .button(cx, ids!(aisle_task.skill_evolve_rsi))
+            .clicked(actions)
+        {
+            if let Some(scenario_id) =
+                dorobot_studio_core::studio_state::take_pending_dora_factory_scenario()
+            {
+                if self
+                    .backend
+                    .aisle()
+                    .is_some_and(|w| w.workers_open && !w.busy())
+                {
+                    self.backend
+                        .dispatch(Intent::Aisle(AisleAction::Workers(false)));
+                }
+                dorobot_studio_core::studio_state::request_dora_action(
+                    dorobot_studio_core::studio_state::PendingDoraAction::RerunLiveSkill {
+                        scenario_id,
+                    },
+                );
+                self.navigate("aisle_run");
+            }
+        } else if self
+            .ui
+            .button(cx, ids!(aisle_task.open_skill_factory))
+            .clicked(actions)
+            || self
+                .ui
+                .button(cx, ids!(aisle_task.task_ribbon_rsi))
+                .clicked(actions)
+            || self
+                .ui
+                .drop_down(cx, ids!(aisle_task.task_menu))
+                .selected(actions)
+                == Some(5)
+        {
+            self.ui
+                .drop_down(cx, ids!(aisle_task.task_menu))
+                .set_selected_item(cx, 0);
             dorobot_studio_core::studio_state::request_run_sub_mode("dora_factory");
             self.navigate("aisle_run");
         } else if self.ui.button(cx, ids!(aisle_task.open_skill_library)).clicked(actions) {
@@ -7878,13 +8302,18 @@ impl MatchEvent for App {
                 play.toggle_room_view(cx, self.backend.playback());
             }
         } else {
-            let open = ["replay", "previous_change", "current_change"]
-                .iter()
-                .any(|name| {
-                    self.ui
-                        .button(cx, &[live_id!(aisle_evidence), LiveId::from_str(name)])
-                        .clicked(actions)
-                });
+            let open = [
+                "replay",
+                "ev_ribbon_export",
+                "previous_change",
+                "current_change",
+            ]
+            .iter()
+            .any(|name| {
+                self.ui
+                    .button(cx, &[live_id!(aisle_evidence), LiveId::from_str(name)])
+                    .clicked(actions)
+            });
             if open {
                 // Only a click that opens a dataset switches to Replay. The backend stays on
                 // its Play screen after an earlier open, so leave that screen before asking:
@@ -7926,9 +8355,14 @@ impl AppMain for App {
     }
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
         if let Event::WindowGeomChange(geom) = event {
-            let w = geom.new_geom.inner_size.x;
-            if w > 0.0 && (self.window_width - w).abs() > 1.0 {
-                self.window_width = w;
+            let size = geom.new_geom.inner_size;
+            if size.x > 0.0
+                && size.y > 0.0
+                && ((self.window_width - size.x).abs() >= 1.0
+                    || (self.window_height - size.y).abs() >= 1.0)
+            {
+                self.window_width = size.x;
+                self.window_height = size.y;
                 if self.started {
                     self.sync(cx);
                 }
@@ -8142,7 +8576,7 @@ impl App {
                                 (ids!(aisle_task.skill_filter_baseline), "开发者视图：查看底层 Dora 节点、SPEC 包、基础自检与 SHA-256 校验码", "Developer view: Dora services, SPEC packages, baselines & SHA-256", TooltipPosition::Bottom),
                                 (ids!(aisle_task.skill_use), "开发者操作：手动将所选资产锁定套用到当前任务", "Developer action: pin selected asset to current task", TooltipPosition::Bottom),
                                 (ids!(aisle_task.skill_clear), "取消手动锁定，恢复当前任务的默认策略生成", "Restore default task policy synthesis", TooltipPosition::Bottom),
-                                (ids!(aisle_task.skill_evolve_rsi), "跳转到「运行 → 自动学习与验收」直接体验此示例的 3D 回放或复测", "Open this example in Run -> Learn & Verify for 3D replay or re-test", TooltipPosition::Bottom),
+                                (ids!(aisle_task.skill_evolve_rsi), "在仿真管理中运行所选示例", "Run the selected example in Sim Manager", TooltipPosition::Bottom),
                                 (ids!(aisle_task.skill_refresh), "重新扫描示例项目与已验证策略", "Rescan examples and verified policies", TooltipPosition::Bottom),
                             ]);
                         }
@@ -8206,9 +8640,9 @@ impl App {
                             (ids!(aisle_evidence.qa_signoff_mode), "注册正式验收测试集并由审批人签署真机发布许可", "Register formal held-out test suites and sign off release handoff", TooltipPosition::Bottom),
                             (ids!(aisle_evidence.evaluation_mode), "导入并校验批量仿真包（batch.json），支持与基线对比", "Verify and compare candidate batch evaluation archives (batch.json)", TooltipPosition::Bottom),
                             (ids!(aisle_evidence.device_mode), "通过 DDS 遥测接口对真机进行只读硬件预检（不发送运动指令）", "Run read-only DDS telemetry preflight against hardware (zero motor commands)", TooltipPosition::Bottom),
-                            (ids!(aisle_evidence.ev_view_both), "同屏并排显示 3D 回放与目标接触曲线", "Show 3D replay and curve side by side", TooltipPosition::Bottom),
-                            (ids!(aisle_evidence.ev_view_video), "全宽显示 3D 回放画面", "Full-width 3D replay view", TooltipPosition::Bottom),
-                            (ids!(aisle_evidence.ev_view_curve), "全宽显示任务指标曲线", "Full-width metric curve view", TooltipPosition::Bottom),
+                            (ids!(aisle_evidence.ev_view_both), "2×2 四分屏回放（双机位 3D + 全关节波形 + 验收报告）", "2×2 quad replay (dual 3D cameras + multi-joint telemetry + verdict)", TooltipPosition::Bottom),
+                            (ids!(aisle_evidence.ev_view_video), "单屏全宽显示主 3D 回放画面", "Full-width single 3D replay view", TooltipPosition::Bottom),
+                            (ids!(aisle_evidence.ev_view_curve), "全高展开五泳道同步关节波形与验收报告", "Full-height synchronized joint telemetry and report", TooltipPosition::Bottom),
                             (ids!(aisle_evidence.ev_replay.cam_0), "操作员 3/4 透视视角（支持鼠标拖拽旋转、滚轮缩放）", "Operator 3/4 camera (drag to orbit, scroll to zoom)", TooltipPosition::Bottom),
                             (ids!(aisle_evidence.ev_replay.cam_1), "正上方俯视视角，便于观察全局路径与障碍物", "Top-down overview camera", TooltipPosition::Bottom),
                             (ids!(aisle_evidence.ev_replay.cam_2), "侧面轮廓视角，便于观察抓放高度与底盘倾角", "Side profile camera", TooltipPosition::Bottom),

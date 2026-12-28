@@ -540,13 +540,13 @@ pub fn load_single_skill_as_arp_capability(
         .as_str()
         .map(PathBuf::from);
 
-    let (runtime_engine, entrypoint_path) = if arch_raw.to_ascii_lowercase().contains("mujoco") {
+    let (runtime_engine, entrypoint_path) = if l2_df.is_file() || arch_raw.to_ascii_lowercase().contains("l2") {
+        ("dora-l2".to_owned(), l2_df.display().to_string())
+    } else if arch_raw.to_ascii_lowercase().contains("mujoco") {
         let ep = runner_script
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| sk_dir.join("skill.json").display().to_string());
         ("mujoco".to_owned(), ep)
-    } else if l2_df.is_file() || arch_raw.to_ascii_lowercase().contains("l2") {
-        ("dora-l2".to_owned(), l2_df.display().to_string())
     } else if l1_df.is_file() {
         ("dora-l1".to_owned(), l1_df.display().to_string())
     } else {

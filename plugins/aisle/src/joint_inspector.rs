@@ -205,10 +205,11 @@ impl Panel {
                 self.label(cx, ids!(joint_bounds_hi), &format!("{hi:.2} {unit}"));
             }
         }
-        if let Some(mut view) = self.root.robot_view(cx, ids!(robot)).borrow_mut() {
-            let visible = view.control_highlights();
-            if visible.first().map(|(name, _)| name.as_str()) != selected {
-                let joints: Vec<String> = selected.into_iter().map(str::to_owned).collect();
+        let desired = selected.map(str::to_owned);
+        if self.last_inspector_highlight != desired {
+            self.last_inspector_highlight = desired.clone();
+            if let Some(mut view) = self.root.robot_view(cx, ids!(robot)).borrow_mut() {
+                let joints: Vec<String> = desired.into_iter().collect();
                 view.set_joint_highlights(cx, &joints, &[]);
             }
         }

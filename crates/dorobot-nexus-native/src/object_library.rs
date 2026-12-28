@@ -625,6 +625,34 @@ pub const BUILTIN_OBJECT_LIBRARY: &[ObjectLibraryPreset] = &[
         cloth_grid: None,
     },
     ObjectLibraryPreset {
+        id: "plastic_drawer_cabinet",
+        label: "Lightweight Plastic Drawer Cabinet",
+        label_zh: "轻便塑料抽屉柜体",
+        category: "furniture",
+        shape: NexusObjectShape::Mesh,
+        default_dims_m: [0.46, 0.58, 0.36],
+        default_color: "#DCE6F0",
+        mass_kg: 3.5,
+        friction: 0.12,
+        movable: false,
+        grasp_width_m: 0.0,
+        cloth_grid: None,
+    },
+    ObjectLibraryPreset {
+        id: "plastic_drawer_tray",
+        label: "Lightweight Sliding Plastic Drawer",
+        label_zh: "轻便塑料抽屉盒",
+        category: "furniture",
+        shape: NexusObjectShape::HollowBin,
+        default_dims_m: [0.42, 0.50, 0.146],
+        default_color: "#EEF4FA",
+        mass_kg: 0.10,
+        friction: 0.12,
+        movable: true,
+        grasp_width_m: 0.024,
+        cloth_grid: None,
+    },
+    ObjectLibraryPreset {
         id: "coffee_table",
         label: "4-Leg Coffee Table",
         label_zh: "四脚木茶几",
@@ -923,6 +951,96 @@ pub fn furniture_colliders(asset_id: &str, dims_m: [f64; 3]) -> Vec<NexusBoxColl
                     name: "tray_side_r".into(),
                     center_m: [tray_cx, -(tray_y - tw) * 0.5, tray_z0 + tray_h * 0.5],
                     size_m: [tray_w, tw, tray_h],
+                },
+            ]
+        }
+        "plastic_drawer_cabinet" => {
+            // Canonical frame: lightweight plastic cabinet shell open along +X.
+            // Smooth lower plinth shelf at z=lower_h, side guide rails, back stop, and top roof
+            // that covers a closed drawer and acts as an anti-tip upper rail when pulled open.
+            let lower_h = (dz * 0.472).clamp(0.12, 0.22);
+            let top_t = (dz * 0.068).clamp(0.018, 0.028);
+            let wall_t = (dy * 0.038).clamp(0.016, 0.024);
+            vec![
+                NexusBoxCollider {
+                    name: "cabinet_plinth".into(),
+                    center_m: [0.0, 0.0, lower_h * 0.5],
+                    size_m: [dx, dy, lower_h],
+                },
+                NexusBoxCollider {
+                    name: "cabinet_top".into(),
+                    center_m: [0.0, 0.0, dz - top_t * 0.5],
+                    size_m: [dx, dy, top_t],
+                },
+                NexusBoxCollider {
+                    name: "cabinet_back".into(),
+                    center_m: [-dx * 0.5 + wall_t * 0.5, 0.0, dz * 0.5],
+                    size_m: [wall_t, dy, dz],
+                },
+                NexusBoxCollider {
+                    name: "cabinet_side_l".into(),
+                    center_m: [0.0, (dy - wall_t) * 0.5, dz * 0.5],
+                    size_m: [dx, wall_t, dz],
+                },
+                NexusBoxCollider {
+                    name: "cabinet_side_r".into(),
+                    center_m: [0.0, -(dy - wall_t) * 0.5, dz * 0.5],
+                    size_m: [dx, wall_t, dz],
+                },
+            ]
+        }
+        "plastic_drawer_tray" => {
+            // Canonical frame: lightweight molded plastic 5-wall hollow drawer tray with a
+            // protruding U-shaped front pull handle along +X (5.6 cm finger pocket behind bar).
+            let wt = 0.016f64.min((dx.min(dy) * 0.12).max(0.012));
+            let ft = wt.min(dz * 0.25);
+            let inner_dy = (dy - 2.0 * wt).max(0.06);
+            let strut_len = 0.068;
+            let bar_thick = 0.024;
+            let bar_h = 0.036;
+            let bar_w = (dy * 0.34).clamp(0.12, 0.18);
+            let strut_y = bar_w * 0.5 - 0.008;
+            let hz = (dz * 0.58).clamp(0.045, dz - 0.024);
+            vec![
+                NexusBoxCollider {
+                    name: "tray_floor".into(),
+                    center_m: [0.0, 0.0, ft * 0.5],
+                    size_m: [dx, dy, ft],
+                },
+                NexusBoxCollider {
+                    name: "tray_back".into(),
+                    center_m: [-dx * 0.5 + wt * 0.5, 0.0, dz * 0.5],
+                    size_m: [wt, inner_dy, dz],
+                },
+                NexusBoxCollider {
+                    name: "tray_front".into(),
+                    center_m: [dx * 0.5 - wt * 0.5, 0.0, dz * 0.5],
+                    size_m: [wt, inner_dy, dz],
+                },
+                NexusBoxCollider {
+                    name: "tray_side_l".into(),
+                    center_m: [0.0, (dy - wt) * 0.5, dz * 0.5],
+                    size_m: [dx, wt, dz],
+                },
+                NexusBoxCollider {
+                    name: "tray_side_r".into(),
+                    center_m: [0.0, -(dy - wt) * 0.5, dz * 0.5],
+                    size_m: [dx, wt, dz],
+                },
+                NexusBoxCollider {
+                    name: "handle_strut_l".into(),
+                    center_m: [dx * 0.5 + strut_len * 0.5, strut_y, hz],
+                    size_m: [strut_len, 0.014, 0.026],
+                },
+                NexusBoxCollider {
+                    name: "handle_strut_r".into(),
+                    center_m: [dx * 0.5 + strut_len * 0.5, -strut_y, hz],
+                    size_m: [strut_len, 0.014, 0.026],
+                },
+                NexusBoxCollider {
+                    name: "handle_bar".into(),
+                    center_m: [dx * 0.5 + strut_len + bar_thick * 0.5, 0.0, hz],
+                    size_m: [bar_thick, bar_w, bar_h],
                 },
             ]
         }
@@ -2403,6 +2521,48 @@ pub fn generate_procedural_mesh(
             push_box_to_mesh(&mut mesh, [tray_x1 + 0.014, 0.0, tray_z0 + tray_h * 0.54], [0.014, dy * 0.24, 0.016], brass);
             return Some(mesh);
         }
+        "plastic_drawer_cabinet" => {
+            // Frosted lightweight polypropylene cabinet frame (open front along +X) matching colliders.
+            let lower_h = (dz * 0.472).clamp(0.12, 0.22);
+            let top_t = (dz * 0.068).clamp(0.018, 0.028);
+            let wall_t = (dy * 0.038).clamp(0.016, 0.024);
+            let trim_col = shade(col, 0.88);
+            let rail_col = shade(col, 0.94);
+            push_box_to_mesh(&mut mesh, [0.0, 0.0, -dz * 0.5 + lower_h * 0.5], [dx, dy, lower_h], col);
+            push_box_to_mesh(&mut mesh, [0.0, 0.0, dz * 0.5 - top_t * 0.5], [dx, dy, top_t], shade(col, 1.05));
+            push_box_to_mesh(&mut mesh, [-dx * 0.5 + wall_t * 0.5, 0.0, 0.0], [wall_t, dy, dz], shade(col, 0.84));
+            push_box_to_mesh(&mut mesh, [0.0, (dy - wall_t) * 0.5, 0.0], [dx, wall_t, dz], rail_col);
+            push_box_to_mesh(&mut mesh, [0.0, -(dy - wall_t) * 0.5, 0.0], [dx, wall_t, dz], rail_col);
+            // Recessed lower drawer decorative front panel
+            push_box_to_mesh(&mut mesh, [dx * 0.5 + 0.002, 0.0, -dz * 0.5 + lower_h * 0.48], [0.006, dy * 0.86, lower_h * 0.78], trim_col);
+            return Some(mesh);
+        }
+        "plastic_drawer_tray" => {
+            // Molded lightweight frosted-white plastic drawer box + vivid cyan ergonomic pull handle.
+            let cols = furniture_colliders("plastic_drawer_tray", dims_m);
+            let floor_col = shade(col, 0.90);
+            let wall_col = col;
+            let front_col = shade(col, 1.04);
+            let handle_col = [20u8, 200, 216]; // vivid #14C8D8 cyan grip bar for exact onboard RGB localization
+            let strut_col = [196u8, 206, 218]; // neutral frosted gray standoffs so RGB centroid lands dead-center on bar
+            for sub in &cols {
+                let c = [
+                    sub.center_m[0] as f32,
+                    sub.center_m[1] as f32,
+                    sub.center_m[2] as f32 - dz * 0.5,
+                ];
+                let s = [sub.size_m[0] as f32, sub.size_m[1] as f32, sub.size_m[2] as f32];
+                let sc = match sub.name.as_str() {
+                    "tray_floor" => floor_col,
+                    "tray_front" => front_col,
+                    "handle_bar" => handle_col,
+                    "handle_strut_l" | "handle_strut_r" => strut_col,
+                    _ => wall_col,
+                };
+                push_box_to_mesh(&mut mesh, c, s, sc);
+            }
+            return Some(mesh);
+        }
         _ => {}
     }
 
@@ -2601,14 +2761,15 @@ pub fn hydrate_environment(env: &mut NexusEnvironment, base_dir: Option<&Path>) 
         if obj.shape == NexusObjectShape::SoftCloth && obj.cloth_grid.is_none() {
             obj.cloth_grid = Some([3, 3]);
         }
-        if obj.shape == NexusObjectShape::HollowBin && obj.colliders.is_empty() {
-            obj.colliders = hollow_bin_colliders(obj.dimensions_m, 0.022);
-        } else if obj.colliders.is_empty() {
+        if obj.colliders.is_empty() {
             if let Some(aid) = obj.asset_id.as_deref() {
                 let fc = furniture_colliders(aid, obj.dimensions_m);
                 if !fc.is_empty() {
                     obj.colliders = fc;
                 }
+            }
+            if obj.colliders.is_empty() && obj.shape == NexusObjectShape::HollowBin {
+                obj.colliders = hollow_bin_colliders(obj.dimensions_m, 0.022);
             }
         }
 
@@ -3720,7 +3881,12 @@ mod tests {
     #[test]
     fn all_movable_presets_fit_adora_nano_gripper() {
         for preset in BUILTIN_OBJECT_LIBRARY {
-            if !preset.movable || preset.shape == NexusObjectShape::SoftCloth {
+            if !preset.movable
+                || matches!(
+                    preset.shape,
+                    NexusObjectShape::SoftCloth | NexusObjectShape::HollowBin
+                )
+            {
                 continue;
             }
             let min_xy = preset.default_dims_m[0].min(preset.default_dims_m[1]);

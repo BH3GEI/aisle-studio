@@ -15,10 +15,34 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+/// Shared worker registry loader backed by `DOROBOT_AISLE_WORKERS`, used by
+/// the worker drawer, experiment editor and control service. Return names only.
+pub fn registered_worker_aliases() -> Result<Vec<String>, String> {
+    let mut aliases = vec!["local".to_string()];
+    if let Some(path) = std::env::var_os("DOROBOT_AISLE_WORKERS") {
+        let bytes = std::fs::read(Path::new(&path))
+            .map_err(|e| format!("Cannot open worker registry: {e}"))?;
+        let data: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Cannot parse worker registry: {e}"))?;
+        aliases.extend(
+            data.as_object()
+                .ok_or("Invalid worker registry")?
+                .keys()
+                .filter(|n| *n != "local")
+                .cloned(),
+        );
+    }
+    Ok(aliases)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RecordingChannels {
     pub joint_count: usize,
     pub sample_count: usize,
+    pub dt_s: f64,
+    pub sample_steps: Vec<u64>,
+    pub video_steps: Vec<u64>,
+    pub warmup_steps: u64,
     pub fps: u32,
     pub duration_s: f64,
     /// Stacked multi-joint series: `(joint_name, Vec<(time_s, value)>)`.
@@ -31,23 +55,31 @@ pub struct RecordingChannels {
 }
 
 impl RecordingChannels {
-    /// Sample scalar value of `(time, val)` series nearest to `time_s`.
+    /// Never present a measurement made after the displayed frame.
     pub fn sample_at(series: &[(f64, f64)], time_s: f64) -> Option<f64> {
-        if series.is_empty() {
+        let pos = series.partition_point(|(t, _)| *t <= time_s);
+        pos.checked_sub(1).map(|i| series[i].1)
+    }
+
+    pub fn frame_at_time(&self, time_s: f64) -> Option<usize> {
+        if self.video_steps.is_empty() {
             return None;
         }
-        let pos = series.partition_point(|(t, _)| *t < time_s);
-        let idx = if pos == 0 {
-            0
-        } else if pos >= series.len() {
-            series.len() - 1
-        } else if (series[pos].0 - time_s).abs() < (time_s - series[pos - 1].0).abs() {
-            pos
-        } else {
-            pos - 1
-        };
-        Some(series[idx].1)
+        // Select the first displayed frame that can show this sample.
+        // Snap within f32::EPSILON so f32-serialized dt_s (e.g. G1 0.005) does not skip exact ticks.
+        let eps = (time_s.abs() * f64::from(f32::EPSILON)).max(1e-9);
+        let pos = self
+            .video_steps
+            .partition_point(|&tick| (tick as f64) * self.dt_s + eps < time_s);
+        Some(pos.min(self.video_steps.len() - 1))
     }
+}
+
+fn ordered_ticks(ticks: impl Iterator<Item = Option<u64>>) -> Vec<u64> {
+    ticks
+        .collect::<Option<Vec<_>>>()
+        .filter(|steps| steps.windows(2).all(|pair| pair[0] <= pair[1]))
+        .unwrap_or_default()
 }
 
 /// Loads ALL captured robot joint & action channels from `recording.json` grouped into
@@ -84,8 +116,14 @@ pub fn load_recording_channels(trial_dir: &Path) -> Option<RecordingChannels> {
                 .unwrap_or_else(|| si as f64 / fps as f64)
         })
         .collect();
-    let t0 = times.first().copied().unwrap_or(0.0);
-    let times: Vec<f64> = times.into_iter().map(|t| (t - t0).max(0.0)).collect();
+    let sample_steps = ordered_ticks(picked_idxs.iter().map(|&i| samples[i]["step"].as_u64()));
+    let video_steps = ordered_ticks(
+        doc["video_steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(Value::as_u64),
+    );
     let duration_s = times.last().copied().unwrap_or(0.0).max(0.1);
 
     let wheel_idxs: Vec<usize> = joints
@@ -157,6 +195,10 @@ pub fn load_recording_channels(trial_dir: &Path) -> Option<RecordingChannels> {
     Some(RecordingChannels {
         joint_count: joints.len(),
         sample_count: n,
+        dt_s,
+        sample_steps,
+        video_steps,
+        warmup_steps: doc["warmup_steps"].as_u64().unwrap_or_default(),
         fps,
         duration_s,
         left_arm,
@@ -561,13 +603,55 @@ impl TargetMotion {
         }
     }
 }
+/// The native pickup runner consumes rgb_only. The separate onboard_context
+/// setting supplies images to a planner and cannot change simulation perception.
+fn set_controller_perception(doc: &mut Value, requested: Option<bool>) -> io::Result<()> {
+    match doc["kind"].as_str() {
+        Some("table-transfer") if doc["robot"] == "Nano" => {
+            let existing = doc["rgb_only"] == true
+                || !(doc["table_perception"].is_null() || doc["table_perception"] == false);
+            let enabled = requested.unwrap_or(existing);
+            if requested.is_some() && !doc["spec_skill"].is_null() && enabled != existing {
+                return Err(io::Error::other(
+                    "Cannot override perception on a pinned skill",
+                ));
+            }
+            if !enabled
+                && existing
+                && !(doc["table_perception"].is_null() || doc["table_perception"] == false)
+            {
+                return Err(io::Error::other(
+                    "This controller requires onboard table perception",
+                ));
+            }
+            doc["rgb_only"] = Value::Bool(enabled);
+            doc["perception_mode"] = Value::from(if enabled { "onboard_rgb" } else { "scene" });
+        }
+        Some("visual-approach") if doc["robot"] == "Nano" => {
+            if requested == Some(false) {
+                return Err(io::Error::other("Visual approach requires onboard RGB"));
+            }
+            doc["perception_mode"] = Value::from("onboard_rgb");
+        }
+        _ if requested == Some(true) => {
+            return Err(io::Error::other(
+                "Onboard RGB requires a Nano table transfer or visual approach",
+            ))
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub enum Action {
     Select(Robot),
+    SetNexusArena(String),
     Prepare {
         task: String,
         planner: Planner,
         revise: bool,
+        onboard_rgb: Option<bool>,
     },
     /// Prepare a controller immediately from the currently pinned unified Skill Registry entry.
     PreparePinnedSkill,
@@ -582,6 +666,7 @@ pub enum Action {
     ToggleOnboardContext,
     EditRoom(bool),
     ImportCalibration(PathBuf),
+    ReloadCalibration,
     ClearCalibration,
     ImportRoom {
         source: String,
@@ -612,6 +697,7 @@ pub enum Action {
     CustomLayout(String),
     OlderPlan,
     NewerPlan,
+    SelectPlan(usize),
     Run,
     Pause,
     Resume,
@@ -626,6 +712,7 @@ pub enum Action {
     Previous,
     Next,
     SelectTrial(usize),
+    SelectTrialPath(PathBuf),
     Open,
     Export,
     ExportChange(RevisionSide),
@@ -707,7 +794,7 @@ impl WorkerAction {
 fn read(path: &Path, name: &str) -> Option<Value> {
     serde_json::from_slice(&fs::read(path.join(name)).ok()?).ok()
 }
-fn save_selection(root: &Path, name: &str, value: &Value) -> io::Result<()> {
+pub(crate) fn save_selection(root: &Path, name: &str, value: &Value) -> io::Result<()> {
     fs::create_dir_all(root)?;
     let mut temporary = tempfile::NamedTempFile::new_in(root)?;
     serde_json::to_writer(temporary.as_file_mut(), value)?;
@@ -1074,6 +1161,25 @@ pub fn bound_task_file(root: &Path, sha: &str) -> Option<PathBuf> {
     (format!("{:x}", Sha256::digest(&bytes)) == sha).then_some(path)
 }
 
+/// The approval sheet and the subscriber must identify exactly the same endpoint.
+pub fn parse_device_endpoint(endpoint: &str) -> io::Result<(String, u8)> {
+    let endpoint = endpoint.trim();
+    let (name, domain) = endpoint.split_once('@').unwrap_or((endpoint, "0"));
+    let domain = domain.parse::<u8>().ok().filter(|d| *d <= 232);
+    if name.is_empty()
+        || name.starts_with('-')
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+        || domain.is_none()
+    {
+        return Err(io::Error::other(
+            "Enter a network interface and a DDS domain between 0 and 232, for example en0@0.",
+        ));
+    }
+    Ok((name.to_owned(), domain.unwrap()))
+}
+
 type NativeHandle = std::thread::JoinHandle<io::Result<()>>;
 
 enum JobRunner {
@@ -1212,6 +1318,7 @@ enum RoomRequest {
 }
 pub struct Workbench {
     pub robot: Robot,
+    pub nexus_arena: String,
     pub task: String,
     pub status: String,
     pub error: Option<String>,
@@ -1224,6 +1331,9 @@ pub struct Workbench {
     pub prepared: Option<PathBuf>,
     prepared_sha256: Option<String>,
     pub trace: Vec<f32>,
+    pub trace_steps: Vec<u64>,
+    pub recording_channels: Option<Arc<RecordingChannels>>,
+    pub trace_is_tracking_error: bool,
     pub live: Option<PathBuf>,
     pub revisions: Vec<PathBuf>,
     pub controller_diff: Option<Value>,
@@ -1285,7 +1395,7 @@ impl Default for Workbench {
     }
 }
 impl Workbench {
-    fn with_root(root: PathBuf) -> Self {
+    pub fn with_root(root: PathBuf) -> Self {
         let layout_seed = read(&root, "layout-seed.json")
             .and_then(|v| v.as_u64())
             .and_then(|value| u32::try_from(value).ok());
@@ -1296,6 +1406,7 @@ impl Workbench {
         };
         let mut w = Self {
             robot: Robot::Nano,
+            nexus_arena: super::dora_factory::nexus_arena_url(),
             task: REFERENCE.into(),
             status: initial_status.into(),
             error: None,
@@ -1308,6 +1419,9 @@ impl Workbench {
             prepared: None,
             prepared_sha256: None,
             trace: Vec::new(),
+            trace_steps: Vec::new(),
+            recording_channels: None,
+            trace_is_tracking_error: false,
             live: None,
             revisions: Vec::new(),
             controller_diff: None,
@@ -1383,7 +1497,10 @@ impl Workbench {
                     w.remember_preflight(&path);
                 } else if name.ends_with("-export") {
                     let export = read(&path, "export.json");
-                    if let Some(trial) = export.as_ref().and_then(|v| v["trial"].as_str()) {
+                    if let Some(trial) = export
+                        .as_ref()
+                        .and_then(|v| v["trial_rel"].as_str().or_else(|| v["trial"].as_str()))
+                    {
                         w.exports.insert(w.root.join(trial), path.join("dataset"));
                     }
                 }
@@ -1400,9 +1517,21 @@ impl Workbench {
                     w.history
                         .iter()
                         .find(|path| path.file_name().and_then(|v| v.to_str()) == Some(name))
+                        .cloned()
+                        .or_else(|| {
+                            let rel = Path::new(name);
+                            let safe = !rel.is_absolute()
+                                && rel
+                                    .components()
+                                    .all(|c| matches!(c, std::path::Component::Normal(_)));
+                            if !safe {
+                                return None;
+                            }
+                            let candidate = w.root.join(rel);
+                            (candidate.is_dir() && !candidate.is_symlink()).then_some(candidate)
+                        })
                 })
-                .or_else(|| w.history.last())
-                .cloned();
+                .or_else(|| w.history.last().cloned());
             if let Some(path) = selected {
                 w.select_run(path);
                 if w.evidence["robot"] == "G1" {
@@ -1458,19 +1587,25 @@ impl Workbench {
                 discovered.push(path);
             }
         }
-        if discovered.is_empty() {
-            return false;
+        let added = !discovered.is_empty();
+        if added {
+            self.history.extend(discovered);
+            self.history.sort();
         }
-        discovered.sort();
-        let newest = discovered.last().cloned();
-        self.history.extend(discovered);
-        self.history.sort();
-        if !self.running_local_trial() && (select_newest || self.selected.is_none()) {
-            if let Some(path) = newest {
+        // A background scan can discover a result before Open Evidence is
+        // clicked. Explicit selection must still consider that result.
+        if !self.busy() && (select_newest || self.selected.is_none()) {
+            if let Some(path) = self
+                .history
+                .last()
+                .cloned()
+                .filter(|p| self.selected.as_ref() != Some(p))
+            {
                 self.select_run(path);
+                return true;
             }
         }
-        true
+        added
     }
     pub fn last_page(&self) -> Option<String> {
         read(&self.root, "last-page.json")?.as_str().map(str::to_owned)
@@ -1487,8 +1622,20 @@ impl Workbench {
     pub fn running_local_trial(&self) -> bool {
         self.job.as_ref().is_some_and(|job| job.op == "run")
     }
+    pub fn record_control_launch(&self, tx: &str) -> io::Result<()> {
+        if let Some(job) = self.job.as_ref().filter(|job| job.op == "run") {
+            let controller = self
+                .prepared
+                .as_deref()
+                .ok_or_else(|| io::Error::other("Missing prepared controller"))?;
+            super::native_batch::record_launch(&job.dir, Some(tx), controller)?;
+        }
+        Ok(())
+    }
     pub fn can_pause_run(&self) -> bool {
-        self.job.as_ref().is_some_and(|job| job.can_pause())
+        // A pinned skill runs outside the in-process integrator. Its stop token
+        // can terminate the child, but cannot pause its physics clock.
+        self.plan["kind"] != "dora-skill" && self.job.as_ref().is_some_and(|job| job.can_pause())
     }
     pub fn is_run_paused(&self) -> bool {
         self.job.as_ref().is_some_and(|job| job.is_paused())
@@ -1497,6 +1644,12 @@ impl Workbench {
         self.job
             .as_ref()
             .is_some_and(|job| job.op == "device-preflight")
+    }
+    pub fn active_preflight_dir(&self) -> Option<&Path> {
+        self.job
+            .as_ref()
+            .filter(|j| j.op == "device-preflight")
+            .map(|j| j.dir.as_path())
     }
     fn select_room(&mut self, selection: Value) {
         self.room_path = selection["revision"]
@@ -1708,6 +1861,33 @@ impl Workbench {
         Ok(())
     }
 
+    /// Read the same pinned room as Run, even when the browser's default
+    /// selection is an unrelated example or no Dora scenario exists for G1.
+    pub fn prepared_environment(&self) -> Option<dorobot_nexus_native::NexusEnvironment> {
+        let controller = self.prepared.as_ref()?;
+        if let Some(path) = super::native_batch::bound_task_source(&self.root, controller).ok()? {
+            let task: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+            Some(dorobot_nexus_native::nexus_environment_from_bound_task_value(&task))
+        } else {
+            let room = self.root.join("nexus-env.json");
+            if room.is_file() {
+                serde_json::from_slice(&fs::read(room).ok()?).ok()
+            } else {
+                Some(dorobot_nexus_native::NexusEnvironment::default())
+            }
+        }
+    }
+
+    pub fn preview_floor_z(&self) -> Option<f32> {
+        match self.robot {
+            Robot::Nano => Some(0.0),
+            Robot::G1 => urdf_rs::read_file(self.robot.model())
+                .ok()
+                .as_ref()
+                .map(dorobot_nexus_native::g1_standing::compute_g1_floor_z),
+        }
+    }
+
     pub fn prepared_digest(&self)->Option<&str>{self.prepared_sha256.as_deref()}
     pub fn revision_index(&self) -> Option<usize> {
         self.revisions
@@ -1838,22 +2018,30 @@ impl Workbench {
         } else {
             compare_transfer(&self.history, &path, &self.evidence, None)
         };
-        self.comparison = self
-            .history
-            .iter()
-            .rev()
-            .filter(|p| *p < &path)
-            .filter_map(|p| read(p, "result.json"))
-            .find(|v| {
-                ["robot", "model_hash", "fixture", "joint", "requested_delta"]
-                    .iter()
-                    .all(|k| v[*k] == self.evidence[*k])
-            })
-            .and_then(|v| {
-                Some(self.evidence["measured_delta"].as_f64()? - v["measured_delta"].as_f64()?)
-            });
+        self.comparison = if matches!(
+            self.evidence["kind"].as_str(),
+            Some("table-transfer" | "visual-approach")
+        ) || self.evidence["placed_count"].is_u64()
+            || self.evidence["final_distance_m"].is_f64()
+        {
+            None
+        } else {
+            self.history
+                .iter()
+                .rev()
+                .filter(|p| *p < &path)
+                .filter_map(|p| read(p, "result.json"))
+                .find(|v| {
+                    ["robot", "model_hash", "fixture", "joint", "requested_delta"]
+                        .iter()
+                        .all(|k| v[*k] == self.evidence[*k])
+                })
+                .and_then(|v| {
+                    Some(self.evidence["measured_delta"].as_f64()? - v["measured_delta"].as_f64()?)
+                })
+        };
         let is_transfer = self.evidence["kind"] == "table-transfer";
-        let mut trace: Vec<f32> = read(&path, "trajectory.json")
+        let (ticks, mut trace): (Vec<_>, Vec<f32>) = read(&path, "trajectory.json")
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default()
             .iter()
@@ -1869,16 +2057,31 @@ impl Workbench {
                         .or_else(|| r["distance_m"].as_f64())
                         .or_else(|| r["table_contacts"].as_f64())
                 }
-                .map(|x| x as f32)
+                .map(|x| (r["step"].as_u64(), x as f32))
             })
-            .collect();
-        if trace.is_empty() {
-            if let Some(ch) = load_recording_channels(&path) {
-                trace = ch.tracking_err.into_iter().map(|(_, v)| v as f32).collect();
+            .unzip();
+        self.trace_steps = ordered_ticks(ticks.into_iter());
+        self.recording_channels = load_recording_channels(&path).map(Arc::new);
+        self.trace_is_tracking_error = false;
+        if let Some(ch) = &self.recording_channels {
+            if trace.is_empty() {
+                trace = ch.tracking_err.iter().map(|&(_, v)| v as f32).collect();
+                self.trace_steps = ch.sample_steps.clone();
+                self.trace_is_tracking_error = true;
             }
         }
         self.trace = trace;
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let saved_key = if path.parent() == Some(self.root.as_path()) {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+        } else {
+            path.strip_prefix(&self.root)
+                .ok()
+                .and_then(|p| p.to_str())
+                .map(str::to_owned)
+        };
+        if let Some(name) = saved_key {
             let temporary = self
                 .root
                 .join(format!("selected-trial.{}.tmp", std::process::id()));
@@ -1890,19 +2093,18 @@ impl Workbench {
         self.load_preflight();
     }
     fn start_preflight(&mut self, endpoint: Option<String>) -> io::Result<()> {
-        self.device_endpoint = if let Some(endpoint) = endpoint {
-            let (name, domain) = endpoint
-                .trim()
-                .split_once('@')
-                .unwrap_or((endpoint.trim(), "0"));
-            let domain = domain.parse::<u8>().ok().filter(|d| *d <= 232);
-            if name.is_empty() || domain.is_none() {
-                return Err(io::Error::other("Enter a network interface and a DDS domain between 0 and 232, for example en0@0."));
-            }
-            Some((name.to_owned(), domain.unwrap()))
-        } else {
-            None
-        };
+        self.preflight = Value::Null;
+        if endpoint.is_some()
+            && (self.robot != Robot::G1
+                || self.evidence["robot"] != "G1"
+                || self.evidence["kind"] != "standing-inspection"
+                || self.evidence["task_success"] != true)
+        {
+            return Err(io::Error::other(
+                "External DDS observation requires a successful G1 standing trial",
+            ));
+        }
+        self.device_endpoint = endpoint.as_deref().map(parse_device_endpoint).transpose()?;
         self.launch("device-preflight", Planner::Reference, None)
     }
 
@@ -1917,8 +2119,13 @@ impl Workbench {
         robot_name: &str,
         dir: &Path,
         running_status: &str,
+        onboard_rgb: Option<bool>,
     ) -> Option<io::Result<()>> {
-        if std::env::var("DOROBOT_USE_PYTHON_WORKER").as_deref() == Ok("1") {
+        // The Rust check below only verifies local files. An explicitly requested
+        // device observation needs the read-only DDS subscriber in the worker.
+        if (op == "device-preflight" && self.device_endpoint.is_some())
+            || std::env::var("DOROBOT_USE_PYTHON_WORKER").as_deref() == Ok("1")
+        {
             return None;
         }
         if op == "compare-observations" {
@@ -2051,31 +2258,27 @@ impl Workbench {
                 let skill_studio = studio_root.clone();
                 let skill_robot = robot.clone();
                 let active_bound_sha_for_dora = active_bound_sha.clone();
-                let attach_camera_profile = move |dir: &Path, spec_skill: Option<Value>| {
-                    let ctrl_path = dir.join("controller.json");
-                    if let Ok(raw) = fs::read_to_string(&ctrl_path) {
-                        if let Ok(mut doc) = serde_json::from_str::<Value>(&raw) {
-                            let mut dirty = false;
-                            if let Some(lock) = spec_skill {
-                                doc["spec_skill"] = lock;
-                                dirty = true;
-                            }
-                            if robot_cal.is_object() {
-                                doc["robot_camera_profile"] = robot_cal.clone();
-                                dirty = true;
-                            }
-                            if let Some(sha) = &active_bound_sha {
-                                doc["bound_task_sha256"] = Value::String(sha.clone());
-                                dirty = true;
-                            }
-                            if dirty {
-                                if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
-                                    let _ = fs::write(&ctrl_path, bytes);
-                                }
-                            }
+                let finish_controller =
+                    move |dir: &Path, spec_skill: Option<Value>| -> io::Result<()> {
+                        // Only publish a selectable revision after all requested settings and
+                        // the scene pin have been written. An unfinished file is never indexed.
+                        let path = dir.join("controller.json");
+                        let pending = dir.join("controller.pending");
+                        fs::rename(&path, &pending)?;
+                        let mut doc: Value = serde_json::from_slice(&fs::read(&pending)?)?;
+                        if let Some(lock) = spec_skill {
+                            doc["spec_skill"] = lock;
                         }
-                    }
-                };
+                        if robot_cal.is_object() {
+                            doc["robot_camera_profile"] = robot_cal.clone();
+                        }
+                        if let Some(sha) = &active_bound_sha {
+                            doc["bound_task_sha256"] = Value::String(sha.clone());
+                        }
+                        set_controller_perception(&mut doc, onboard_rgb)?;
+                        fs::write(&pending, serde_json::to_vec_pretty(&doc)?)?;
+                        fs::rename(pending, path)
+                    };
                 let agent_stop = dorobot_agent_bridge::TurnStop::default();
                 let agent_stop_worker = agent_stop.clone();
                 let handle = std::thread::Builder::new()
@@ -2102,10 +2305,21 @@ impl Workbench {
                                     .as_str()
                                     .or_else(|| pkg["scenario_id"].as_str())
                                     .unwrap_or("Dora Skill");
+                                let scenario_path = pkg["scenario_path"].as_str()
+                                    .ok_or_else(||io::Error::other("The pinned skill is missing its scenario"))?;
+                                let scenario_bytes = fs::read(scenario_path)?;
+                                let scenario: Value = serde_json::from_slice(&scenario_bytes)?;
+                                if scenario["id"] != pkg["scenario_id"] {
+                                    return Err(io::Error::other("Pinned skill and scenario differ"));
+                                }
                                 let mut doc = serde_json::json!({
                                     "kind": "dora-skill",
                                     "robot": robot,
-                                    "task": if task.trim().is_empty() { skill_title } else { task.as_str() },
+                                    "title": skill_title,
+                                    "scenario_id": pkg["scenario_id"],
+                                    "scenario_sha256": dorobot_nexus_native::sha256_bytes(&scenario_bytes),
+                                    "task": scenario["instruction"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(skill_title),
+                                    "operator_instruction": task,
                                     "provider": pkg["outer_agent"].as_str().unwrap_or("dora-1.1.0"),
                                     "policy_model": format!("Dora 1.1.0 · {skill_title}"),
                                     "model_hash": inspection.model_hash,
@@ -2117,7 +2331,7 @@ impl Workbench {
                                 let bytes = serde_json::to_vec_pretty(&doc)
                                     .map_err(|e| io::Error::other(e.to_string()))?;
                                 fs::write(run_dir.join("controller.json"), bytes)?;
-                                attach_camera_profile(&run_dir, None);
+                                finish_controller(&run_dir, None)?;
                                 return Ok(());
                             }
                             if kind == "builtin-baseline" && planner == Planner::Reference {
@@ -2156,7 +2370,7 @@ impl Workbench {
                                         )?;
                                     }
                                 }
-                                attach_camera_profile(&run_dir, spec_skill);
+                                finish_controller(&run_dir, spec_skill)?;
                                 return Ok(());
                             }
                         }
@@ -2188,7 +2402,7 @@ impl Workbench {
                                     None, None,
                                 )?;
                             }
-                            attach_camera_profile(&run_dir, spec_skill);
+                            finish_controller(&run_dir, spec_skill)?;
                             return Ok(());
                         }
                         // Unified coding-agent AISLE prepare/revise loop via `AgentRunSpec::read_only_from_profile`
@@ -2273,7 +2487,7 @@ impl Workbench {
                                 surfs,
                                 proposal.rationale,
                             )?;
-                            attach_camera_profile(&run_dir, spec_skill);
+                            finish_controller(&run_dir, spec_skill)?;
                             return Ok(());
                         }
                         if is_nano_visual_approach {
@@ -2310,7 +2524,7 @@ impl Workbench {
                                 standoff,
                                 rationale,
                             )?;
-                            attach_camera_profile(&run_dir, spec_skill);
+                            finish_controller(&run_dir, spec_skill)?;
                             return Ok(());
                         }
                         if is_g1_standing {
@@ -2351,7 +2565,7 @@ impl Workbench {
                                 trunk_yaw,
                                 rationale,
                             )?;
-                            attach_camera_profile(&run_dir, spec_skill);
+                            finish_controller(&run_dir, spec_skill)?;
                             return Ok(());
                         }
                         let joints_csv = inspection
@@ -2398,7 +2612,7 @@ impl Workbench {
                             proposal.kd,
                             proposal.rationale,
                         )?;
-                        attach_camera_profile(&run_dir, spec_skill);
+                        finish_controller(&run_dir, spec_skill)?;
                         Ok(())
                     });
                 let Ok(handle) = handle else {
@@ -2457,6 +2671,7 @@ impl Workbench {
                 if self.plan["kind"].as_str() == Some("dora-skill") {
                     let studio_root = crate::runtime::root();
                     let aisle_root = self.root.clone();
+                    let arena = self.nexus_arena.clone();
                     let plan_clone = self.plan.clone();
                     let ctrl_src = controller_path.clone();
                     let run_out = out_dir.clone();
@@ -2466,6 +2681,12 @@ impl Workbench {
                     let handle = std::thread::Builder::new()
                         .name("aisle-dora-skill-run".into())
                         .spawn(move || {
+                            let write_stopped = || {
+                                let _ = fs::write(
+                                    run_out.join("stopped.json"),
+                                    r#"{"stopped":true,"kind":"dora-skill"}"#,
+                                );
+                            };
                             if let Some(previous) = previous {
                                 let _ = previous.join();
                             }
@@ -2474,6 +2695,12 @@ impl Workbench {
                                 .as_str()
                                 .ok_or_else(|| io::Error::other("Missing Dora scenario_id in controller"))?
                                 .to_owned();
+                            if sid.is_empty()
+                                || matches!(sid.as_str(), "." | "..")
+                                || sid.contains(['/', '\\', '\0'])
+                            {
+                                return Err(io::Error::other("Invalid Dora scenario_id in controller"));
+                            }
                             let skill_dir = PathBuf::from(
                                 pkg["skill_dir"]
                                     .as_str()
@@ -2482,18 +2709,75 @@ impl Workbench {
                             let expected_sha = pkg["package_sha256"].as_str().unwrap_or("");
                             let actual_sha =
                                 crate::api::skill_registry::dora_skill_digest(&skill_dir)?;
-                            if !expected_sha.is_empty() && actual_sha != expected_sha {
+                            if actual_sha != expected_sha {
                                 return Err(io::Error::other(
                                     "Pinned Dora skill changed on disk since preparation. Re-pin in Task -> Skill library.",
                                 ));
                             }
-                            let arena_url = "http://127.0.0.1:8766";
-                            if crate::api::dora_factory::probe_arena_health(arena_url).is_err() {
-                                let mut arena_cmd =
+                            let scenario_path = pkg["scenario_path"].as_str()
+                                .ok_or_else(||io::Error::other("Missing pinned scenario"))?;
+                            let scenario = fs::read(scenario_path)?;
+                            if plan_clone["scenario_sha256"] != dorobot_nexus_native::sha256_bytes(&scenario) {
+                                return Err(io::Error::other("Scenario changed. Prepare the pinned skill again."));
+                            }
+                            let scenario_doc: Value =
+                                serde_json::from_slice(&scenario).unwrap_or(Value::Null);
+                            let is_mujoco = scenario_doc["physics_engine"]
+                                .as_str()
+                                .or_else(|| pkg["physics_engine"].as_str())
+                                .or_else(|| pkg["runner_manifest"]["engine"].as_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("mujoco"));
+                            let arena_owned = if is_mujoco {
+                                crate::api::dora_factory::mujoco_arena_url()
+                            } else {
+                                arena.clone()
+                            };
+                            let arena_url = arena_owned.as_str();
+                            let staging = tempfile::tempdir_in(&run_out)?;
+                            // The runner can write a raw result before it writes the gate.
+                            // Keep both private until the final checks and recording agree.
+                            let scenario_copy = staging.path().join("scenario.json");
+                            fs::write(&scenario_copy,&scenario)?;
+                            let run_dir = staging.path().join("trial");
+                            fs::create_dir(&run_dir)?;
+                            let work = crate::api::dora_factory::user_factory_dir_in(&aisle_root)
+                                .join("skills")
+                                .join(&sid);
+                            let resolved = if work.join("plan.json").is_file() || work.join("skill_node.rs").is_file() {
+                                work
+                            } else {
+                                crate::api::dora_factory::factory_dir(&studio_root).join("skills").join(&sid)
+                            };
+                            if resolved.canonicalize()? != skill_dir.canonicalize()? {
+                                return Err(io::Error::other("Skill resolution changed. Select the package again in Task."));
+                            }
+                            let is_l2_pkg = skill_dir.join("plan.json").is_file();
+                            let use_jit = crate::api::dora_factory::find_relax_bin().is_some();
+                            // Verified L2 declarative packages execute via `nano_dora_node` + `plan.json`
+                            // and never require legacy `skill_node.rs`, `skill_node`, or Relax JIT.
+                            if !is_l2_pkg && !use_jit && !skill_dir.join("skill_node").is_file() {
+                                return Err(io::Error::other("Install Relax or the prebuilt skill runner to run this skill"));
+                            }
+                            let probe_engine = |url: &str| {
+                                if is_mujoco {
+                                    crate::api::dora_factory::probe_mujoco_arena_health(url)
+                                } else {
+                                    crate::api::dora_factory::probe_nexus_arena_health(url)
+                                }
+                            };
+                            if probe_engine(arena_url).is_err() {
+                                let mut arena_cmd = if is_mujoco {
+                                    crate::api::dora_factory::build_start_mujoco_arena_command(
+                                        &studio_root,
+                                        arena_url,
+                                        Some(&scenario_copy),
+                                    )?
+                                } else {
                                     crate::api::dora_factory::build_start_arena_command(
                                         &studio_root,
                                         arena_url,
-                                    )?;
+                                    )?
+                                };
                                 let _ = arena_cmd
                                     .stdout(Stdio::null())
                                     .stderr(Stdio::null())
@@ -2501,34 +2785,34 @@ impl Workbench {
                                 let deadline = Instant::now() + Duration::from_secs(12);
                                 while Instant::now() < deadline {
                                     if cancel_flag.is_cancelled() {
-                                        return Err(io::Error::other("Cancelled"));
+                                        write_stopped();
+                                        return Ok(());
                                     }
-                                    if crate::api::dora_factory::probe_arena_health(arena_url)
-                                        .is_ok()
-                                    {
+                                    if probe_engine(arena_url).is_ok() {
                                         break;
                                     }
                                     std::thread::sleep(Duration::from_millis(250));
                                 }
                             }
+                            if cancel_flag.is_cancelled() {
+                                write_stopped();
+                                return Ok(());
+                            }
+                            probe_engine(arena_url).map_err(io::Error::other)?;
                             let mut cmd = crate::api::dora_factory::build_orchestrate_command(
                                 &studio_root,
                                 arena_url,
-                                &[
-                                    "--run-frozen",
-                                    &sid,
-                                    "--gate-trials",
-                                    "1",
-                                    "--no-freeze",
-                                    "--out-dir",
-                                    &run_out.display().to_string(),
-                                ],
+                                &["--run-frozen", &sid, "--gate-trials", "1", "--no-freeze",
+                                    "--gate-perturb-xy", "0", "--gate-perturb-yaw-deg", "0"],
                             );
-                            if let Some(sp) = pkg["scenario_path"].as_str() {
-                                if Path::new(sp).is_file() {
-                                    cmd.arg("--scenario-file").arg(sp);
-                                }
+                            cmd.arg("--out-dir").arg(&run_dir).arg("--scenario-file").arg(&scenario_copy);
+                            if is_l2_pkg {
+                                cmd.arg("--l2");
+                            } else if use_jit {
+                                cmd.args(["--runtime", "relax"]);
                             }
+                            #[cfg(unix)]
+                            cmd.process_group(0);
                             let mut child = cmd
                                 .stdout(Stdio::null())
                                 .stderr(Stdio::null())
@@ -2541,9 +2825,14 @@ impl Workbench {
 
                             let mut last_frame_tick: Option<u64> = None;
                             let mut cached_env = None;
-                            let mut status_ok = false;
-                            loop {
+                            let status_ok = loop {
                                 if cancel_flag.is_cancelled() {
+                                    #[cfg(unix)]
+                                    unsafe {
+                                        // This group was created for this attempt only.
+                                        libc::kill(-(child.id() as i32), libc::SIGKILL);
+                                    }
+                                    #[cfg(not(unix))]
                                     let _ = child.kill();
                                     let _ = child.wait();
                                     let _ = fs::write(
@@ -2553,9 +2842,10 @@ impl Workbench {
                                     return Ok(());
                                 }
                                 if let Ok(frame) =
-                                    crate::api::dora_factory::fetch_arena_live_frame(
+                                    crate::api::dora_factory::fetch_arena_frame_for_scenario(
                                         arena_url,
                                         &mut cached_env,
+                                        Some(&sid),
                                     )
                                 {
                                     if last_frame_tick != Some(frame.tick) {
@@ -2576,21 +2866,25 @@ impl Workbench {
                                     }
                                 }
                                 match child.try_wait() {
-                                    Ok(Some(st)) => {
-                                        status_ok = st.success();
-                                        break;
-                                    }
+                                    Ok(Some(st)) => break st.success(),
                                     Ok(None) => std::thread::sleep(Duration::from_millis(65)),
                                     Err(e) => return Err(e),
                                 }
+                            };
+                            let (verdict,passed,ticks) =
+                                super::dora_factory::measured_gate(&run_dir,&sid,status_ok)?;
+                            if !cancel_flag.begin_publishing() {
+                                write_stopped();
+                                return Ok(());
                             }
-                            let _ = fs::copy(&ctrl_src, run_out.join("controller.json"));
-                            let verdict = fs::read(run_out.join("verdict.json"))
-                                .ok()
-                                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                                .unwrap_or(Value::Null);
-                            let passed = verdict["passed"].as_bool().unwrap_or(status_ok);
-                            let ticks = verdict["tick"].as_u64().unwrap_or(last_frame_tick.unwrap_or(0));
+                            fs::copy(&ctrl_src, run_out.join("controller.json"))?;
+                            for name in ["verdict.json","gate_report.json","gpu_frames.json","recording.json",
+                                         "dataflow.yml","dora.log","keyframes"] {
+                                let item = run_dir.join(name);
+                                if item.exists() {fs::rename(item,run_out.join(name))?;}
+                            }
+                            fs::rename(scenario_copy, run_out.join("scenario.json"))?;
+
                             let sim_time_s = verdict["sim_time_s"]
                                 .as_f64()
                                 .unwrap_or(ticks as f64 * 0.01);
@@ -2604,29 +2898,20 @@ impl Workbench {
                             } else {
                                 0
                             };
-                            let ctrl_hash = fs::read(&ctrl_src)
-                                .ok()
-                                .map(|b| {
-                                    use sha2::{Digest, Sha256};
-                                    let d = Sha256::digest(&b);
-                                    let mut s = String::with_capacity(64);
-                                    for byte in d {
-                                        use std::fmt::Write;
-                                        let _ = write!(&mut s, "{byte:02x}");
-                                    }
-                                    s
-                                })
-                                .unwrap_or_default();
-                            let _ = aisle_root;
+                            let ctrl_hash = dorobot_nexus_native::sha256_file(&run_out.join("controller.json"))?;
+                            let fps = read(&run_out,"recording.json").and_then(|v| v["fps"].as_u64());
                             let result_doc = serde_json::json!({
                                 "kind": "dora-gate",
                                 "engine": "dora-1.1.0-atomic",
                                 "backend": "metal",
                                 "robot": "Nano",
                                 "scenario_id": sid,
+                                "scenario_sha256": plan_clone["scenario_sha256"],
+                                "arena_url":arena_url,
+                                "runtime": if use_jit {"relax"} else {"prebuilt"},
                                 "scenario_title": pkg["title"].as_str().unwrap_or(&sid),
                                 "outer_agent": pkg["outer_agent"].as_str().unwrap_or("dora-1.1.0"),
-                                "verification_tier": pkg["verification_tier"].as_str().unwrap_or("scene-verified"),
+                                "verification_tier":pkg["verification_tier"],
                                 "task_success": passed,
                                 "passed": passed,
                                 "steps": ticks,
@@ -2635,7 +2920,7 @@ impl Workbench {
                                 "recording": run_out.join("recording.json").is_file(),
                                 "video_trace": has_gpu,
                                 "gpu_trace": has_gpu,
-                                "video_fps": 10,
+                                "video_fps": fps,
                                 "video_frames": gpu_frames,
                                 "gpu_frames": gpu_frames,
                                 "controller_hash": ctrl_hash,
@@ -2648,7 +2933,7 @@ impl Workbench {
                                 "contacts_count": verdict["eval"]["contacts"].as_object().map_or(0, |m| m.len()),
                             });
                             let tmp = run_out.join("result.json.tmp");
-                            fs::write(&tmp, serde_json::to_vec_pretty(&result_doc).unwrap_or_default())?;
+                            fs::write(&tmp, serde_json::to_vec_pretty(&result_doc)?)?;
                             fs::rename(&tmp, run_out.join("result.json"))?;
                             Ok(())
                         });
@@ -2795,21 +3080,16 @@ impl Workbench {
                     return Some(Err(e));
                 }
                 let run_dir = out_dir.clone();
-                let root_dir = self.root.clone();
                 let handle = std::thread::Builder::new()
                     .name("aisle-native-calibrate".into())
                     .spawn(move || {
                         let inspection =
                             dorobot_nexus_native::inspect_urdf(&robot, &urdf_path, &run_dir)?;
-                        let profile = dorobot_nexus_native::trainers::calibrate_nano_cameras(
+                        dorobot_nexus_native::trainers::calibrate_nano_cameras(
                             &survey_path,
                             &inspection.model_hash,
                             &run_dir,
                         )?;
-                        let _ = fs::write(
-                            root_dir.join("nano-camera-profile.json"),
-                            serde_json::to_vec_pretty(&profile).unwrap_or_default(),
-                        );
                         Ok(())
                     });
                 let Ok(handle) = handle else {
@@ -2886,6 +3166,9 @@ impl Workbench {
                             .unwrap_or(Value::Null);
                         let passed = res["task_success"].as_bool() == Some(true)
                             && plan["robot"].as_str() == Some(robot.as_str())
+                            && res["robot"] == plan["robot"]
+                            && res["model_hash"] == plan["model_hash"]
+                            && src["controller_sha256"].as_str() == Some(ctrl_sha.as_str())
                             && plan["model_hash"].as_str() == Some(inspection.model_hash.as_str())
                             && res["controller_hash"].as_str() == Some(ctrl_sha.as_str());
                         if !passed {
@@ -2894,10 +3177,12 @@ impl Workbench {
                             ));
                         }
                         let report = serde_json::json!({
-                            "ok": true,
+                            "state": "Simulation files checked",
+                            "physical_qualification": false,
+                            "source_kind": "Local simulation files",
                             "read_only": true,
                             "robot": robot,
-                            "model_hash": inspection.model_hash,
+                            "model_sha256": inspection.model_hash,
                             "controller_sha256": ctrl_sha,
                             "source_controller_sha256": src["controller_sha256"],
                             "joint_count": inspection.joint_count,
@@ -2931,6 +3216,16 @@ impl Workbench {
         planner: Planner,
         feedback: Option<PathBuf>,
     ) -> io::Result<()> {
+        self.launch_with_perception(op, planner, feedback, None)
+    }
+
+    fn launch_with_perception(
+        &mut self,
+        op: &'static str,
+        planner: Planner,
+        feedback: Option<PathBuf>,
+        onboard_rgb: Option<bool>,
+    ) -> io::Result<()> {
         fs::create_dir_all(&self.root)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2952,8 +3247,21 @@ impl Workbench {
         // trainers/calibration path! Runs with ZERO Python and ZERO MCP across all 4 simulation
         // recipes (`joint-inspection`, `visual-approach`, `table-transfer`, `standing-inspection`)
         // unless `DOROBOT_USE_PYTHON_WORKER=1` is explicitly set.
-        if let Some(native_res) = self.try_launch_native(op, planner, feedback.clone(), &robot_name, &dir, &running_status) {
+        if let Some(native_res) = self.try_launch_native(
+            op,
+            planner,
+            feedback.clone(),
+            &robot_name,
+            &dir,
+            &running_status,
+            onboard_rgb,
+        ) {
             return native_res;
+        }
+        if onboard_rgb.is_some() {
+            return Err(io::Error::other(
+                "Explicit controller perception requires the Nexus worker",
+            ));
         }
 
         let worker = studio.join("tools/aisle_workbench/worker.py");
@@ -3248,7 +3556,7 @@ impl Workbench {
             return;
         }
         if matches!(action, Action::Pause | Action::Resume | Action::TogglePause) {
-            if let Some(job) = &self.job {
+            if let Some(job) = self.job.as_ref().filter(|_| self.can_pause_run()) {
                 let desired = match action {
                     Action::Pause => true,
                     Action::Resume => false,
@@ -3311,6 +3619,10 @@ impl Workbench {
                 })
             }
             Action::Select(_) => Ok(()),
+            Action::SetNexusArena(url) => {
+                self.nexus_arena = url;
+                Ok(())
+            }
             Action::PreparePinnedSkill => {
                 self.launch("prepare", Planner::Reference, None)
             }
@@ -3318,12 +3630,14 @@ impl Workbench {
                 task,
                 planner,
                 revise,
+                onboard_rgb,
             } => {
                 self.task = task;
-                self.launch(
+                self.launch_with_perception(
                     "prepare",
                     planner,
                     if revise { self.selected.clone() } else { None },
+                    onboard_rgb,
                 )
             }
             Action::ReviewController => {
@@ -3375,7 +3689,14 @@ impl Workbench {
                 self.calibration_request = Some(path);
                 self.launch("calibrate", Planner::Reference, None)
             }
-            Action::ImportCalibration(_) => Err(io::Error::other("Choose Nano and enter a camera survey JSON path.")),
+            Action::ImportCalibration(_) => Err(io::Error::other(
+                "Choose Nano and enter a camera survey JSON path.",
+            )),
+            Action::ReloadCalibration => {
+                self.robot_calibration =
+                    read(&self.root, "nano-camera-profile.json").unwrap_or_default();
+                Ok(())
+            }
             Action::ClearCalibration if self.robot == Robot::Nano => {
                 save_selection(&self.root, "nano-camera-profile.json", &Value::Null).map(|()| {
                     self.robot_calibration = Value::Null;
@@ -3425,12 +3746,13 @@ impl Workbench {
                 .parse::<u32>()
                 .map_err(|_| io::Error::other("Enter a layout seed from 0 to 4294967295"))
                 .and_then(|seed| self.save_layout(seed)),
-            Action::OlderPlan | Action::NewerPlan => {
-                let index = match (self.revision_index(), matches!(action, Action::OlderPlan)) {
-                    (Some(i), true) => i.saturating_sub(1),
-                    (Some(i), false) => (i + 1).min(self.revisions.len() - 1),
-                    (None, true) => 0,
-                    (None, false) => self.revisions.len().saturating_sub(1),
+            Action::OlderPlan | Action::NewerPlan | Action::SelectPlan(_) => {
+                let index = match (self.revision_index(), action) {
+                    (_, Action::SelectPlan(i)) => i,
+                    (Some(i), Action::OlderPlan) => i.saturating_sub(1),
+                    (Some(i), _) => (i + 1).min(self.revisions.len().saturating_sub(1)),
+                    (None, Action::OlderPlan) => 0,
+                    (None, _) => self.revisions.len().saturating_sub(1),
                 };
                 if let Some(path) = self.revisions.get(index).cloned() {
                     self.activate_revision(path, None, true).map(|()| {
@@ -3502,6 +3824,18 @@ impl Workbench {
             Action::SelectTrial(index) => {
                 if let Some(path) = self.history.get(index).cloned() {
                     self.select_run(path);
+                }
+                Ok(())
+            }
+            Action::SelectTrialPath(path) => {
+                if path.is_dir() && !path.is_symlink() {
+                    if let (Ok(root_canon), Ok(path_canon)) =
+                        (self.root.canonicalize(), path.canonicalize())
+                    {
+                        if path_canon.starts_with(&root_canon) {
+                            self.select_run(path);
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -3838,6 +4172,8 @@ impl Workbench {
                 let is_already_dora = self.plan["kind"].as_str() == Some("dora-skill")
                     || self.evidence["kind"].as_str() == Some("dora-gate");
                 if !is_already_dora
+                    && self.evidence["robot"] == "Nano"
+                    && self.evidence["kind"] == "table-transfer"
                     && self.evidence["task_success"].as_bool() == Some(true)
                     && self.evidence["environment_contacts"]
                         .as_object()
@@ -3919,21 +4255,160 @@ impl Drop for Workbench {
     }
 }
 
-fn export_native_lerobot_dataset(trial: &Path, out_dir: &Path) -> io::Result<()> {
+const OPERATOR_CAMERA: &str = "observation.images.operator";
+
+struct CameraSequence {
+    pattern: PathBuf,
+    start: u64,
+    count: usize,
+    dimensions: (u32, u32),
+}
+
+impl CameraSequence {
+    /// Workers use four digits, native captures may use six. A partial
+    /// sequence must never silently turn into a shorter training video.
+    fn read(dir: &Path) -> io::Result<Option<Self>> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut frames = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg") {
+                continue;
+            }
+            let index = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| io::Error::other("Camera image has no numeric frame index"))?;
+            frames.push((index, path));
+        }
+        frames.sort_by_key(|(index, _)| *index);
+        let Some((start, first)) = frames.first() else {
+            return Ok(None);
+        };
+        let digits = first.file_stem().unwrap().len();
+        let ext = first.extension().unwrap().to_string_lossy();
+        let dimensions = image::image_dimensions(first).map_err(io::Error::other)?;
+        for (i, (index, path)) in frames.iter().enumerate() {
+            if start.checked_add(i as u64) != Some(*index)
+                || dir.join(format!("{index:0digits$}.{ext}")) != *path
+                || image::image_dimensions(path).map_err(io::Error::other)? != dimensions
+            {
+                return Err(io::Error::other(
+                    "Incomplete or inconsistent camera image sequence",
+                ));
+            }
+        }
+        Ok(Some(Self {
+            pattern: dir.join(format!("%0{digits}d.{ext}")),
+            start: *start,
+            count: frames.len(),
+            dimensions,
+        }))
+    }
+
+    fn encode(&self, dst: &Path, fps: u32) -> io::Result<()> {
+        // The bundled ffmpeg and the v2 writer both support MPEG-4 Part 2.
+        let mut cmd = Command::new("ffmpeg");
+        crate::runtime::configure(&mut cmd);
+        let output = cmd
+            .args([
+                "-y",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-xerror",
+                "-framerate",
+            ])
+            .arg(fps.to_string())
+            .arg("-start_number")
+            .arg(self.start.to_string())
+            .arg("-i")
+            .arg(&self.pattern)
+            .arg("-frames:v")
+            .arg(self.count.to_string())
+            .args([
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "2",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(dst)
+            .output()
+            .map_err(|e| {
+                io::Error::other(format!("Cannot encode operator camera with ffmpeg: {e}"))
+            })?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "ffmpeg failed encoding operator camera video: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn export_native_lerobot_dataset(trial: &Path, out_dir: &Path) -> io::Result<()> {
     use crate::data::lerobot_writer::{DatasetSpec, DatasetWriter, FrameRecord};
 
+    let batch_dir: Option<PathBuf> = trial.parent().and_then(|p| {
+        if p.join("batch.json").is_file() {
+            Some(p.to_path_buf())
+        } else if p.file_name().and_then(|n| n.to_str()) == Some("trials") {
+            p.parent()
+                .filter(|gp| gp.join("batch.json").is_file())
+                .map(Path::to_path_buf)
+        } else {
+            None
+        }
+    });
+    let batch_doc = batch_dir.as_deref().and_then(|b| read(b, "batch.json"));
+    let batch_id = batch_doc
+        .as_ref()
+        .and_then(|v| v["batch_id"].as_str().map(str::to_owned))
+        .or_else(|| {
+            batch_dir
+                .as_deref()
+                .and_then(|b| b.file_name())
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+        });
+    let manifest_doc = read(trial, "manifest.json").unwrap_or_default();
+    let evidence_id = manifest_doc["evidence_id"].as_str().map(str::to_owned);
     let recording: Value = serde_json::from_slice(&fs::read(trial.join("recording.json"))?)
         .map_err(|e| io::Error::other(format!("read recording.json: {e}")))?;
     let result: Value = read(trial, "result.json").unwrap_or_default();
-    let controller: Value = read(trial, "controller.json").unwrap_or_default();
+    let controller: Value = read(trial, "controller.json")
+        .or_else(|| batch_dir.as_deref().and_then(|b| read(b, "controller.json")))
+        .or_else(|| {
+            batch_dir
+                .as_deref()
+                .and_then(|b| read(&b.join("controller"), "controller.json"))
+        })
+        .unwrap_or_default();
     let source: Value = read(trial, "source.json").unwrap_or_default();
 
     let joints: Vec<String> = recording["joints"]
         .as_array()
         .ok_or_else(|| io::Error::other("recording.json missing joints"))?
         .iter()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect();
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| io::Error::other("Invalid recording joint name"))
+        })
+        .collect::<io::Result<_>>()?;
     let samples = recording["samples"]
         .as_array()
         .ok_or_else(|| io::Error::other("recording.json missing samples"))?;
@@ -3944,23 +4419,40 @@ fn export_native_lerobot_dataset(trial: &Path, out_dir: &Path) -> io::Result<()>
     } else {
         "adora_nano"
     };
-    let task_desc = controller["task"].as_str().unwrap_or(REFERENCE);
+    let task_desc = [
+        &controller["task"],
+        &controller["title"],
+        &result["title"],
+        &result["task"],
+        &result["scenario_title"],
+        &controller["scenario_id"],
+        &result["scenario_id"],
+        &result["kind"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .unwrap_or("Unlabelled simulation");
 
-    let cam_dir = trial.join("camera");
-    let has_frames = cam_dir.join("000000.png").is_file();
-    let has_ffmpeg = has_frames
-        && Command::new("ffmpeg")
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-    let camera_keys = if has_ffmpeg {
-        vec!["observation.images.operator".to_owned()]
-    } else {
-        Vec::new()
-    };
-
+    let camera = CameraSequence::read(&trial.join("camera"))?;
+    if let Some(frames) = &camera {
+        let expected = result["video_frames"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .or_else(|| {
+                recording["video_steps"]
+                    .as_array()
+                    .filter(|s| !s.is_empty())
+                    .map(|a| a.len() as u64)
+            });
+        if expected.is_some_and(|n| n != frames.count as u64) {
+            return Err(io::Error::other(
+                "Camera frame count differs from the recording",
+            ));
+        }
+    }
+    let camera_keys = camera.iter().map(|_| OPERATOR_CAMERA.to_owned()).collect();
     let video_fps = result["video_fps"]
         .as_u64()
         .or_else(|| recording["fps"].as_u64())
@@ -3971,67 +4463,64 @@ fn export_native_lerobot_dataset(trial: &Path, out_dir: &Path) -> io::Result<()>
     let calibration: Value = read(trial, "calibration.json").unwrap_or_default();
     let step_s = [&source, &calibration]
         .iter()
-        .find_map(|v| v["physics_dt_s"].as_f64().filter(|dt| dt.is_finite() && *dt > 0.))
+        .find_map(|v| {
+            v["physics_dt_s"]
+                .as_f64()
+                .filter(|dt| dt.is_finite() && *dt > 0.)
+        })
+        .or_else(|| {
+            recording["dt_s"]
+                .as_f64()
+                .filter(|dt| dt.is_finite() && *dt > 0.)
+        })
         .unwrap_or(0.01);
-    let (timestamps, sample_fps) =
-        recording_time_base(samples, step_s, recording["fps"].as_f64());
-    let dataset_dir = out_dir.join("dataset");
+    let (timestamps, sample_fps) = recording_time_base(samples, step_s, recording["fps"].as_f64());
+    // A failed encode or bad sample must not leave a valid-looking empty dataset.
+    fs::create_dir_all(out_dir)?;
+    let destination = out_dir.join("dataset");
+    if destination.exists() || out_dir.join("export.json").exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Episode export already exists",
+        ));
+    }
+    let staging = tempfile::tempdir_in(out_dir)?;
+    let dataset_dir = staging.path().join("dataset");
     let mut writer = DatasetWriter::create(
         &dataset_dir,
         DatasetSpec {
             robot_type: robot_type.to_owned(),
             fps: sample_fps,
-            camera_keys: camera_keys.clone(),
+            camera_keys,
             joint_names: joints,
         },
     )
     .map_err(|e| io::Error::other(format!("DatasetWriter::create failed: {e}")))?;
-    if has_ffmpeg {
+    if let Some(camera) = &camera {
         writer.set_video_fps(video_fps as f64);
+        writer.set_video_dimensions(OPERATOR_CAMERA, camera.dimensions);
     }
 
     let mut ep = writer
         .begin_episode(task_desc)
         .map_err(|e| io::Error::other(format!("begin_episode failed: {e}")))?;
 
-    if has_ffmpeg {
-        let video_dst = ep.video_staging_path("observation.images.operator");
-        if let Some(p) = video_dst.parent() {
-            fs::create_dir_all(p)?;
-        }
-        let fps_arg = video_fps.to_string();
-        let status = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-framerate",
-                &fps_arg,
-                "-i",
-                &cam_dir.join("%06d.png").to_string_lossy(),
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-            ])
-            .arg(&video_dst)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other("ffmpeg failed encoding operator camera video"));
-        }
+    if let Some(camera) = &camera {
+        camera.encode(&ep.video_staging_path(OPERATOR_CAMERA), video_fps)?;
     }
 
-    for (sample, timestamp) in samples.iter().zip(timestamps) {
-        let state: Vec<f32> = sample["state"]
-            .as_array()
-            .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect())
-            .unwrap_or_default();
-        let action: Vec<f32> = sample["action"]
-            .as_array()
-            .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect())
-            .unwrap_or_default();
+    for (i, (sample, timestamp)) in samples.iter().zip(timestamps).enumerate() {
+        let values = |field: &str| -> io::Result<Vec<f32>> {
+            let invalid = || io::Error::other(format!("Missing or invalid {field} in sample {i}"));
+            sample[field]
+                .as_array()
+                .ok_or_else(invalid)?
+                .iter()
+                .map(|v| v.as_f64().map(|x| x as f32).ok_or_else(invalid))
+                .collect()
+        };
+        let state = values("state")?;
+        let action = values("action")?;
         ep.push_at(FrameRecord { state, action }, timestamp)
             .map_err(|e| io::Error::other(format!("push frame failed: {e}")))?;
     }
@@ -4040,40 +4529,90 @@ fn export_native_lerobot_dataset(trial: &Path, out_dir: &Path) -> io::Result<()>
         .commit(ep)
         .map_err(|e| io::Error::other(format!("commit LeRobot episode failed: {e}")))?;
 
-    let trial_name = trial
+    let run_id = trial
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("native-trial");
+    let trial_name = match &batch_id {
+        Some(bid) => format!("{bid}:{run_id}"),
+        None => run_id.to_owned(),
+    };
+    let trial_rel = match (&batch_id, batch_dir.as_deref()) {
+        (Some(bid), Some(bdir)) => {
+            let sub = trial
+                .strip_prefix(bdir)
+                .ok()
+                .and_then(|p| p.to_str())
+                .unwrap_or(run_id);
+            Some(format!("experiments/{bid}/{sub}"))
+        }
+        _ => None,
+    };
     let first_step = samples
         .first()
         .and_then(|s| s["step"].as_u64())
         .unwrap_or(1);
+    let gpu_replay = if trial.join("gpu_frames.json").is_file() {
+        fs::create_dir_all(dataset_dir.join("replay"))?;
+        let path = "replay/gpu_frames.json";
+        fs::copy(trial.join("gpu_frames.json"), dataset_dir.join(path))?;
+        Some(path)
+    } else {
+        None
+    };
+    let controller_hash = result["controller_hash"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| dorobot_nexus_native::sha256_file(&trial.join("controller.json")).ok())
+        .or_else(|| {
+            batch_dir
+                .as_deref()
+                .and_then(|b| dorobot_nexus_native::sha256_file(&b.join("controller.json")).ok())
+        });
+    let source = if source.is_null() && result["kind"] == "dora-gate" {
+        serde_json::json!({"kind":"dora-gate","runtime": result["runtime"], "scenario_id": result["scenario_id"]})
+    } else {
+        source
+    };
     let aisle_meta = serde_json::json!({
         "trial": trial_name,
+        "batch_id": batch_id,
+        "run_id": run_id,
+        "evidence_id": evidence_id,
         "physics_step_s": step_s,
         "first_physics_step": first_step,
-        "operator_camera": if has_ffmpeg { Value::String("observation.images.operator".into()) } else { Value::Null },
-        "operator_camera_fps": if has_ffmpeg { Value::from(video_fps) } else { Value::Null },
-        "controller_hash": result["controller_hash"],
-        "controller_provider": controller["provider"],
+        "operator_camera": camera.as_ref().map(|_| OPERATOR_CAMERA),
+        "camera_source": if camera.is_some() {"encoded_frames"} else if gpu_replay.is_some() {"gpu_replay"} else {"not_recorded"},
+        "operator_camera_fps": camera.as_ref().map(|_| video_fps),
+        "operator_camera_frames": camera.as_ref().map(|c| c.count),
+        "gpu_replay": gpu_replay,
+        "video_steps": recording["video_steps"],
+        "controller_hash": controller_hash,
+        "controller_provider": controller["provider"].as_str().or_else(|| controller["outer_agent"].as_str()),
+        "task": task_desc,
+        "scenario_id": controller["scenario_id"].as_str().or_else(|| result["scenario_id"].as_str()),
         "policy_model": Value::Null,
         "simulation_source": source,
-        "model_hash": result["model_hash"],
-        "verdict": result["task_success"],
+        "model_hash": result["model_hash"].as_str().or_else(|| controller["model_hash"].as_str()),
+        "verdict": result["task_success"].as_bool().or_else(|| result["passed"].as_bool()),
     });
     fs::write(
         dataset_dir.join("meta/aisle.json"),
         serde_json::to_string_pretty(&aisle_meta).map_err(io::Error::other)?,
     )?;
-    fs::write(
-        out_dir.join("export.json"),
-        serde_json::to_string_pretty(&serde_json::json!({
+    drop(writer);
+    fs::rename(&dataset_dir, &destination)?;
+    save_selection(
+        out_dir,
+        "export.json",
+        &serde_json::json!({
             "trial": trial_name,
+            "batch_id": batch_id,
+            "run_id": run_id,
+            "trial_rel": trial_rel,
             "dataset": "dataset"
-        }))
-        .map_err(io::Error::other)?,
-    )?;
-    Ok(())
+        }),
+    )
 }
 
 /// Simulation clock of a recording: for every sample the seconds of physics time since the
@@ -4097,11 +4636,12 @@ fn recording_time_base(
     };
     // Whole steps per second where the step allows it, so 35 steps of 10 ms are exactly 0.35 s.
     let steps_per_s = 1.0 / step_s;
-    let steps_per_s = if (steps_per_s - steps_per_s.round()).abs() < 1e-6 {
-        steps_per_s.round()
-    } else {
-        steps_per_s
-    };
+    let steps_per_s =
+        if (steps_per_s - steps_per_s.round()).abs() <= steps_per_s * f64::from(f32::EPSILON) {
+            steps_per_s.round()
+        } else {
+            steps_per_s
+        };
     // The usual spacing gives the rate; the run's last step may close a shorter interval.
     let mut strides: Vec<u64> = steps.windows(2).map(|w| w[1] - w[0]).collect();
     strides.sort_unstable();
@@ -4137,6 +4677,29 @@ fn wilson_interval_95(successes: usize, total: usize) -> [f64; 2] {
     let center = (p + z2 / (2.0 * n)) / denom;
     let half = (z * ((p * (1.0 - p) + z2 / (4.0 * n)) / n).sqrt()) / denom;
     [(center - half).clamp(0.0, 1.0), (center + half).clamp(0.0, 1.0)]
+}
+
+fn format_native_failure_reason(r: &Value) -> String {
+    let kind = r["kind"].as_str().unwrap_or("");
+    if kind == "table-transfer" || r["placed_count"].is_u64() {
+        let placed = r["placed_count"].as_u64().unwrap_or(0);
+        let target = r["target_count"].as_u64().unwrap_or(0);
+        if let Some(reason) = r["reason"].as_str().filter(|s| !s.is_empty()) {
+            return format!("Placed {placed}/{target} cubes ({reason})");
+        }
+        return format!("Placed {placed}/{target} cubes");
+    }
+    if kind == "visual-approach" || r["final_distance_m"].is_f64() {
+        let dist = r["final_distance_m"].as_f64().unwrap_or(0.0);
+        let standoff = r["standoff_m"].as_f64().unwrap_or(0.0);
+        return format!("Final distance {dist:.3} m vs target {standoff:.2} m");
+    }
+    format!(
+        "Tracking error {:+.4} rad (target {:+.3}, measured {:+.4})",
+        r["tracking_error"].as_f64().unwrap_or(0.0),
+        r["requested_delta"].as_f64().unwrap_or(0.0),
+        r["measured_delta"].as_f64().unwrap_or(0.0),
+    )
 }
 
 fn load_native_cohort(path: &Path) -> io::Result<(String, String, Vec<NativeCase>)> {
@@ -4184,14 +4747,7 @@ fn load_native_cohort(path: &Path) -> io::Result<(String, String, Vec<NativeCase
                     }
                     let ok = r["task_success"].as_bool().unwrap_or(false);
                     if !ok {
-                        let req = r["requested_delta"].as_f64().unwrap_or(0.0);
-                        let meas = r["measured_delta"].as_f64().unwrap_or(0.0);
-                        reasons.push(format!(
-                            "Tracking error {:+.4} rad (target {:+.3}, measured {:+.4})",
-                            meas - req,
-                            req,
-                            meas
-                        ));
+                        reasons.push(format_native_failure_reason(&r));
                     }
                     (ok, true)
                 } else {
@@ -4227,11 +4783,7 @@ fn load_native_cohort(path: &Path) -> io::Result<(String, String, Vec<NativeCase
         let reasons = if ok {
             vec![]
         } else {
-            vec![format!(
-                "Trial failed (measured {:+.4} vs target {:+.3} rad)",
-                r["measured_delta"].as_f64().unwrap_or(0.0),
-                r["requested_delta"].as_f64().unwrap_or(0.0)
-            )]
+            vec![format_native_failure_reason(&r)]
         };
         cases.push(NativeCase {
             index: 1,
@@ -4259,11 +4811,7 @@ fn load_native_cohort(path: &Path) -> io::Result<(String, String, Vec<NativeCase
             let reasons = if ok {
                 vec![]
             } else {
-                vec![format!(
-                    "Trial failed (measured {:+.4} vs target {:+.3} rad)",
-                    r["measured_delta"].as_f64().unwrap_or(0.0),
-                    r["requested_delta"].as_f64().unwrap_or(0.0)
-                )]
+                vec![format_native_failure_reason(&r)]
             };
             cases.push(NativeCase {
                 index: idx + 1,
@@ -4655,6 +5203,71 @@ mod tests {
     }
 
     #[test]
+    fn g1_telemetry_does_not_anticipate_the_next_sample() {
+        let run = tempfile::tempdir().unwrap();
+        fs::write(run.path().join("recording.json"), serde_json::json!({
+            "dt_s":0.005, "warmup_steps":200, "video_steps":[0,0,1,11,21,31,41],
+            "joints":["left_shoulder_pitch_joint"],
+            "samples":[{"step":20,"state":[0.2],"action":[0.1]}, {"step":40,"state":[0.4],"action":[0.3]}]
+        }).to_string()).unwrap();
+        let ch = load_recording_channels(run.path()).unwrap();
+        let pts = &ch.left_arm[0].1;
+        assert_eq!(ch.frame_at_time(0.1), Some(4));
+        assert_eq!(RecordingChannels::sample_at(pts, 0.005), None);
+        assert_eq!(RecordingChannels::sample_at(pts, 0.195), Some(0.2));
+        assert_eq!(RecordingChannels::sample_at(pts, 0.205), Some(0.4));
+    }
+
+    #[test]
+    fn explicit_perception_reaches_the_pickup_runner_and_respects_fixed_modes() {
+        let mut plan = serde_json::json!({"robot":"Nano","kind":"table-transfer"});
+        for enabled in [true, false] {
+            set_controller_perception(&mut plan, Some(enabled)).unwrap();
+            assert_eq!(plan["rgb_only"], enabled);
+            assert_eq!(plan["perception_mode"] == "onboard_rgb", enabled);
+        }
+        plan["kind"] = Value::from("visual-approach");
+        assert!(set_controller_perception(&mut plan, Some(false)).is_err());
+        plan["kind"] = Value::from("joint-inspection");
+        assert!(set_controller_perception(&mut plan, Some(true)).is_err());
+    }
+
+    #[test]
+    fn camera_sequences_support_worker_and_native_indices_but_reject_partial_video() {
+        for (digits, start) in [(4, 1), (6, 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = |index| dir.path().join(format!("{index:0digits$}.png"));
+            let frame = image::RgbImage::new(32, 24);
+            assert!(CameraSequence::read(dir.path()).unwrap().is_none());
+            frame.save(path(start)).unwrap();
+            frame.save(path(start + 2)).unwrap();
+            assert!(CameraSequence::read(dir.path()).is_err());
+            image::RgbImage::new(32, 22).save(path(start + 1)).unwrap();
+            assert!(CameraSequence::read(dir.path()).is_err());
+            frame.save(path(start + 1)).unwrap();
+            let seq = CameraSequence::read(dir.path()).unwrap().unwrap();
+            assert_eq!(seq.pattern, dir.path().join(format!("%0{digits}d.png")));
+            assert_eq!((seq.start, seq.count, seq.dimensions), (start, 3, (32, 24)));
+        }
+    }
+
+    #[test]
+    fn export_refuses_missing_joint_measurements() {
+        let input = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let recording = serde_json::json!({"joints":["elbow"],
+            "samples":[{"step":3,"state":[null],"action":[0.5]}]});
+        fs::write(input.path().join("recording.json"), recording.to_string()).unwrap();
+        let err = export_native_lerobot_dataset(input.path(), out.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid state in sample 0"),
+            "{err}"
+        );
+        assert!(!out.path().join("dataset").exists());
+        assert!(!out.path().join("export.json").exists());
+    }
+
+    #[test]
     fn recording_clock_follows_the_recorded_steps() {
         let rows = |steps: &[u64]| steps.iter().map(|s| serde_json::json!({"step": s})).collect::<Vec<_>>();
         // The run's last step closes a shorter interval: stamped where it was taken, rate unchanged.
@@ -4665,6 +5278,11 @@ mod tests {
         let (stamps, fps) = recording_time_base(&rows(&[20, 40, 60]), 0.005, Some(10.0));
         assert_eq!(fps, 10.0);
         assert_eq!(stamps, [0.0, 0.1, 0.2].map(Some).to_vec());
+        // Nexus records the 5 ms timestep as a single-precision value.
+        assert_eq!(
+            recording_time_base(&rows(&[20, 40, 60]), f64::from(0.005_f32), None),
+            (stamps, fps)
+        );
         // Without usable steps the frames are evenly spaced at the recording's own rate.
         let unordered = recording_time_base(&rows(&[20, 60, 40]), 0.01, Some(5.0));
         assert_eq!(unordered, (vec![None; 3], 5.0));
@@ -4721,6 +5339,7 @@ mod tests {
         w.activate_revision(plan.clone(), None, false).unwrap();
         w.dispatch(Action::Prepare {
             task: "new instruction".into(),
+            onboard_rgb: None,
             planner: Planner::Codex,
             revise: false,
         });
@@ -4849,6 +5468,28 @@ mod tests {
         // The next run waits for this thread, so two simulations never overlap.
         let winding_down = w.retired_run.take().expect("the stopped simulation is kept until it is gone");
         assert_eq!(winding_down.join().unwrap().unwrap_err().kind(), io::ErrorKind::Interrupted);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pinned_external_skill_cannot_acknowledge_a_local_pause() {
+        let dir = fixture("pinned-pause");
+        let token = Arc::new(dorobot_nexus_native::SimCancel::default());
+        let mut w = Workbench::with_root(dir.clone());
+        w.plan = serde_json::json!({"kind": "dora-skill"});
+        w.job = Some(Job {
+            runner: JobRunner::NativeRun(None, token.clone()),
+            dir: dir.clone(),
+            op: "run",
+            last: Instant::now(),
+        });
+        assert!(w.running_local_trial());
+        assert!(!w.can_pause_run());
+        w.dispatch(Action::Pause);
+        assert!(!token.is_paused());
+        assert_ne!(w.status, "Paused");
+        w.dispatch(Action::Stop);
+        assert!(token.is_cancelled());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4996,8 +5637,140 @@ mod tests {
         assert_eq!(w.evidence["kind"], "dora-gate");
         assert_eq!(w.evidence["task_success"], true);
 
-        // Second refresh with no new dirs returns false and preserves selection.
         assert!(!w.refresh_history(true));
+        let next = dir.join("1001-Nano-dora-followup-run");
+        fs::create_dir_all(&next).unwrap();
+        fs::write(
+            next.join("result.json"),
+            r#"{"robot":"Nano","task_success":false}"#,
+        )
+        .unwrap();
+        assert!(w.refresh_history(false));
+        assert_eq!(
+            w.selected.as_ref(),
+            Some(&partial),
+            "background refresh preserves review"
+        );
+        assert!(w.refresh_history(true));
+        assert_eq!(w.selected.as_ref(), Some(&next));
+        assert!(!w.refresh_history(true));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn table_transfer_reports_cube_counts_not_radians_and_exports_preserve_batch_identity() {
+        let dir = fixture("transfer-units-and-export-id");
+
+        // 1. Failure reason formatting and cohort loading must report cube counts, never radians.
+        let batch = dir.join("experiments/batch-a");
+        let rep_dir = batch.join("rep-0001");
+        fs::create_dir_all(&rep_dir).unwrap();
+        fs::write(
+            batch.join("controller.json"),
+            r#"{"robot":"Nano","kind":"table-transfer","task":"Place 2 cubes"}"#,
+        )
+        .unwrap();
+        fs::write(
+            batch.join("batch.json"),
+            r#"{"batch_id":"batch-a","repetitions":[{"run_id":"rep-0001","seed":7,"status":"failed"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            rep_dir.join("result.json"),
+            r#"{"robot":"Nano","kind":"table-transfer","task_success":false,"placed_count":1,"target_count":2,"measured_delta":1.0,"requested_delta":2.0,"joint":"left_j2_pitch","fixture":"standard","model_hash":"abc","steps":120}"#,
+        )
+        .unwrap();
+        let (_, _, cases) = load_native_cohort(&batch).unwrap();
+        assert_eq!(cases.len(), 1);
+        assert!(!cases[0].passed);
+        assert!(
+            cases[0].reasons[0].contains("1/2 cubes"),
+            "expected cube count in failure reason, got {:?}",
+            cases[0].reasons
+        );
+        assert!(
+            !cases[0].reasons[0].contains("rad"),
+            "table-transfer reason must never mention rad: {:?}",
+            cases[0].reasons
+        );
+
+        // 2. Two table-transfer runs in history must not populate a radian `w.comparison` diff.
+        let r1 = dir.join("1000-Nano-transfer-run");
+        let r2 = dir.join("1001-Nano-transfer-run");
+        fs::create_dir_all(&r1).unwrap();
+        fs::create_dir_all(&r2).unwrap();
+        fs::write(
+            r1.join("result.json"),
+            r#"{"robot":"Nano","kind":"table-transfer","task_success":false,"placed_count":1,"target_count":2,"measured_delta":1.0,"requested_delta":2.0,"joint":"left_j2_pitch","fixture":"standard","model_hash":"abc"}"#,
+        )
+        .unwrap();
+        fs::write(
+            r2.join("result.json"),
+            r#"{"robot":"Nano","kind":"table-transfer","task_success":true,"placed_count":2,"target_count":2,"measured_delta":2.0,"requested_delta":2.0,"joint":"left_j2_pitch","fixture":"standard","model_hash":"abc"}"#,
+        )
+        .unwrap();
+        let mut w = Workbench::with_root(dir.clone());
+        assert_eq!(w.selected.as_deref(), Some(r2.as_path()));
+        assert!(
+            w.comparison.is_none(),
+            "table-transfer must not compute a radian comparison diff: {:?}",
+            w.comparison
+        );
+
+        // 3. SelectTrialPath switches Workbench to a nested batch trial and persists across reload.
+        w.dispatch(Action::SelectTrialPath(rep_dir.clone()));
+        assert_eq!(
+            w.selected.as_deref().and_then(|p| fs::canonicalize(p).ok()),
+            fs::canonicalize(&rep_dir).ok()
+        );
+        assert_eq!(w.evidence["task_success"], false);
+        let reloaded = Workbench::with_root(dir.clone());
+        assert_eq!(
+            reloaded.selected.as_deref().and_then(|p| fs::canonicalize(p).ok()),
+            fs::canonicalize(&rep_dir).ok()
+        );
+
+        // 4. Exporting rep-0001 from two distinct batches preserves unique batch identity.
+        let batch_b = dir.join("experiments/batch-b");
+        let rep_b = batch_b.join("rep-0001");
+        fs::create_dir_all(&rep_b).unwrap();
+        fs::write(
+            batch_b.join("controller.json"),
+            r#"{"robot":"Nano","kind":"table-transfer","task":"Place 2 cubes"}"#,
+        )
+        .unwrap();
+        fs::write(
+            batch_b.join("batch.json"),
+            r#"{"batch_id":"batch-b","repetitions":[{"run_id":"rep-0001","seed":9,"status":"completed"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            rep_b.join("result.json"),
+            r#"{"robot":"Nano","kind":"table-transfer","task_success":true,"placed_count":2,"target_count":2,"measured_delta":2.0,"requested_delta":2.0,"steps":120}"#,
+        )
+        .unwrap();
+        let rec = r#"{"joints":["left_j2_pitch"],"dt_s":0.05,"samples":[{"step":0,"state":[0.0],"action":[0.1]},{"step":1,"state":[0.05],"action":[0.1]}]}"#;
+        fs::write(rep_dir.join("recording.json"), rec).unwrap();
+        fs::write(rep_b.join("recording.json"), rec).unwrap();
+
+        let out_a = dir.join("exports/exp-a");
+        let out_b = dir.join("exports/exp-b");
+        export_native_lerobot_dataset(&rep_dir, &out_a).unwrap();
+        export_native_lerobot_dataset(&rep_b, &out_b).unwrap();
+        let meta_a = read(&out_a.join("dataset/meta"), "aisle.json").unwrap();
+        let meta_b = read(&out_b.join("dataset/meta"), "aisle.json").unwrap();
+        assert_eq!(meta_a["trial"], "batch-a:rep-0001");
+        assert_eq!(meta_a["batch_id"], "batch-a");
+        assert_eq!(meta_a["run_id"], "rep-0001");
+        assert_eq!(meta_b["trial"], "batch-b:rep-0001");
+        assert_eq!(meta_b["batch_id"], "batch-b");
+        assert_eq!(meta_b["run_id"], "rep-0001");
+        assert_ne!(meta_a["trial"], meta_b["trial"]);
+        let exp_a = read(&out_a, "export.json").unwrap();
+        let exp_b = read(&out_b, "export.json").unwrap();
+        assert_eq!(exp_a["trial"], "batch-a:rep-0001");
+        assert_eq!(exp_b["trial"], "batch-b:rep-0001");
+
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,8 +1,11 @@
 /target/
+/target-bundle/
 /.venv*/
 /datasets/
 **/__pycache__/
 *.pyc
 /data/g1/meshes/
 /tools/aisle-validation/runs/
+/tools/*-run/
+/tools/dora_skill_factory/experiments/
 .DS_Store

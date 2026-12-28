@@ -316,11 +316,15 @@ pub(crate) fn load_frozen_skill_in(base_dir: &Path, skill_id: &str) -> Option<Fr
         .as_f64()
         .or_else(|| verdict_json["wall_time_s"].as_f64())
         .unwrap_or(0.0);
-    let passed = skill_json["passed"]
-        .as_bool()
-        .or_else(|| gate_json["gate_passed"].as_bool())
-        .or_else(|| verdict_json["passed"].as_bool())
-        .unwrap_or(false);
+    // Historical distilled packages copied the source trial's verdict. They
+    // have no execution evidence for the generated program itself.
+    let inherited = skill_json["verification_tier"] == "trial-distilled";
+    let passed = !inherited
+        && skill_json["passed"]
+            .as_bool()
+            .or_else(|| gate_json["gate_passed"].as_bool())
+            .or_else(|| verdict_json["passed"].as_bool())
+            .unwrap_or(false);
     let gate_passed_count = gate_json["passed_count"]
         .as_u64()
         .or_else(|| skill_json["gate"]["passed_count"].as_u64())
@@ -349,22 +353,27 @@ pub(crate) fn load_frozen_skill_in(base_dir: &Path, skill_id: &str) -> Option<Fr
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect();
-    let verification_tier = skill_json["verification_tier"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            if gate_trials.is_some_and(|n| n > 1) && passed {
-                "gate-verified".to_owned()
-            } else if passed {
-                "scene-verified".to_owned()
-            } else {
-                "draft-unverified".to_owned()
-            }
-        });
+    let verification_tier = if inherited {
+        "draft-unverified".to_owned()
+    } else {
+        skill_json["verification_tier"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if gate_trials.is_some_and(|n| n > 1) && passed {
+                    "gate-verified".to_owned()
+                } else if passed {
+                    "scene-verified".to_owned()
+                } else {
+                    "draft-unverified".to_owned()
+                }
+            })
+    };
 
     let checks_src = skill_json["checks"]
         .as_array()
-        .or_else(|| verdict_json["checks"].as_array());
+        .or_else(|| verdict_json["checks"].as_array())
+        .filter(|_| !inherited);
     let mut checks = Vec::new();
     let mut tilt_deg = verdict_json["eval"]["wheel_guard"]["peak_tilt_deg"]
         .as_f64()
@@ -1741,8 +1750,68 @@ pub fn create_custom_scenario_in(base_dir: &Path, req: &NewScenarioRequest) -> i
     Ok(dest)
 }
 
+/// Default for the Run panel and controllers launched before the panel opens.
+pub fn nexus_arena_url() -> String {
+    ["AISLE_ARP_ARENA_URL", "ARENA_URL"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .map(|url| url.trim().trim_end_matches('/').to_owned())
+        .find(|url| !url.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:8766".to_owned())
+}
+
+/// Read the independent judge and the one-trial gate for this run. A process
+/// exit code alone does not establish what happened in the simulator.
+pub(super) fn measured_gate(
+    dir: &Path,
+    scenario: &str,
+    exited_ok: bool,
+) -> io::Result<(Value, bool, u64)> {
+    let verdict = read_json(&dir.join("verdict.json"))
+        .ok_or_else(|| io::Error::other("Missing Dora judge verdict"))?;
+    let gate = read_json(&dir.join("gate_report.json"))
+        .ok_or_else(|| io::Error::other("Missing Dora gate report"))?;
+    let trial = &gate["trials"][0];
+    let ticks = verdict["tick"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| io::Error::other("Missing measured Dora ticks"))?;
+    if gate["scenario_id"] != scenario
+        || gate["trials_executed"] != 1
+        || gate["trials"].as_array().map(Vec::len) != Some(1)
+        || trial["ticks"] != ticks
+        || !verdict["passed"].is_boolean()
+        || !gate["gate_passed"].is_boolean()
+        || !trial["passed"].is_boolean()
+        || !verdict["checks"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a.iter().all(|c| c["passed"].is_boolean()))
+    {
+        return Err(io::Error::other(
+            "Dora gate does not match the selected scenario and recorded trial",
+        ));
+    }
+    let passed = exited_ok
+        && gate["gate_passed"] == true
+        && trial["passed"] == true
+        && verdict["passed"] == true
+        && verdict["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["passed"] == true);
+    Ok((verdict, passed, ticks))
+}
+
 /// Lightweight zero-dependency HTTP GET `/health` probe against `nano_sim_server`.
-pub fn probe_arena_health(arena_url: &str) -> Result<String, String> {
+pub fn mujoco_arena_url() -> String {
+    std::env::var("DOROBOT_MUJOCO_ARENA_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:8767".to_owned())
+}
+
+pub fn probe_arena_health_json(arena_url: &str) -> Result<Value, String> {
     let stripped = arena_url
         .trim()
         .trim_start_matches("http://")
@@ -1765,9 +1834,44 @@ pub fn probe_arena_health(arena_url: &str) -> Result<String, String> {
     let mut raw = String::new();
     let _ = stream.read_to_string(&mut raw);
     let body = raw.split("\r\n\r\n").nth(1).unwrap_or(raw.as_str()).trim();
-    let v: Value =
-        serde_json::from_str(body).map_err(|_| format!("Non-JSON health response from {host_port}"))?;
+    serde_json::from_str(body).map_err(|_| format!("Non-JSON health response from {host_port}"))
+}
+
+pub fn probe_arena_health(arena_url: &str) -> Result<String, String> {
+    let v = probe_arena_health_json(arena_url)?;
     let backend = v["backend"].as_str().unwrap_or("unknown");
+    let robot = v["robot"].as_str().unwrap_or("Adora Nano");
+    let tick = v["tick"].as_u64().unwrap_or(0);
+    Ok(format!("Online · {backend} · {robot} · tick {tick}"))
+}
+
+pub fn probe_mujoco_arena_health(arena_url: &str) -> Result<String, String> {
+    let v = probe_arena_health_json(arena_url)?;
+    if !v["engine"]
+        .as_str()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mujoco"))
+    {
+        return Err(format!(
+            "Arena at {arena_url} is not MuJoCo (engine={:?})",
+            v["engine"]
+        ));
+    }
+    let backend = v["backend"].as_str().unwrap_or("mujoco");
+    let tick = v["tick"].as_u64().unwrap_or(0);
+    Ok(format!("Online · {backend} · tick {tick}"))
+}
+
+pub fn probe_nexus_arena_health(arena_url: &str) -> Result<String, String> {
+    let v = probe_arena_health_json(arena_url)?;
+    if v["engine"]
+        .as_str()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mujoco"))
+    {
+        return Err(format!(
+            "Arena at {arena_url} is MuJoCo, expected Nexus 3D"
+        ));
+    }
+    let backend = v["backend"].as_str().unwrap_or("nexus");
     let robot = v["robot"].as_str().unwrap_or("Adora Nano");
     let tick = v["tick"].as_u64().unwrap_or(0);
     Ok(format!("Online · {backend} · {robot} · tick {tick}"))
@@ -1778,6 +1882,14 @@ pub fn probe_arena_health(arena_url: &str) -> Result<String, String> {
 pub fn fetch_arena_live_frame(
     arena_url: &str,
     cached_env: &mut Option<(u64, std::sync::Arc<dorobot_nexus_native::NexusEnvironment>)>,
+) -> Result<dorobot_nexus_native::LiveSceneFrame, String> {
+    fetch_arena_frame_for_scenario(arena_url, cached_env, None)
+}
+
+pub(crate) fn fetch_arena_frame_for_scenario(
+    arena_url: &str,
+    cached_env: &mut Option<(u64, std::sync::Arc<dorobot_nexus_native::NexusEnvironment>)>,
+    scenario_id: Option<&str>,
 ) -> Result<dorobot_nexus_native::LiveSceneFrame, String> {
     let stripped = arena_url
         .trim()
@@ -1812,6 +1924,10 @@ pub fn fetch_arena_live_frame(
         serde_json::from_slice(&raw[sep + 4..]).map_err(|e| format!("Invalid /scene/frame JSON: {e}"))?;
     if v["ok"].as_bool() == Some(false) {
         return Err("Arena returned ok=false".into());
+    }
+    // While the runner starts, the server may still be showing another skill.
+    if scenario_id.is_some_and(|id| v["scenario_id"] != id) {
+        return Err("Waiting for the selected scenario".into());
     }
     let raw_env_id = v["env_id"].as_u64().unwrap_or(1);
     let env_arc = if v["env"].is_object() {
@@ -2074,43 +2190,41 @@ pub struct DistilledSkillReport {
     pub verification_tier: String,
 }
 
-fn infer_color_token(name: &str, hex: &str) -> &'static str {
-    let low = name.to_ascii_lowercase();
-    for (kw, col) in [
-        ("red", "red"),
-        ("blue", "blue"),
-        ("green", "green"),
-        ("yellow", "yellow"),
-        ("cyan", "cyan"),
-        ("purple", "purple"),
-        ("orange", "orange"),
-    ] {
-        if low.contains(kw) {
-            return col;
+fn pickup_color(obj: &dorobot_nexus_native::NexusEnvObject) -> Option<&'static str> {
+    let colors = ["red", "blue", "green", "yellow", "cyan", "purple", "orange"];
+    let token = obj.color.as_deref().unwrap_or_default().trim();
+    let declared = colors
+        .iter()
+        .copied()
+        .find(|c| token.eq_ignore_ascii_case(c) || token.eq_ignore_ascii_case(color_hex(c).1));
+    let mut words = colors.into_iter().filter(|c| {
+        obj.name
+            .split(|v: char| !v.is_ascii_alphabetic())
+            .any(|w| w.eq_ignore_ascii_case(c))
+    });
+    let named = words.next();
+    if words.next().is_some() || (declared.is_some() && named.is_some() && declared != named) {
+        return None;
+    }
+    if token.is_empty() {
+        named
+    } else {
+        declared
+    }
+}
+
+fn transfer_objects(scene: &Value) -> io::Result<Vec<dorobot_nexus_native::NexusEnvObject>> {
+    let objects: Vec<dorobot_nexus_native::NexusEnvObject> =
+        serde_json::from_value(scene["objects"].clone()).map_err(io::Error::other)?;
+    let mut names = std::collections::BTreeSet::new();
+    for o in &objects {
+        if o.name.is_empty() || !names.insert(&o.name) || o.dimensions_m.iter().any(|&d| d <= 0.0) {
+            return Err(io::Error::other(
+                "Expected unique object names and positive dimensions",
+            ));
         }
     }
-    let h = hex.trim().trim_start_matches('#');
-    if h.len() == 6 {
-        if let (Ok(r), Ok(g), Ok(b)) = (
-            u8::from_str_radix(&h[0..2], 16),
-            u8::from_str_radix(&h[2..4], 16),
-            u8::from_str_radix(&h[4..6], 16),
-        ) {
-            if r > 150 && g < 100 && b < 100 {
-                return "red";
-            }
-            if b > 150 && r < 100 {
-                return "blue";
-            }
-            if g > 150 && r < 100 && b < 100 {
-                return "green";
-            }
-            if r > 180 && g > 160 && b < 100 {
-                return "yellow";
-            }
-        }
-    }
-    "red"
+    Ok(objects)
 }
 
 fn write_dora_skill_manifest_and_launcher(
@@ -2157,9 +2271,9 @@ fn write_dora_skill_manifest_and_launcher(
     Ok(())
 }
 
-fn write_default_dora_dataflow(pkg_dir: &Path, sid: &str) -> io::Result<()> {
+fn write_default_dora_dataflow(pkg_dir: &Path, sid: &str, install_dir: &Path) -> io::Result<()> {
     let node_bin = find_dora_node_bin();
-    let skill_bin = pkg_dir.join("skill_node");
+    let skill_bin = install_dir.join("skill_node");
     let yaml = format!(
         r#"nodes:
   - id: arena_node
@@ -2415,11 +2529,80 @@ pub fn trial_to_dora_scenario(
     out_factory_dir: &Path,
     require_passed: bool,
 ) -> io::Result<(String, String, PathBuf, Value)> {
-    let scene_val = read_json(&trial_dir.join("scene.json"))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Missing trial scene.json"))?;
-    let controller_val = read_json(&trial_dir.join("controller.json")).unwrap_or_else(|| json!({}));
+    let draft = pickup_draft(trial_dir, task_name_override, require_passed)?;
+    let path = publish_scenario(out_factory_dir, &draft.id, &draft.scenario)?;
+    Ok((draft.id, draft.title, path, draft.scenario))
+}
+
+struct PickupDraft {
+    id: String,
+    title: String,
+    scenario: Value,
+    code: String,
+    result: Value,
+}
+
+fn publish_scenario(factory: &Path, id: &str, scenario: &Value) -> io::Result<PathBuf> {
+    let dir = factory.join("scenarios");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{id}.json"));
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer_pretty(tmp.as_file_mut(), scenario)?;
+    if let Err(e) = tmp.persist_noclobber(&path) {
+        if e.error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(e.error);
+        }
+        if read_json(&path).as_ref() != Some(scenario) {
+            return Err(io::Error::other(
+                "Scenario name already in use for a different task or scene",
+            ));
+        }
+    }
+    Ok(path)
+}
+
+fn pickup_draft(
+    trial_dir: &Path,
+    task_name_override: Option<&str>,
+    require_passed: bool,
+) -> io::Result<PickupDraft> {
+    let controller_val = read_json(&trial_dir.join("controller.json"))
+        .ok_or_else(|| io::Error::other("Missing transfer controller"))?;
     let result_val = read_json(&trial_dir.join("result.json"))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Missing trial result.json"))?;
+
+    if controller_val["kind"] != "table-transfer"
+        || result_val["kind"] != "table-transfer"
+        || controller_val["robot"] != "Nano"
+        || result_val["robot"] != "Nano"
+        || result_val["controller_hash"]
+            != dorobot_nexus_native::sha256_file(&trial_dir.join("controller.json"))?
+    {
+        return Err(io::Error::other(
+            "Only a matching Nano table-transfer controller and result can produce a pickup draft",
+        ));
+    }
+    let environment = trial_dir.join("environment.json");
+    if let Some(expected) = result_val.get("environment_sha256") {
+        if expected != &dorobot_nexus_native::sha256_file(&environment)? {
+            return Err(io::Error::other(
+                "Realized environment changed since the simulation",
+            ));
+        }
+    }
+    let scene_val = if environment.exists() {
+        read_json(&environment)
+    } else {
+        read_json(&trial_dir.join("gpu_frames.json"))
+            .and_then(|mut f| f.get_mut("env").map(Value::take))
+            .or_else(|| read_json(&trial_dir.join("scene.json")))
+    }
+    .filter(|s| {
+        s["objects"]
+            .as_array()
+            .is_some_and(|objects| !objects.is_empty())
+    })
+    .ok_or_else(|| io::Error::other("Missing the realized transfer environment"))?;
 
     if require_passed && result_val["task_success"].as_bool() != Some(true) {
         return Err(io::Error::other(
@@ -2466,83 +2649,58 @@ pub fn trial_to_dora_scenario(
         );
     }
 
-    let objects = scene_val["objects"].as_array().cloned().unwrap_or_default();
-    let mut dyn_objs: Vec<String> = result_val["cubes"]
+    let objects = transfer_objects(&scene_val)?;
+    let cubes = result_val["cubes"]
         .as_object()
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_default();
-    if dyn_objs.is_empty() {
-        dyn_objs = objects
-            .iter()
-            .filter(|o| o["movable"].as_bool().unwrap_or(false))
-            .filter_map(|o| o["name"].as_str().map(str::to_owned))
-            .collect();
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| io::Error::other("No measured cube placements in this result"))?;
+    let dyn_objs: Vec<String> = match result_val.get("requested") {
+        Some(requested) => serde_json::from_value(requested.clone())?,
+        None => cubes.keys().cloned().collect(),
+    };
+    if dyn_objs.len() != cubes.len() || !cubes.keys().all(|name| dyn_objs.contains(name)) {
+        return Err(io::Error::other(
+            "Requested targets differ from the measured cube placements",
+        ));
     }
-
-    // Collect static furniture candidates that can serve as placement surfaces.
-    let static_surfaces: Vec<&Value> = objects
-        .iter()
-        .filter(|o| {
-            !o["movable"].as_bool().unwrap_or(false)
-                && o["dimensions_m"][2].as_f64().unwrap_or(0.0) >= 0.20
-                && !o["name"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_ascii_lowercase()
-                    .contains("backrest")
-        })
-        .collect();
-
-    // Build real physical judge predicates from the passing trial's cubes & surfaces.
     let mut predicates = Vec::new();
-    let mut matched_surface_names: Vec<String> = Vec::new();
-    if let Some(cubes) = result_val["cubes"].as_object() {
-        for (cname, cval) in cubes {
-            if cval["placed"].as_bool() != Some(true) {
-                continue;
-            }
-            let fpos = cval["final_pos_m"].as_array();
-            let nearest_surf = fpos.and_then(|fp| {
-                let fx = fp.first()?.as_f64()?;
-                let fy = fp.get(1)?.as_f64()?;
-                static_surfaces
-                    .iter()
-                    .min_by(|a, b| {
-                        let da = (a["position_m"][0].as_f64().unwrap_or(0.0) - fx)
-                            .hypot(a["position_m"][1].as_f64().unwrap_or(0.0) - fy);
-                        let db = (b["position_m"][0].as_f64().unwrap_or(0.0) - fx)
-                            .hypot(b["position_m"][1].as_f64().unwrap_or(0.0) - fy);
-                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .and_then(|s| s["name"].as_str().map(str::to_owned))
-            });
-            if let Some(sname) = nearest_surf {
-                if !matched_surface_names.contains(&sname) {
-                    matched_surface_names.push(sname.clone());
-                }
-                let pred_id = sanitize_scenario_id(&format!("{cname}_placed"));
-                predicates.push(json!({
-                    "name": pred_id,
-                    "type": "object_on_surface",
-                    "object": cname,
-                    "surface": sname,
-                    "min_lift_m": 0.12
-                }));
-            }
+    for name in &dyn_objs {
+        let cube = &cubes[name];
+        let target = objects
+            .iter()
+            .find(|o| o.name == *name && o.movable)
+            .ok_or_else(|| io::Error::other(format!("Missing movable target {name}")))?;
+        let dims: [f64; 3] = serde_json::from_value(cube["dimensions_m"].clone())?;
+        if cube["placed"] != true
+            || cube["picked_up"] != true
+            || cube["passed"] != true
+            || !cube["max_lift_m"].as_f64().is_some_and(|lift| lift >= 0.12)
+            || dims
+                .iter()
+                .zip(target.dimensions_m)
+                .any(|(a, b)| (a - b).abs() > 1e-6)
+        {
+            return Err(io::Error::other(format!(
+                "No matching completed placement for {name}"
+            )));
         }
-    }
-    // If multiple surfaces (e.g. chairs) were used, relax individual predicates to `object_on_any_surface`
-    // so generalized skills can place onto any valid chair seat!
-    if matched_surface_names.len() > 1 {
-        for pred in &mut predicates {
-            if pred["type"] == "object_on_surface" {
-                pred["type"] = json!("object_on_any_surface");
-                pred["surfaces"] = json!(matched_surface_names);
-                if let Some(obj) = pred.as_object_mut() {
-                    obj.remove("surface");
-                }
-            }
-        }
+        let pos: [f64; 3] =
+            serde_json::from_value(cube["final_pos_m"].clone()).map_err(io::Error::other)?;
+        let requested = cube["target_surface"]
+            .as_str()
+            .or_else(|| result_val["target_surface"].as_str());
+        let mut matches = objects.iter().filter(|o| {
+            requested.is_none_or(|s| s == o.name)
+                && dorobot_nexus_native::pickup::supports_placement(o, pos, target.dimensions_m[2])
+        });
+        let surface = matches
+            .next()
+            .filter(|_| matches.next().is_none())
+            .ok_or_else(|| io::Error::other(format!("No unique supporting surface for {name}")))?;
+        predicates.push(json!({
+            "name":sanitize_scenario_id(&format!("{name}_placed")),
+            "type":"object_on_surface", "object":name,"surface":surface.name,"min_lift_m":0.12
+        }));
     }
     predicates.push(json!({
         "name": "zero_obstacle_contacts",
@@ -2557,15 +2715,12 @@ pub fn trial_to_dora_scenario(
     // Build anti-cheat-safe instruction (lists only static room obstacles, NEVER dynamic cube coords).
     let mut static_notes = Vec::new();
     for o in &objects {
-        if o["movable"].as_bool().unwrap_or(false) {
+        if o.movable {
             continue;
         }
-        let name = o["name"].as_str().unwrap_or("obstacle");
-        let px = o["position_m"][0].as_f64().unwrap_or(0.0);
-        let py = o["position_m"][1].as_f64().unwrap_or(0.0);
-        let dx = o["dimensions_m"][0].as_f64().unwrap_or(0.2);
-        let dy = o["dimensions_m"][1].as_f64().unwrap_or(0.2);
-        let dz = o["dimensions_m"][2].as_f64().unwrap_or(0.5);
+        let name = &o.name;
+        let [px, py, _] = o.position_m;
+        let [dx, dy, dz] = o.dimensions_m;
         static_notes.push(format!(
             "{name} at [{px:.2}, {py:.2}] size [{dx:.2}, {dy:.2}, {dz:.2}]"
         ));
@@ -2592,96 +2747,110 @@ pub fn trial_to_dora_scenario(
         "judge_predicates": predicates,
     });
 
-    let sc_dir = out_factory_dir.join("scenarios");
-    fs::create_dir_all(&sc_dir)?;
-    let sc_path = sc_dir.join(format!("{id}.json"));
-    let tmp = sc_dir.join(format!(".{id}.json.tmp"));
-    fs::write(&tmp, serde_json::to_vec_pretty(&scenario).map_err(io::Error::other)?)?;
-    fs::rename(&tmp, &sc_path)?;
-    Ok((id, title, sc_path, scenario))
+    let code = generate_pickup_dora_skill_source(&scenario)?;
+    Ok(PickupDraft {
+        id,
+        title,
+        scenario,
+        code,
+        result: result_val,
+    })
 }
 
 /// Generates a clean, zero-LLM, anti-cheat-compliant pure-Rust `NanoSkill` `skill_node.rs`
 /// template for a distilled main-workflow pickup task (uses onboard RGB `skill.perceive`,
 /// A* `skill.nav_plan`, `skill.grasp_floor_object`, and `skill.cradle_place_on_surface`).
-pub fn generate_pickup_dora_skill_source(scenario: &Value) -> String {
-    let title = scenario["title"].as_str().unwrap_or("Distilled pickup skill");
-    let objects = scenario["scene"]["objects"]
+pub fn generate_pickup_dora_skill_source(scenario: &Value) -> io::Result<String> {
+    let title = scenario["title"]
+        .as_str()
+        .unwrap_or("Distilled pickup skill");
+    let objects = transfer_objects(&scenario["scene"])?;
+    let goals = scenario["judge_predicates"]
         .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let mut static_obs_lines = Vec::new();
-    let mut target_colors = Vec::new();
-    let mut cube_size_m = 0.04_f64;
-    let mut surface_z_m = 0.50_f64;
-    let mut surface_xy = [0.95_f64, 0.0_f64];
-
-    for o in &objects {
-        let movable = o["movable"].as_bool().unwrap_or(false);
-        let name = o["name"].as_str().unwrap_or("object");
-        let px = o["position_m"][0].as_f64().unwrap_or(0.0);
-        let py = o["position_m"][1].as_f64().unwrap_or(0.0);
-        let dx = o["dimensions_m"][0].as_f64().unwrap_or(0.04);
-        let dy = o["dimensions_m"][1].as_f64().unwrap_or(0.04);
-        let dz = o["dimensions_m"][2].as_f64().unwrap_or(0.04);
-        let yaw = o["yaw_deg"].as_f64().unwrap_or(0.0);
-        if movable {
-            let col = infer_color_token(name, o["color"].as_str().unwrap_or(""));
-            if !target_colors.contains(&col) {
-                target_colors.push(col);
-            }
-            cube_size_m = dx.min(dy).clamp(0.025, 0.08);
-        } else {
-            let safe_name = name.replace('"', "'");
-            static_obs_lines.push(format!(
-                "    Obstacle {{ name: \"{safe_name}\", center: [{px:.3}, {py:.3}], half: [{:.3}, {:.3}], yaw_deg: {yaw:.1} }},",
-                dx * 0.5,
-                dy * 0.5
-            ));
-            let low = name.to_ascii_lowercase();
-            if low.contains("table") || low.contains("bench") || low.contains("chair") {
-                if !low.contains("backrest") && dz >= 0.35 && dz <= 0.85 {
-                    surface_z_m = dz;
-                    surface_xy = [px, py];
-                }
-            }
+        .ok_or_else(|| io::Error::other("Missing placement goals"))?;
+    let targets = scenario["dynamic_objects"]
+        .as_array()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| io::Error::other("Missing pickup targets"))?;
+    let mut target_lines = Vec::new();
+    for name in targets {
+        let obj = objects
+            .iter()
+            .find(|o| o.movable && name == o.name.as_str())
+            .ok_or_else(|| io::Error::other("Missing target cube"))?;
+        let color =
+            pickup_color(obj).ok_or_else(|| io::Error::other("Unrecognized pickup color"))?;
+        if objects
+            .iter()
+            .filter(|o| o.movable && pickup_color(o) == Some(color))
+            .count()
+            != 1
+        {
+            return Err(io::Error::other(format!(
+                "Perception cannot distinguish multiple {color} objects"
+            )));
         }
+        let [size, width, height] = obj.dimensions_m;
+        if obj.shape != dorobot_nexus_native::NexusObjectShape::Box
+            || (size - width).abs() > 1e-6
+            || (size - height).abs() > 1e-6
+        {
+            return Err(io::Error::other("Pickup drafts support cubes only"));
+        }
+        let goal = goals
+            .iter()
+            .find(|p| p["type"] == "object_on_surface" && p["object"] == *name)
+            .ok_or_else(|| io::Error::other("Missing cube placement goal"))?;
+        let surface = objects
+            .iter()
+            .find(|o| !o.movable && goal["surface"] == o.name)
+            .ok_or_else(|| io::Error::other("Missing target surface"))?;
+        let [x, y, z] = surface.position_m;
+        let top = z + surface.dimensions_m[2];
+        target_lines.push(format!(
+            "    ({color:?}, {size:?}, [{x:?}, {y:?}], {top:?}),"
+        ));
     }
-    if target_colors.is_empty() {
-        target_colors.push("red");
+    let targets_block = target_lines.join("\n");
+    let mut static_obs_lines = Vec::new();
+    for o in objects.iter().filter(|o| !o.movable) {
+        let [px, py, _] = o.position_m;
+        let [dx, dy, _] = o.dimensions_m;
+        let yaw = o.yaw_deg;
+        // The SDK inserts this string inside a JSON string literal.
+        let encoded = serde_json::to_string(&o.name).map_err(io::Error::other)?;
+        let safe_name = &encoded[1..encoded.len() - 1];
+        static_obs_lines.push(format!(
+            "    Obstacle {{ name: {safe_name:?}, center: [{px:?}, {py:?}], half: [{:?}, {:?}], yaw_deg: {yaw:?} }},",
+            dx * 0.5, dy * 0.5
+        ));
     }
-    let colors_lit = target_colors
-        .iter()
-        .map(|c| format!("\"{c}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
     let obs_block = static_obs_lines.join("\n");
 
-    format!(
+    Ok(format!(
         r#"//! Auto-distilled Pure-Rust Dora 1.1.0 Skill: {title}
 //! Uses strictly onboard RGB perception + A* navigation + guarded manipulation via `NanoSkill`.
 
-use crate::sdk::{{clamp, dist2, obj_world_xy, NanoSkill, Obstacle}};
+use crate::sdk::{{dist2, obj_world_xy, NanoSkill, Obstacle}};
 
 const OBSTACLES: &[Obstacle<'static>] = &[
 {obs_block}
 ];
 
-const TARGET_COLORS: &[&str] = &[{colors_lit}];
-const CUBE_SIZE_M: f64 = {cube_size_m:.4};
-const SURFACE_Z_M: f64 = {surface_z_m:.3};
-const SURFACE_XY: [f64; 2] = [{sx:.3}, {sy:.3}];
+const TARGETS: &[(&str, f64, [f64; 2], f64)] = &[
+{targets_block}
+];
 
 pub fn run(skill: &NanoSkill) -> Result<(), String> {{
-    println!("[skill] starting distilled Dora 1.1.0 skill: {title}");
+    println!("[skill] starting distilled Dora 1.1.0 skill: {{}}", "{title}");
     skill.observe_posture()?;
     let scan_yaws = [0.0, 45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0];
 
-    for &color in TARGET_COLORS {{
+    for &(color, cube_size_m, surface_xy, surface_z_m) in TARGETS {{
         let mut found_world: Option<[f64; 2]> = None;
         for &yaw in &scan_yaws {{
             skill.turn_to_yaw(yaw, 0.65)?;
-            let det = skill.perceive(&[color], CUBE_SIZE_M, &[], false, false)?;
+            let det = skill.perceive(&[color], cube_size_m, &[], false, false)?;
             if !det.wheel_guard_ok {{
                 return Err(format!("wheel guard tripped: tilt={{:.2}}", det.tilt_deg));
             }}
@@ -2691,8 +2860,7 @@ pub fn run(skill: &NanoSkill) -> Result<(), String> {{
             }}
         }}
         let Some(cube_w) = found_world else {{
-            println!("[skill] no remaining {{color}} cube detected on floor");
-            continue;
+            return Err(format!("No {{color}} cube detected"));
         }};
         let s = skill.sense()?;
         let dir_x = cube_w[0] - s.odometry.x_m;
@@ -2707,17 +2875,16 @@ pub fn run(skill: &NanoSkill) -> Result<(), String> {{
         let yaw_deg = (cube_w[1] - stand[1]).atan2(cube_w[0] - stand[0]).to_degrees();
         skill.turn_to_yaw(yaw_deg, 0.65)?;
         skill.observe_posture()?;
-        let det = skill.perceive(&[color], CUBE_SIZE_M, &[], false, false)?;
-        if let Some(c) = det.cube(color) {{
-            let _ = skill.grasp_floor_object(c.base_xy, CUBE_SIZE_M, CUBE_SIZE_M)?;
-        }}
+        let det = skill.perceive(&[color], cube_size_m, &[], false, false)?;
+        let c = det.cube(color).ok_or_else(|| format!("Lost the {{color}} cube"))?;
+        skill.grasp_floor_object(c.base_xy, cube_size_m, cube_size_m)?;
 
         // Navigate toward placement surface and dock cleanly before releasing.
         let s2 = skill.sense()?;
-        let dx = SURFACE_XY[0] - s2.odometry.x_m;
-        let dy = SURFACE_XY[1] - s2.odometry.y_m;
+        let dx = surface_xy[0] - s2.odometry.x_m;
+        let dy = surface_xy[1] - s2.odometry.y_m;
         let sd = dx.hypot(dy).max(1e-3);
-        let dock = [SURFACE_XY[0] - 0.48 * dx / sd, SURFACE_XY[1] - 0.48 * dy / sd];
+        let dock = [surface_xy[0] - 0.48 * dx / sd, surface_xy[1] - 0.48 * dy / sd];
         if dist2([s2.odometry.x_m, s2.odometry.y_m], dock) > 0.06 {{
             let pts2 = skill.nav_plan([s2.odometry.x_m, s2.odometry.y_m], dock, OBSTACLES, 0.25, None)?;
             if !pts2.is_empty() {{
@@ -2726,21 +2893,16 @@ pub fn run(skill: &NanoSkill) -> Result<(), String> {{
         }}
         let dock_yaw = dy.atan2(dx).to_degrees();
         skill.turn_to_yaw(dock_yaw, 0.55)?;
-        let _ = clamp(SURFACE_Z_M, 0.30, 0.85);
-        skill.cradle_place_on_surface(SURFACE_Z_M, 0.34, 0.14, CUBE_SIZE_M)?;
+        skill.cradle_place_on_surface(surface_z_m, 0.34, 0.14, cube_size_m)?;
     }}
     skill.stop()?;
     Ok(())
 }}
 "#,
-        title = title,
+        title = title.escape_default(),
         obs_block = obs_block,
-        colors_lit = colors_lit,
-        cube_size_m = cube_size_m,
-        surface_z_m = surface_z_m,
-        sx = surface_xy[0],
-        sy = surface_xy[1],
-    )
+        targets_block = targets_block,
+    ))
 }
 
 /// Distills a passing main-workflow trial into a deduplicated Dora 1.1.0 skill package under
@@ -2752,101 +2914,120 @@ pub fn distill_trial_to_dora_skill(
     task_name_override: Option<&str>,
 ) -> io::Result<DistilledSkillReport> {
     let out_factory = user_factory_dir_in(aisle_root);
-    let (id, title, scenario_path, scenario) =
-        trial_to_dora_scenario(trial_dir, task_name_override, &out_factory, true)?;
-
-    // Content fingerprint for deduplication across repeated runs of the exact same task+scene.
-    let result_val = read_json(&trial_dir.join("result.json")).unwrap_or_else(|| json!({}));
+    // Serialize the shared index update, including automatic distillation on job completion.
+    static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
+    let PickupDraft {
+        id,
+        title,
+        scenario,
+        code,
+        result: result_val,
+    } = pickup_draft(trial_dir, task_name_override, true)?;
     let controller_hash = result_val["controller_hash"]
         .as_str()
         .unwrap_or("")
         .to_owned();
-    let scene_bytes = fs::read(trial_dir.join("scene.json")).unwrap_or_default();
+    let scene_bytes = serde_json::to_vec(&scenario["scene"]).map_err(io::Error::other)?;
     let scene_sha = format!("{:x}", Sha256::digest(&scene_bytes));
-    let fingerprint = format!("{id}:{controller_hash}:{}", &scene_sha[..16.min(scene_sha.len())]);
+    let code_sha = format!("{:x}", Sha256::digest(code.as_bytes()));
+    let fingerprint = format!("draft-v2:{id}:{controller_hash}:{scene_sha}:{code_sha}");
 
     let index_path = out_factory.join("distilled_index.json");
     let mut index = read_json(&index_path).unwrap_or_else(|| json!({}));
     let pkg_dir = out_factory.join("skills").join(&id);
-    if index["fingerprints"][&fingerprint].is_string()
-        && pkg_dir.join("manifest.json").is_file()
-        && pkg_dir.join("skill_node.rs").is_file()
-    {
+    if pkg_dir.exists() {
+        let metadata = read_json(&pkg_dir.join("skill.json")).unwrap_or_default();
+        if metadata["draft_fingerprint"] != fingerprint
+            || !pkg_dir.join("manifest.json").is_file()
+            || !pkg_dir.join("main").is_file()
+            || !pkg_dir.join("dataflow.yml").is_file()
+            || dorobot_nexus_native::sha256_file(&pkg_dir.join("skill_node.rs"))? != code_sha
+        {
+            return Err(io::Error::other(
+                "A different or incomplete skill already uses this name",
+            ));
+        }
+        let scenario_path = publish_scenario(&out_factory, &id, &scenario)?;
         return Ok(DistilledSkillReport {
             skill_id: id,
             title,
             scenario_path,
             skill_dir: pkg_dir,
             deduplicated: true,
-            verification_tier: "trial-distilled".into(),
+            verification_tier: "draft-unverified".into(),
         });
     }
 
-    fs::create_dir_all(&pkg_dir)?;
-    let skill_src = generate_pickup_dora_skill_source(&scenario);
-    fs::write(pkg_dir.join("skill_node.rs"), &skill_src)?;
-    write_default_dora_dataflow(&pkg_dir, &id)?;
+    fs::create_dir_all(out_factory.join("skills"))?;
+    // The catalogs only see complete packages. Keep generated references pointed
+    // at the final location even while writing in the private staging directory.
+    let stage = tempfile::tempdir_in(&out_factory)?;
+    let pending = stage.path();
+    fs::write(pending.join("skill_node.rs"), &code)?;
+    write_default_dora_dataflow(pending, &id, &pkg_dir)?;
     write_dora_skill_manifest_and_launcher(
-        &pkg_dir,
+        pending,
         &id,
         &title,
         "main-workflow-distiller",
-        "trial-distilled",
+        "draft-unverified",
     )?;
 
-    // Preserve verified trial evidence & Metal GPU replay trace inside the skill package.
-    for fname in ["result.json", "gpu_frames.json", "frame.png", "recording.json"] {
+    // The imported evidence belongs to the parent simulation. Only a later
+    // independent execution can create a skill verdict or verification checks.
+    let source = pending.join("source_trial");
+    fs::create_dir(&source)?;
+    for fname in [
+        "result.json",
+        "controller.json",
+        "environment.json",
+        "gpu_frames.json",
+        "frame.png",
+        "recording.json",
+    ] {
         let src = trial_dir.join(fname);
         if src.is_file() {
-            let _ = fs::copy(&src, pkg_dir.join(fname));
+            fs::copy(&src, source.join(fname))?;
         }
     }
-    if trial_dir.join("result.json").is_file() {
-        let _ = fs::copy(trial_dir.join("result.json"), pkg_dir.join("verdict.json"));
+    if read_json(&source.join("result.json")).as_ref() != Some(&result_val)
+        || dorobot_nexus_native::sha256_file(&source.join("controller.json"))? != controller_hash
+    {
+        return Err(io::Error::other(
+            "The source trial changed during distillation",
+        ));
     }
-    let checks: Vec<Value> = scenario["judge_predicates"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|p| {
-            json!({
-                "name": p["name"].as_str().unwrap_or("check"),
-                "type": p["type"].as_str().unwrap_or(""),
-                "passed": true,
-                "detail": "Verified in main-workflow Metal Nexus 3D trial"
-            })
-        })
-        .collect();
     let skill_meta = json!({
         "id": id,
         "title": title,
+        "draft_fingerprint": fingerprint,
+        "source_result_sha256": dorobot_nexus_native::sha256_file(&source.join("result.json"))?,
         "outer_agent": "main-workflow-distiller",
         "runtime": "dora1.1.0+trial-distilled",
         "dora_version": "1.1.0",
-        "verification_tier": "trial-distilled",
+        "verification_tier": "draft-unverified",
         "language": "rust",
-        "passed": true,
-        "solved_on_round": 1,
-        "ticks": result_val["steps"].as_u64().unwrap_or(0),
-        "sim_time_s": result_val["sim_time_s"].as_f64().unwrap_or(0.0),
-        "wall_time_s": result_val["wall_time_s"].as_f64().unwrap_or(0.0),
-        "video_frames": 0,
+        "passed": false,
+        "status": "unverified",
         "source_trial": trial_dir.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-        "checks": checks,
+        "source_task_success": result_val["task_success"],
+        "source_controller_sha256": controller_hash,
+        "source_scene_sha256": scene_sha,
+        "checks": [],
     });
     fs::write(
-        pkg_dir.join("skill.json"),
-        serde_json::to_vec_pretty(&skill_meta).map_err(io::Error::other)?,
+        pending.join("skill.json"),
+        serde_json::to_vec_pretty(&skill_meta)?,
     )?;
+    let scenario_path = publish_scenario(&out_factory, &id, &scenario)?;
+    fs::rename(pending, &pkg_dir)?;
 
     if !index["fingerprints"].is_object() {
         index["fingerprints"] = json!({});
     }
     index["fingerprints"][&fingerprint] = json!(id);
-    fs::write(
-        &index_path,
-        serde_json::to_vec_pretty(&index).map_err(io::Error::other)?,
-    )?;
+    super::aisle::save_selection(&out_factory, "distilled_index.json", &index)?;
 
     Ok(DistilledSkillReport {
         skill_id: id,
@@ -2854,7 +3035,7 @@ pub fn distill_trial_to_dora_skill(
         scenario_path,
         skill_dir: pkg_dir,
         deduplicated: false,
-        verification_tier: "trial-distilled".into(),
+        verification_tier: "draft-unverified".into(),
     })
 }
 
@@ -2918,7 +3099,7 @@ pub fn save_distilled_arp_skill_with_trajectory(
         serde_json::to_vec_pretty(trajectory_json).map_err(io::Error::other)?,
     )?;
     fs::write(pkg_dir.join("skill_node.rs"), skill_src)?;
-    write_default_dora_dataflow(&pkg_dir, id)?;
+    write_default_dora_dataflow(&pkg_dir, id, &pkg_dir)?;
     // Do NOT emit `manifest.json` / executable `main` on unverified drafts — only `freeze_skill_package`
     // after passing the multi-trial Gate promotes a skill into `Task -> Skill library`!
     let _ = fs::remove_file(pkg_dir.join("manifest.json"));
@@ -3037,6 +3218,75 @@ pub fn import_studio_scene_as_scenario(
     Ok((id, dest))
 }
 
+pub fn build_start_mujoco_arena_command(
+    studio_root: &Path,
+    arena_url: &str,
+    scenario_path: Option<&Path>,
+) -> io::Result<Command> {
+    let bind = arena_url
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut script_cands = vec![
+        studio_root.join("tools/mujoco_sim_server/mujoco_sim_server.py"),
+        PathBuf::from("tools/mujoco_sim_server/mujoco_sim_server.py"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(contents) = exe.parent().and_then(|p| p.parent()) {
+            script_cands.push(
+                contents.join("Resources/studio/tools/mujoco_sim_server/mujoco_sim_server.py"),
+            );
+        }
+    }
+    let script = script_cands
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| io::Error::other("Missing tools/mujoco_sim_server/mujoco_sim_server.py"))?;
+
+    let mut py_cands = Vec::new();
+    if let Ok(p) = std::env::var("DOROBOT_MUJOCO_PYTHON") {
+        py_cands.push(PathBuf::from(p));
+    }
+    py_cands.push(PathBuf::from(&home).join("home/dorobot/dorobot-nexus/mujoco-stack/venv/bin/python"));
+    py_cands.push(PathBuf::from(&home).join("home/dorobot-nexus/mujoco-stack/venv/bin/python"));
+    py_cands.push(PathBuf::from("python3"));
+    let py = py_cands
+        .into_iter()
+        .find(|p| p.to_string_lossy() == "python3" || p.is_file())
+        .unwrap_or_else(|| PathBuf::from("python3"));
+
+    let mut urdf_cands = vec![
+        studio_root.join("data/adora_nano/adora_nano.urdf"),
+        PathBuf::from("data/adora_nano/adora_nano.urdf"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(contents) = exe.parent().and_then(|p| p.parent()) {
+            urdf_cands.push(contents.join("Resources/studio/data/adora_nano/adora_nano.urdf"));
+        }
+    }
+    let urdf = urdf_cands
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| studio_root.join("data/adora_nano/adora_nano.urdf"));
+
+    let mut cmd = Command::new(py);
+    cmd.current_dir(studio_root)
+        .arg(script)
+        .arg("--bind")
+        .arg(bind)
+        .arg("--urdf")
+        .arg(urdf)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(sc) = scenario_path.filter(|p| p.is_file()) {
+        cmd.arg("--scene").arg(sc);
+    }
+    Ok(cmd)
+}
+
 pub fn build_start_arena_command(studio_root: &Path, arena_url: &str) -> io::Result<Command> {
     let bin = find_arena_bin(studio_root).ok_or_else(|| {
         io::Error::other(
@@ -3137,6 +3387,29 @@ mod tests {
     }
 
     #[test]
+    fn pinned_skill_needs_measured_checks_from_its_own_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = |ok| measured_gate(dir.path(), "crate", ok).map(|v| v.1);
+        assert!(check(true).is_err());
+        let verdict = json!({"tick": 42, "passed":true, "checks":[{"passed":true}]});
+        fs::write(dir.path().join("verdict.json"), verdict.to_string()).unwrap();
+        let mut gate = json!({"scenario_id":"different","trials_executed":1,"gate_passed":true,
+            "trials":[{"ticks":42,"passed":true}]});
+        let save = |gate: &Value| {
+            fs::write(dir.path().join("gate_report.json"), gate.to_string()).unwrap()
+        };
+        save(&gate);
+        assert!(check(true).is_err());
+        gate["scenario_id"] = json!("crate");
+        save(&gate);
+        assert!(check(true).unwrap());
+        assert!(!check(false).unwrap());
+        gate["trials"][0]["ticks"] = json!(43);
+        save(&gate);
+        assert!(check(true).is_err());
+    }
+
+    #[test]
     fn trial_distillation_produces_dora_1_1_package_and_deduplicates() {
         let tmp = tempfile::tempdir().unwrap();
         let aisle_root = tmp.path().join("aisle");
@@ -3160,6 +3433,7 @@ mod tests {
         fs::write(
             trial.join("controller.json"),
             serde_json::to_vec(&json!({
+                "robot": "Nano",
                 "kind": "table-transfer",
                 "task": "Place all red and blue cubes onto the chair seats."
             }))
@@ -3170,11 +3444,13 @@ mod tests {
             trial.join("result.json"),
             serde_json::to_vec(&json!({
                 "task_success": true,
-                "controller_hash": "deadbeef01",
+                "robot": "Nano",
+                "kind": "table-transfer",
+                "controller_hash": dorobot_nexus_native::sha256_file(&trial.join("controller.json")).unwrap(),
                 "environment_contacts": {},
                 "cubes": {
-                    "Red Cube 1": { "placed": true, "final_pos_m": [0.91, 0.29, 0.47] },
-                    "Blue Cube 1": { "placed": true, "final_pos_m": [0.89, -0.31, 0.47] }
+                    "Red Cube 1": { "placed": true, "picked_up": true, "passed": true, "max_lift_m": 0.5, "dimensions_m":[0.03,0.03,0.03], "final_pos_m": [0.91, 0.29, 0.47] },
+                    "Blue Cube 1": { "placed": true, "picked_up": true, "passed": true, "max_lift_m": 0.5, "dimensions_m":[0.03,0.03,0.03], "final_pos_m": [0.89, -0.31, 0.47] }
                 }
             }))
             .unwrap(),
@@ -3189,21 +3465,57 @@ mod tests {
         assert!(rep1.skill_dir.join("skill_node.rs").is_file());
         assert!(rep1.skill_dir.join("dataflow.yml").is_file());
         let sc = read_json(&rep1.scenario_path).unwrap();
-        // Multi-chair placement uses object_on_any_surface
-        assert!(sc["judge_predicates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["type"] == "object_on_any_surface"));
+        let goals = sc["judge_predicates"].as_array().unwrap();
+        let src = fs::read_to_string(rep1.skill_dir.join("skill_node.rs")).unwrap();
+        for (name, surface, program) in [
+            (
+                "Red Cube 1",
+                "Chair 1",
+                r#"("red", 0.03, [0.9, 0.3], 0.45)"#,
+            ),
+            (
+                "Blue Cube 1",
+                "Chair 2",
+                r#"("blue", 0.03, [0.9, -0.3], 0.45)"#,
+            ),
+        ] {
+            assert!(goals.iter().any(|p| p["type"] == "object_on_surface"
+                && p["object"] == name
+                && p["surface"] == surface));
+            assert!(src.contains(program));
+        }
+        let mut ambiguous = sc.clone();
+        ambiguous["scene"]["objects"][3]["color"] = json!("red");
+        assert!(generate_pickup_dora_skill_source(&ambiguous).is_err());
+
+        let mut sphere = sc.clone();
+        sphere["scene"]["objects"][3]["shape"] = json!("sphere");
+        assert!(generate_pickup_dora_skill_source(&sphere).is_err());
 
         // Second call with identical trial deduplicates cleanly
         let rep2 = distill_trial_to_dora_skill(&trial, &aisle_root, Some("Collect cubes onto chairs")).unwrap();
         assert!(rep2.deduplicated);
+        let mut bad = read_json(&trial.join("result.json")).unwrap();
+        bad["environment_sha256"] = json!("different");
+        fs::copy(trial.join("scene.json"), trial.join("environment.json")).unwrap();
+        fs::write(trial.join("result.json"), bad.to_string()).unwrap();
+        assert!(distill_trial_to_dora_skill(&trial, &aisle_root, Some("Changed room")).is_err());
+        assert!(!user_factory_dir_in(&aisle_root)
+            .join("scenarios/changed_room.json")
+            .exists());
 
         // Dual-catalog list_scenarios_with_user surfaces the distilled skill
         let listed = list_scenarios_with_user(tmp.path(), Some(&user_factory_dir_in(&aisle_root))).unwrap();
         assert_eq!(listed.len(), 1);
-        assert!(listed[0].frozen.is_some());
+        let draft = listed[0].frozen.as_ref().unwrap();
+        assert!(!draft.passed);
+        assert_eq!(draft.verification_tier, "draft-unverified");
+        assert!(rep1.skill_dir.join("source_trial/result.json").is_file());
+        assert!(!rep1.skill_dir.join("verdict.json").exists());
+        assert_eq!(
+            read_json(&rep1.skill_dir.join("skill.json")).unwrap()["checks"],
+            json!([])
+        );
     }
 
     #[test]

@@ -10,11 +10,11 @@ pub(crate) fn collect_run_video_frames(run_dir: &std::path::Path, video_disabled
     if let Ok(entries) = std::fs::read_dir(&cam_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("jpg"))
-            {
+            if path.extension().and_then(|s| s.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("png")
+                    || e.eq_ignore_ascii_case("jpg")
+                    || e.eq_ignore_ascii_case("jpeg")
+            }) {
                 frames.push(path);
             }
         }
@@ -36,15 +36,49 @@ fn map_timeline_index(index: usize, timeline_len: usize, target_len: usize) -> u
     ((index * (target_len - 1) + (timeline_len - 1) / 2) / (timeline_len - 1)).min(target_len - 1)
 }
 
-/// Milliseconds per timeline step so that an episode with a video trace replays in simulated
-/// real time. The timeline has one entry per curve sample or video frame, whichever is finer,
-/// and spans `physics_steps` ticks of 10 ms, so its pace must not depend on the rate the trace
-/// was recorded at: a 10 fps trace of 1.2 s of motion still takes 1.2 s. Without a finished
-/// run to measure against, fall back to one step per recorded frame.
-pub(crate) fn replay_step_ms(timeline_len: usize, physics_steps: Option<f64>, video_fps: u32) -> u64 {
-    match physics_steps {
-        Some(steps) if steps > 1.0 && timeline_len > 1 => {
-            (((steps - 1.0) * 10.0) / (timeline_len - 1) as f64).round().max(1.0) as u64
+/// Align the marker to the last measurement available at this frame. Legacy
+/// recordings without timestamps retain their proportional cursor.
+pub(crate) fn sample_for_frame(
+    frame_step: Option<u64>,
+    steps: &[u64],
+    trace_len: usize,
+    cursor: usize,
+    timeline_len: usize,
+) -> Option<usize> {
+    if trace_len == 0 {
+        return None;
+    }
+    if let Some(step) = frame_step.filter(|_| steps.len() == trace_len) {
+        return steps.partition_point(|&s| s <= step).checked_sub(1);
+    }
+    Some(map_timeline_index(cursor, timeline_len, trace_len))
+}
+
+pub(crate) fn replay_duration(w: &Workbench, video: bool) -> Option<f64> {
+    if let Some(ch) = &w.recording_channels {
+        let steps = if video {
+            &ch.video_steps
+        } else {
+            &ch.sample_steps
+        };
+        if let (Some(first), Some(last)) = (steps.first(), steps.last()) {
+            let warmup = if video && *first == 0 {
+                ch.warmup_steps
+            } else {
+                0
+            };
+            return Some((last.saturating_sub(*first) + warmup) as f64 * ch.dt_s);
+        }
+    }
+    w.evidence["steps"]
+        .as_f64()
+        .map(|steps| (steps - 1.) * 0.01)
+}
+
+pub(crate) fn replay_step_ms(timeline_len: usize, duration_s: Option<f64>, video_fps: u32) -> u64 {
+    match duration_s {
+        Some(s) if s > 0.0 && timeline_len > 1 => {
+            (s * 1000.0 / (timeline_len - 1) as f64).round().max(1.0) as u64
         }
         _ => (1000 / u64::from(video_fps.max(1))).max(16),
     }
@@ -60,6 +94,7 @@ impl Panel {
         standing: bool,
         transfer: bool,
         mobile: bool,
+        bus: Option<&dorobot_studio_core::studio_state::StudioControlBus>,
     ) {
         let decision = w.decision.is_some();
         let can_pin = w.can_pin_room();
@@ -113,8 +148,16 @@ impl Panel {
             (has_frames || has_packets) && !decision && !w.show_device && !w.show_evaluation,
         );
         let trial = !decision && !w.show_evaluation && !w.show_device;
+        self.root.widget(cx, ids!(plot)).set_visible(cx, trial);
+        let has_selected = w.selected.is_some();
+        self.root
+            .widget(cx, ids!(ev_toolbar_card))
+            .set_visible(cx, trial && has_selected);
+        self.root
+            .widget(cx, ids!(trial_bar))
+            .set_visible(cx, trial && has_selected);
         self.root.widget(cx, ids!(summary)).set_visible(cx, trial);
-        let show_prepare = trial && w.selected.is_none();
+        let show_prepare = trial && !has_selected;
         self.root
             .widget(cx, ids!(prepare_evidence_bar))
             .set_visible(cx, show_prepare);
@@ -135,10 +178,11 @@ impl Panel {
         self.root
             .widget(cx, ids!(room_actions))
             .set_visible(cx, show_baseline);
-        for id in [ids!(plot), ids!(trial_bar)] {
-            self.root
-                .widget(cx, id)
-                .set_visible(cx, trial && w.selected.is_some());
+        if !has_selected {
+            self.root.widget(cx, ids!(ev_quad_top)).set_visible(cx, false);
+            self.root.widget(cx, ids!(ev_quad_bottom)).set_visible(cx, trial);
+            self.root.widget(cx, ids!(ev_curve_box)).set_visible(cx, false);
+            self.root.widget(cx, ids!(ev_scrubber_card)).set_visible(cx, false);
         }
         self.root
             .widget(cx, ids!(cohort))
@@ -585,16 +629,44 @@ impl Panel {
             }
             detail
         } else if standing {
-            let mut summary = format!(
-                "{} · requested {:+.3} rad · measured {:+.4} rad\nBoth feet loaded {}/{} steps\nPeak tilt {:.1}° · maximum pelvis drift {:.1} cm",
-                w.evidence["joint"].as_str().unwrap_or("Shoulder"),
-                w.evidence["requested_delta"].as_f64().unwrap_or_default(),
-                w.evidence["measured_delta"].as_f64().unwrap_or_default(),
-                w.evidence["both_feet_loaded_steps"],
-                w.evidence["steps"],
-                w.evidence["peak_tilt_deg"].as_f64().unwrap_or_default(),
-                w.evidence["max_pelvis_drift_m"].as_f64().unwrap_or_default() * 100.
-            );
+            let steps = w.evidence["scored_steps"]
+                .as_u64()
+                .or_else(|| w.evidence["steps"].as_u64())
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "—".into());
+            let loaded = w.evidence["both_feet_loaded_steps"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "—".into());
+            let joint = w.evidence["joint"].as_str().unwrap_or("Shoulder");
+            let target = w.evidence["requested_delta"]
+                .as_f64()
+                .map(|v| format!("{v:+.3} rad"))
+                .unwrap_or_else(|| "—".into());
+            let measured = w.evidence["measured_delta"]
+                .as_f64()
+                .map(|v| format!("{v:+.4} rad"))
+                .unwrap_or_else(|| "—".into());
+            let mut summary = if zh_ev {
+                format!("{joint} · 目标 {target} · 实测 {measured}\n双脚承重 {loaded}/{steps} 步")
+            } else {
+                format!("{joint} · requested {target} · measured {measured}\nBoth feet loaded {loaded}/{steps} steps")
+            };
+            if let Some(tilt) = w.evidence["peak_tilt_deg"].as_f64() {
+                summary.push_str(&if zh_ev {
+                    format!("\n峰值倾角 {tilt:.1}°")
+                } else {
+                    format!("\nPeak tilt {tilt:.1}°")
+                });
+            }
+            if let Some(drift) = w.evidence["max_pelvis_drift_m"].as_f64() {
+                let cm = drift * 100.;
+                summary.push_str(&if zh_ev {
+                    format!(" · 骨盆最大偏移 {cm:.1} cm")
+                } else {
+                    format!(" · maximum pelvis drift {cm:.1} cm")
+                });
+            }
             if let Some(target) = w.evidence["trunk_yaw_target_rad"]
                 .as_f64()
                 .filter(|&v| v != 0.0)
@@ -653,6 +725,19 @@ impl Panel {
                 ));
             }
             summary
+        } else if w.evidence["kind"] == "table-transfer" || w.evidence["placed_count"].is_u64() {
+            let placed = w.evidence["placed_count"]
+                .as_u64()
+                .unwrap_or_else(|| w.evidence["measured_delta"].as_f64().unwrap_or(0.0).round().max(0.0) as u64);
+            let target = w.evidence["target_count"]
+                .as_u64()
+                .unwrap_or_else(|| w.evidence["requested_delta"].as_f64().unwrap_or(0.0).round().max(0.0) as u64);
+            let steps = w.evidence["steps"].as_u64().unwrap_or(0);
+            if dorobot_studio_core::i18n::language() == dorobot_studio_core::i18n::Language::Chinese {
+                format!("桌面放稳 {placed}/{target} 个方块 · {steps} 物理步")
+            } else {
+                format!("Placed {placed}/{target} cubes · {steps} physics steps")
+            }
         } else if let Some(angle) = w.evidence["measured_delta"].as_f64() {
             let lang = dorobot_studio_core::i18n::language();
             let req = w.evidence["requested_delta"].as_f64().unwrap_or_default();
@@ -779,20 +864,17 @@ impl Panel {
             w.error.as_ref().unwrap_or(&status)
         };
         self.label(cx, ids!(status), msg);
-        self.root
-            .widget(cx, ids!(export))
-            .set_visible(cx, w.dataset.is_none() && w.evidence["recording"] == true);
-        self.root
-            .button(cx, ids!(export))
-            .set_enabled(cx, !w.busy());
-        self.root
-            .widget(cx, ids!(replay))
-            .set_visible(cx, w.dataset.is_some());
-        self.root
-            .button(cx, ids!(replay))
-            .set_enabled(cx, !w.busy());
+        // Export / dataset navigation now lives cleanly in the top ribbon bar (`ev_ribbon_export`),
+        // avoiding duplicate primary buttons in the bottom trial switcher bar.
+        self.root.widget(cx, ids!(export)).set_visible(cx, false);
+        self.root.widget(cx, ids!(replay)).set_visible(cx, false);
         self.label(cx, ids!(detail), room.map_or(text.as_str(), |r| r.detail.as_str()));
         let ev_replay = self.root.metal_replay_view(cx, ids!(ev_replay));
+        let ev_replay_aux = self.root.metal_replay_view(cx, ids!(ev_replay_aux));
+        if !self.ev_aux_cam_inited {
+            ev_replay_aux.set_window(SimViewWindow::TopDown);
+            self.ev_aux_cam_inited = true;
+        }
         let trace: Vec<_> = w.trace.iter().map(|&x| x as f64).collect();
         let video_disabled = w.evidence["video_trace"].as_bool() == Some(false);
         let expected_vframes = w.evidence["video_frames"]
@@ -811,6 +893,7 @@ impl Panel {
             self.run_video_dir = w.selected.clone();
             self.run_video_scan_at = Some(now);
             ev_replay.clear_gpu_frames();
+            ev_replay_aux.clear_gpu_frames();
             self.run_video_frames.clear();
             self.run_video_shown = None;
             if let Some(dir) = w.selected.as_deref() {
@@ -820,7 +903,9 @@ impl Panel {
                 } else {
                     0
                 };
-                if loaded == 0 {
+                if loaded > 0 {
+                    ev_replay.share_gpu_frames_to(&ev_replay_aux);
+                } else {
                     // Read-only fallback for legacy pre-migration runs on disk that only have PNGs.
                     self.run_video_frames = collect_run_video_frames(dir, video_disabled);
                 }
@@ -852,22 +937,41 @@ impl Panel {
         } else {
             EvidenceViewMode::Curve
         };
-        let show_video = has_video && matches!(effective_mode, EvidenceViewMode::Both | EvidenceViewMode::Video);
-        let show_curve = has_trace && (!has_video || matches!(effective_mode, EvidenceViewMode::Both | EvidenceViewMode::Curve));
+        let show_video = has_selected
+            && has_video
+            && matches!(effective_mode, EvidenceViewMode::Both | EvidenceViewMode::Video);
+        let show_aux_video =
+            show_video && has_gpu_video && effective_mode == EvidenceViewMode::Both;
+        let show_curve = has_selected
+            && has_trace
+            && (!has_video || matches!(effective_mode, EvidenceViewMode::Both | EvidenceViewMode::Curve));
+        let show_summary = !has_selected
+            || effective_mode != EvidenceViewMode::Video
+            || !has_video;
+        let show_bottom_row = show_curve || show_summary;
+        self.root.widget(cx, ids!(ev_quad_top)).set_visible(cx, show_video);
         self.root.widget(cx, ids!(ev_video_box)).set_visible(cx, show_video);
         self.root.widget(cx, ids!(ev_replay)).set_visible(cx, show_video);
+        self.root.widget(cx, ids!(ev_aux_card)).set_visible(cx, show_aux_video);
+        self.root.widget(cx, ids!(ev_replay_aux)).set_visible(cx, show_aux_video);
         self.root
             .widget(cx, ids!(ev_video_label))
             .set_visible(cx, show_video && !has_gpu_video);
         self.root
+            .widget(cx, ids!(ev_quad_bottom))
+            .set_visible(cx, show_bottom_row);
+        self.root
+            .widget(cx, ids!(summary))
+            .set_visible(cx, show_summary);
+        self.root
             .button(cx, ids!(ev_view_both))
-            .set_text(cx, if zh_ev { "3D + 曲线" } else { "3D + Curve" });
+            .set_text(cx, "⊞ 2×2");
         self.root
             .button(cx, ids!(ev_view_video))
-            .set_text(cx, if zh_ev { "仅 3D 回放" } else { "3D Replay" });
+            .set_text(cx, if zh_ev { "单屏 3D" } else { "3D" });
         self.root
             .button(cx, ids!(ev_view_curve))
-            .set_text(cx, if zh_ev { "仅曲线" } else { "Curve" });
+            .set_text(cx, if zh_ev { "仅波形" } else { "Telemetry" });
         self.label(
             cx,
             ids!(ev_video_label),
@@ -878,7 +982,27 @@ impl Panel {
             },
         );
         self.root.widget(cx, ids!(ev_curve_box)).set_visible(cx, show_curve);
-        self.root.widget(cx, ids!(trace)).set_visible(cx, has_trace);
+        let rec_opt = w.recording_channels.as_ref();
+        let has_stacked_lanes = rec_opt.is_some_and(|r| {
+            !r.left_arm.is_empty()
+                || !r.right_arm.is_empty()
+                || !r.grippers.is_empty()
+                || !r.wheels_head.is_empty()
+                || !r.tracking_err.is_empty()
+        });
+        let show_stacked_lanes = show_curve && has_stacked_lanes;
+        self.root
+            .widget(cx, ids!(ev_lanes_box))
+            .set_visible(cx, show_stacked_lanes);
+        self.root
+            .widget(cx, ids!(ev_lanes_time))
+            .set_visible(cx, show_stacked_lanes);
+        self.root
+            .widget(cx, ids!(trace))
+            .set_visible(cx, has_trace && !show_stacked_lanes);
+        self.root
+            .widget(cx, ids!(ev_scale_bar))
+            .set_visible(cx, show_curve && !show_stacked_lanes);
         frame::sync_nav_button(cx, &self.root.widget(cx, ids!(ev_view_both)), effective_mode == EvidenceViewMode::Both, light);
         frame::sync_nav_button(cx, &self.root.widget(cx, ids!(ev_view_video)), effective_mode == EvidenceViewMode::Video, light);
         frame::sync_nav_button(cx, &self.root.widget(cx, ids!(ev_view_curve)), effective_mode == EvidenceViewMode::Curve, light);
@@ -912,14 +1036,37 @@ impl Panel {
         self.label(
             cx,
             ids!(trace_label),
-            if transfer {
-                "Target surface contacts"
+            if w.trace_is_tracking_error {
+                if zh_ev {
+                    "关节跟踪误差 · 弧度"
+                } else {
+                    "Joint tracking error · radians"
+                }
+            } else if transfer {
+                if zh_ev {
+                    "目标表面接触数"
+                } else {
+                    "Target surface contacts"
+                }
             } else if mobile {
-                "RGB-estimated range · metres"
+                if zh_ev {
+                    "RGB 估算距离 · 米"
+                } else {
+                    "RGB-estimated range · metres"
+                }
+            } else if zh_ev {
+                "实测关节角度 · 弧度"
             } else {
                 "Measured joint angle · radians"
             },
         );
+        let dt = w
+            .recording_channels
+            .as_ref()
+            .map(|ch| ch.dt_s)
+            .unwrap_or(0.01);
+        let first_s = w.trace_steps.first().map(|&s| s as f64 * dt);
+        let last_s = w.trace_steps.last().map(|&s| s as f64 * dt);
         let (scale_left, scale_right) = if transfer && !trace.is_empty() {
             let sim_s = w.evidence["physics_ticks"].as_f64().unwrap_or_default() * 0.01;
             if zh_ev {
@@ -938,13 +1085,11 @@ impl Panel {
                 format!("First {:.3} m", trace[0]),
                 format!("Last {:.3} m", trace[trace.len() - 1]),
             )
-        } else if standing && !trace.is_empty() {
-            (
-                "0.00 s".into(),
-                format!("10.00 s · {:+.4} rad", trace[trace.len() - 1]),
-            )
         } else if let (Some(start), Some(end)) = (trace.first(), trace.last()) {
-            let total_s = w.evidence["steps"].as_f64().unwrap_or(121.0) * 0.01;
+            let total_s = last_s
+                .or_else(|| w.evidence["steps"].as_f64().map(|n| n * dt))
+                .unwrap_or_else(|| trace.len() as f64 / video_fps.max(1) as f64);
+            let start_s = first_s.unwrap_or(dt);
             let goal_hint = w.evidence["requested_delta"]
                 .as_f64()
                 .map(|g| {
@@ -956,7 +1101,7 @@ impl Panel {
                 })
                 .unwrap_or_default();
             (
-                format!("0.01 s · {start:+.5} rad"),
+                format!("{start_s:.2} s · {start:+.5} rad"),
                 format!("{total_s:.2} s · {end:+.5} rad{goal_hint}"),
             )
         } else {
@@ -974,19 +1119,40 @@ impl Panel {
             self.run_replay_key = Some(replay_key);
         } else {
             self.run_replay.set_len(timeline_len);
-            let physics_steps = has_video.then(|| w.evidence["steps"].as_f64()).flatten();
-            let step_ms = replay_step_ms(timeline_len, physics_steps, video_fps);
+            let step_ms = replay_step_ms(timeline_len, replay_duration(w, has_video), video_fps);
             self.run_replay.advance(now, step_ms);
         }
         let has_timeline = timeline_len > 0;
+        if let (Some(bus), Some(dir)) = (bus, w.selected.as_deref()) {
+            let (position, camera) = bus
+                .evidence
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_replay_request(dir);
+            if let Some(index) = position.filter(|_| has_timeline) {
+                self.run_replay.pause();
+                let source_len = if has_video { video_len } else { trace.len() };
+                self.run_replay
+                    .seek_index(map_timeline_index(index, source_len, timeline_len));
+            }
+            if let Some(view) = camera.filter(|_| has_gpu_video) {
+                ev_replay.set_window(metal_replay_view::window_for_camera_name(Some(view)));
+            }
+        }
+        self.root
+            .widget(cx, ids!(ev_scrubber_card))
+            .set_visible(cx, has_selected && has_timeline);
         self.root
             .widget(cx, ids!(run_scrubber))
-            .set_visible(cx, has_timeline);
+            .set_visible(cx, has_selected && has_timeline);
 
         let video_idx = if has_gpu_video {
             let idx = map_timeline_index(self.run_replay.index, timeline_len, ev_replay.frame_count());
             if show_video {
                 ev_replay.sync_external_index(cx, idx, light);
+            }
+            if show_aux_video {
+                ev_replay_aux.sync_external_index(cx, idx, light);
             }
             Some(idx)
         } else if has_video {
@@ -1004,8 +1170,44 @@ impl Panel {
         } else {
             None
         };
-        let curve_idx = has_trace
-            .then(|| map_timeline_index(self.run_replay.index, timeline_len, trace.len()));
+        let frame_step = video_idx.and_then(|idx| {
+            if has_gpu_video {
+                ev_replay.frame_step_at(idx)
+            } else {
+                w.recording_channels
+                    .as_ref()
+                    .filter(|ch| ch.video_steps.len() == video_len)
+                    .and_then(|ch| ch.video_steps.get(idx).copied())
+            }
+        });
+        let curve_idx = sample_for_frame(
+            frame_step,
+            &w.trace_steps,
+            trace.len(),
+            self.run_replay.index,
+            timeline_len,
+        );
+        if let (Some(bus), Some(dir)) = (bus, w.selected.as_deref()) {
+            if has_timeline {
+                let camera = if has_gpu_video {
+                    Some(metal_replay_view::camera_name_for_window(
+                        ev_replay.window(),
+                    ))
+                } else {
+                    has_video.then_some("operator")
+                };
+                let tick = frame_step.or_else(|| w.trace_steps.get(curve_idx?).copied());
+                bus.evidence
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe_replay(
+                        dir,
+                        video_idx.unwrap_or(self.run_replay.index),
+                        tick,
+                        camera,
+                    );
+            }
+        }
         let clock = if has_timeline {
             let frame_prefix = video_idx
                 .map(|vi| {
@@ -1020,7 +1222,9 @@ impl Panel {
                 let val = trace[idx];
                 if transfer {
                     let total_s = w.evidence["physics_ticks"].as_f64().unwrap_or_default() * 0.01;
-                    let t = if trace.len() > 1 {
+                    let t = if let Some(&step) = w.trace_steps.get(idx) {
+                        step as f64 * dt
+                    } else if trace.len() > 1 {
                         total_s * idx as f64 / (trace.len() - 1) as f64
                     } else {
                         total_s
@@ -1041,16 +1245,33 @@ impl Panel {
                         format!("{frame_prefix}sample {} / {}   ·   range {val:.3} m", idx + 1, trace.len())
                     }
                 } else if standing {
+                    let sample_time = w
+                        .trace_steps
+                        .get(idx)
+                        .map(|&t| format!("{:.3} s · ", t as f64 * dt))
+                        .unwrap_or_default();
                     if zh_ev {
-                        format!("{frame_prefix}样本 {} / {}   ·   肩关节 {val:+.4} rad", idx + 1, trace.len())
+                        format!(
+                            "{frame_prefix}{sample_time}样本 {} / {}   ·   肩关节 {val:+.4} rad",
+                            idx + 1,
+                            trace.len()
+                        )
                     } else {
-                        format!("{frame_prefix}sample {} / {}   ·   shoulder {val:+.4} rad", idx + 1, trace.len())
+                        format!("{frame_prefix}{sample_time}sample {} / {}   ·   shoulder {val:+.4} rad", idx + 1, trace.len())
                     }
                 } else if lang == dorobot_studio_core::i18n::Language::Chinese {
                     format!("{frame_prefix}样本 {} / {}   ·   {val:+.5} rad", idx + 1, trace.len())
                 } else {
                     format!("{frame_prefix}sample {} / {}   ·   {val:+.5} rad", idx + 1, trace.len())
                 }
+            } else if has_trace && frame_step.is_some() {
+                let waiting = match (zh_ev, frame_step == Some(0)) {
+                    (true, true) => "预热",
+                    (false, true) => "Warm-up",
+                    (true, false) => "等待首个样本",
+                    (false, false) => "Awaiting first sample",
+                };
+                format!("{frame_prefix}{waiting}")
             } else {
                 frame_prefix.trim_end_matches("   ·   ").to_owned()
             }
@@ -1064,6 +1285,105 @@ impl Panel {
         let spark = self.root.spark(cx, ids!(trace));
         spark.set(cx, &trace, goal, 3, light as f32);
         spark.set_cursor(cx, curve_idx);
+        if show_stacked_lanes {
+            if let Some(rec) = rec_opt {
+                let dur = rec.duration_s.max(0.1);
+                let cur_t = if let Some(step) = frame_step {
+                    step as f64 * rec.dt_s
+                } else if timeline_len > 1 {
+                    dur * self.run_replay.index as f64 / (timeline_len - 1) as f64
+                } else {
+                    dur
+                };
+                self.label(
+                    cx,
+                    ids!(trace_label),
+                    &if zh_ev {
+                        format!(
+                            "全关节同步遥测时间轴 · {} 关节 · {} 帧",
+                            rec.joint_count, rec.sample_count
+                        )
+                    } else {
+                        format!(
+                            "Synchronized Joint Telemetry · {} joints · {} frames",
+                            rec.joint_count, rec.sample_count
+                        )
+                    },
+                );
+                self.label(cx, ids!(ev_lanes_time), &format!("t = {cur_t:.1}s / {dur:.1}s"));
+                let lane_ids: [(&[LiveId], &[LiveId], &[LiveId], &[LiveId]); 5] = [
+                    (ids!(ev_lane_0), ids!(ev_lbl_0), ids!(ev_val_0), ids!(ev_plot_0)),
+                    (ids!(ev_lane_1), ids!(ev_lbl_1), ids!(ev_val_1), ids!(ev_plot_1)),
+                    (ids!(ev_lane_2), ids!(ev_lbl_2), ids!(ev_val_2), ids!(ev_plot_2)),
+                    (ids!(ev_lane_3), ids!(ev_lbl_3), ids!(ev_val_3), ids!(ev_plot_3)),
+                    (ids!(ev_lane_4), ids!(ev_lbl_4), ids!(ev_val_4), ids!(ev_plot_4)),
+                ];
+                let err_series: Vec<(String, Vec<(f64, f64)>)> = if rec.tracking_err.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![("err".to_owned(), rec.tracking_err.clone())]
+                };
+                let lane_data: [(&str, &str, &[(String, Vec<(f64, f64)>)]); 5] = [
+                    ("左臂 L1–L5", "Left Arm", &rec.left_arm),
+                    ("右臂 R1–R5", "Right Arm", &rec.right_arm),
+                    ("双夹爪 L/R", "Grippers", &rec.grippers),
+                    ("底盘 & 云台", "Base & Head", &rec.wheels_head),
+                    ("追踪误差", "Track Error", &err_series),
+                ];
+                let need_upload = self.ev_lanes_upload_key != w.selected;
+                for (i, ((lane_w, lbl_w, val_w, plot_w), (t_zh, t_en, series_list))) in
+                    lane_ids.iter().zip(lane_data.iter()).enumerate()
+                {
+                    let has_series = !series_list.is_empty();
+                    self.root.widget(cx, lane_w).set_visible(cx, has_series);
+                    if !has_series {
+                        continue;
+                    }
+                    self.label(cx, lbl_w, if zh_ev { t_zh } else { t_en });
+                    let plot = self.root.time_series_plot(cx, plot_w);
+                    if need_upload {
+                        plot.clear();
+                        plot.set_auto_scale_y(true);
+                        plot.set_window_size(0.0);
+                        plot.set_time_range(0.0, dur);
+                        for (ci, (name, pts)) in series_list.iter().enumerate() {
+                            plot.set_channel_data(ci, name, pts.clone());
+                        }
+                        plot.recompute_scale(cx);
+                    }
+                    plot.set_cursor_time(cx, cur_t);
+                    let live_vals: Vec<String> = series_list
+                        .iter()
+                        .take(2)
+                        .filter_map(|(name, pts)| {
+                            dorobot_studio_core::api::aisle::RecordingChannels::sample_at(pts, cur_t)
+                                .map(|v| {
+                                    if i == 4 {
+                                        format!("{v:.3} rad")
+                                    } else {
+                                        let short = name.split('_').next().unwrap_or(name);
+                                        format!("{short}:{v:+.2}")
+                                    }
+                                })
+                        })
+                        .collect();
+                    self.label(cx, val_w, &live_vals.join(" "));
+                }
+                if need_upload {
+                    self.ev_lanes_upload_key = w.selected.clone();
+                }
+                self.label(
+                    cx,
+                    ids!(scale_start),
+                    if zh_ev {
+                        "提示：在任意波形泳道上点击或拖拽即可同步定位 3D 回放与全部关节时刻"
+                    } else {
+                        "Tip: Click or drag any lane to scrub the 3D replay and all joints in sync"
+                    },
+                );
+                self.label(cx, ids!(scale_end), "");
+            }
+        }
         // Only highlight Diagnose & Fix as primary blue when the trial failed;
         // on Passed trials, keep Export episode / Open in Replay as the single primary CTA.
         let promote_diag: f64 = if w.evidence["task_success"] == false { 1.0 } else { 0.0 };
@@ -1072,6 +1392,19 @@ impl Panel {
             draw_bg +: { light: #(light), promote: #(promote_diag) }
             draw_text +: { light: #(light), promote: #(promote_diag) }
         });
+        let show_sidebar =
+            self.ev_history_open && !w.show_evaluation && !w.show_device && w.decision.is_none();
+        self.root
+            .widget(cx, ids!(ev_history_list))
+            .set_visible(cx, show_sidebar);
+        if show_sidebar {
+            self.root.run_history_list(cx, ids!(ev_history_list)).sync(
+                cx,
+                &w.history,
+                w.selected.as_ref(),
+                light,
+            );
+        }
         let pos = w
             .history
             .iter()
@@ -1397,13 +1730,26 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
-    use super::replay_step_ms;
+    use super::{replay_step_ms, sample_for_frame};
+
+    #[test]
+    fn standing_warmup_never_shows_future_measurements() {
+        let steps = (1..=100).map(|n| n * 20).collect::<Vec<u64>>();
+        let at = |tick| sample_for_frame(Some(tick), &steps, steps.len(), 21, 221);
+        assert_eq!(at(0), None);
+        assert_eq!(at(1), None);
+        assert_eq!(at(20), Some(0));
+        assert_eq!(at(41), Some(1));
+        assert_eq!(at(2000), Some(99));
+        assert_eq!(sample_for_frame(None, &[], 5, 2, 5), Some(2));
+        assert_eq!(replay_step_ms(221, Some(11.0), 20), 50);
+    }
 
     #[test]
     fn a_video_trace_replays_in_simulated_time_at_any_recorded_rate() {
         // 121 physics steps of 10 ms: 1.2 s from the first sample to the last.
         let total = |timeline_len: usize, fps: u32| {
-            replay_step_ms(timeline_len, Some(121.0), fps) * (timeline_len as u64 - 1)
+            replay_step_ms(timeline_len, Some(1.2), fps) * (timeline_len as u64 - 1)
         };
         assert_eq!(total(25, 5), 1200); // 7 frames, timeline follows the 25 curve samples
         assert_eq!(total(25, 10), 1200); // 13 frames
@@ -1417,6 +1763,6 @@ mod tests {
         assert_eq!(replay_step_ms(14, None, 20), 50);
         assert_eq!(replay_step_ms(14, None, 10), 100);
         assert_eq!(replay_step_ms(14, None, 60), 16);
-        assert_eq!(replay_step_ms(1, Some(121.0), 20), 50);
+        assert_eq!(replay_step_ms(1, Some(1.2), 20), 50);
     }
 }

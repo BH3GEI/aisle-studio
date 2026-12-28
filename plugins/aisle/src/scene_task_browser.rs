@@ -473,7 +473,7 @@ script_mod! {
                     stb_arena_cfg_btn := GhostIconBtn{a11y_name: "Configure arena URL" draw_icon.svg: crate_resource("self:resources/modeling/gear.svg")}
                 }
                 stb_arena_url_row := Bar{visible: false
-                    stb_arena_url := Field{height: 24 text: "http://127.0.0.1:8766" empty_text: "http://127.0.0.1:8766"}
+                    stb_arena_url := Field{height: 24 text: "" empty_text: "Arena URL"}
                 }
             }
         }
@@ -508,6 +508,8 @@ pub struct SceneTaskBrowser {
     tree_rows: Vec<BrowserTreeRow>,
     #[rust]
     selected: usize,
+    #[rust]
+    selection_hidden: bool,
     #[rust]
     history_run_counts: HashMap<String, usize>,
     #[rust]
@@ -753,11 +755,23 @@ impl SceneTaskBrowser {
     }
 
     fn spawn_arena_probe(&mut self, cx: &mut Cx) {
-        let url = self.arena_url(cx);
+        let is_mujoco = self
+            .scenarios
+            .get(self.selected)
+            .is_some_and(|s| s.is_mujoco());
+        let url = if is_mujoco {
+            dora_factory::mujoco_arena_url()
+        } else {
+            self.arena_url(cx)
+        };
         let (tx, rx) = mpsc::channel();
         self.arena_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = dora_factory::probe_arena_health(&url);
+            let res = if is_mujoco {
+                dora_factory::probe_mujoco_arena_health(&url)
+            } else {
+                dora_factory::probe_nexus_arena_health(&url)
+            };
             let _ = tx.send(res);
             SignalToUI::set_ui_signal();
         });
@@ -783,7 +797,7 @@ impl SceneTaskBrowser {
         let raw = self.view.text_input(cx, ids!(stb_arena_url)).text();
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            "http://127.0.0.1:8766".to_owned()
+            crate::run_gpu::SimPhysicsEngine::Nexus.arena_url()
         } else {
             trimmed.to_owned()
         }
@@ -854,6 +868,10 @@ impl SceneTaskBrowser {
     ) {
         if !self.loaded {
             self.loaded = true;
+            let url = self.arena_url(cx);
+            self.view
+                .text_input(cx, ids!(stb_arena_url))
+                .set_text(cx, &url);
             let pending = dorobot_studio_core::studio_state::take_pending_dora_factory_scenario();
             self.reload_catalog(cx, pending.as_deref());
             self.spawn_arena_probe(cx);
@@ -1093,15 +1111,41 @@ impl SceneTaskBrowser {
             self.spawn_arena_probe(cx);
         }
         if self.view.button(cx, ids!(stb_start_arena)).clicked(actions) {
-            let url = self.arena_url(cx);
-            match dora_factory::build_start_arena_command(&self.studio_root(), &url)
+            let is_mujoco = self
+                .scenarios
+                .get(self.selected)
+                .is_some_and(|s| s.is_mujoco());
+            if is_mujoco {
+                let url = dora_factory::mujoco_arena_url();
+                let sc_path = self
+                    .scenarios
+                    .get(self.selected)
+                    .map(|s| s.scenario_path.as_path());
+                match dora_factory::build_start_mujoco_arena_command(
+                    &self.studio_root(),
+                    &url,
+                    sc_path,
+                )
                 .and_then(|mut c| c.spawn())
-            {
-                Ok(_) => {
-                    self.arena_status = format!("Starting nano_sim_server at {url} ...");
+                {
+                    Ok(_) => {
+                        self.arena_status = format!("Starting mujoco_sim_server at {url} ...");
+                    }
+                    Err(e) => {
+                        self.arena_status = format!("Cannot start MuJoCo arena: {e}");
+                    }
                 }
-                Err(e) => {
-                    self.arena_status = format!("Cannot start arena: {e}");
+            } else {
+                let url = self.arena_url(cx);
+                match dora_factory::build_start_arena_command(&self.studio_root(), &url)
+                    .and_then(|mut c| c.spawn())
+                {
+                    Ok(_) => {
+                        self.arena_status = format!("Starting nano_sim_server at {url} ...");
+                    }
+                    Err(e) => {
+                        self.arena_status = format!("Cannot start arena: {e}");
+                    }
                 }
             }
         }
@@ -1141,7 +1185,8 @@ impl SceneTaskBrowser {
                         if item.button(cx, ids!(row_btn)).clicked(actions) {
                             if let Some(sc) = self.scenarios.get(sc_idx) {
                                 let id = sc.id.clone();
-                                let was_selected = self.selected == sc_idx;
+                                let was_selected =
+                                    !self.selection_hidden && self.selected == sc_idx;
                                 self.selected = sc_idx;
                                 if was_selected {
                                     if !self.expanded_scenarios.remove(&id) {
@@ -1245,7 +1290,7 @@ impl SceneTaskBrowserRef {
     pub fn arena_url(&self, cx: &Cx) -> String {
         self.borrow()
             .map(|i| i.arena_url(cx))
-            .unwrap_or_else(|| "http://127.0.0.1:8766".to_owned())
+            .unwrap_or_else(|| crate::run_gpu::SimPhysicsEngine::Nexus.arena_url())
     }
 
     pub fn is_collapsed(&self) -> bool {
@@ -1259,6 +1304,27 @@ impl SceneTaskBrowserRef {
             inner.collapsed
         } else {
             false
+        }
+    }
+
+    /// A prepared local controller need not have a corresponding catalog row.
+    /// Keep the last browsed demo available without marking it as the active task.
+    pub fn follow_prepared(&self, cx: &mut Cx, prepared: bool, scenario_id: Option<&str>) {
+        let Some(mut inner) = self.borrow_mut() else {
+            return;
+        };
+        let target = scenario_id.and_then(|id| inner.scenarios.iter().position(|s| s.id == id));
+        let hidden = prepared && target.is_none();
+        if inner.selection_hidden != hidden {
+            inner.selection_hidden = hidden;
+            inner.view.redraw(cx);
+        }
+        if let Some(index) = target.filter(|&index| prepared && index != inner.selected) {
+            inner.selected = index;
+            let id = inner.scenarios[index].id.clone();
+            inner.expanded_scenarios.insert(id);
+            inner.rebuild_tree_rows();
+            inner.view.redraw(cx);
         }
     }
 
@@ -1347,7 +1413,7 @@ impl Widget for SceneTaskBrowser {
                                     continue;
                                 };
                                 let view = list.item(cx, item_id, id!(ScenarioRow));
-                                let selected = *sc_idx == self.selected;
+                                let selected = !self.selection_hidden && *sc_idx == self.selected;
                                 let on = if selected { 1.0 } else { 0.0 };
                                 let friendly = friendly_scenario_title(&sc.id, &sc.title, zh);
                                 let runs = *run_count;
@@ -1435,7 +1501,9 @@ impl Widget for SceneTaskBrowser {
                                 let view = list.item(cx, item_id, id!(ChildRow));
                                 let is_live_sc =
                                     self.on_air_scenario_id.as_deref() == Some(sc.id.as_str());
-                                let active = *sc_idx == self.selected && self.in_live_mode;
+                                let active = !self.selection_hidden
+                                    && *sc_idx == self.selected
+                                    && self.in_live_mode;
                                 let on = if active { 1.0 } else { 0.0 };
                                 let tone = if is_live_sc { 3.0 } else { 1.0 };
                                 let lbl = if zh {

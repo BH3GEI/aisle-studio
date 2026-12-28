@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -23,9 +23,15 @@ pub fn http_request(
     timeout_s: u64,
 ) -> io::Result<(u16, Vec<u8>)> {
     let host_port = parse_host_port(arena_url);
-    let mut stream = TcpStream::connect(&host_port)
+    let connect_dur = Duration::from_secs(timeout_s.clamp(1, 10));
+    let addr = host_port
+        .to_socket_addrs()
+        .map_err(|e| io::Error::other(format!("resolve {host_port} failed: {e}")))?
+        .next()
+        .ok_or_else(|| io::Error::other(format!("resolve {host_port} returned no addresses")))?;
+    let mut stream = TcpStream::connect_timeout(&addr, connect_dur)
         .map_err(|e| io::Error::other(format!("connect {host_port} failed: {e}")))?;
-    let dur = Some(Duration::from_secs(timeout_s));
+    let dur = Some(Duration::from_secs(timeout_s.max(1)));
     let _ = stream.set_read_timeout(dur);
     let _ = stream.set_write_timeout(dur);
 
@@ -59,11 +65,17 @@ pub fn http_request(
     Ok((status, raw[sep + 4..].to_vec()))
 }
 
-pub fn http_json(arena_url: &str, method: &str, path: &str, payload: Option<&Value>) -> io::Result<Value> {
+pub fn http_json_timeout(
+    arena_url: &str,
+    method: &str,
+    path: &str,
+    payload: Option<&Value>,
+    timeout_s: u64,
+) -> io::Result<Value> {
     let body = payload
         .map(|v| serde_json::to_vec(v).map_err(io::Error::other))
         .transpose()?;
-    let (status, bytes) = http_request(arena_url, method, path, body.as_deref(), 90)?;
+    let (status, bytes) = http_request(arena_url, method, path, body.as_deref(), timeout_s)?;
     if status >= 400 {
         let msg = String::from_utf8_lossy(&bytes);
         return Err(io::Error::other(format!(
@@ -76,6 +88,10 @@ pub fn http_json(arena_url: &str, method: &str, path: &str, payload: Option<&Val
             String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
         ))
     })
+}
+
+pub fn http_json(arena_url: &str, method: &str, path: &str, payload: Option<&Value>) -> io::Result<Value> {
+    http_json_timeout(arena_url, method, path, payload, 90)
 }
 
 pub fn http_bytes(arena_url: &str, path: &str) -> io::Result<Vec<u8>> {

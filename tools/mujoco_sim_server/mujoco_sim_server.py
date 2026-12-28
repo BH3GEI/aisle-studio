@@ -569,13 +569,15 @@ class MuJoCoNanoSession:
                 else:
                     g.contype = 2
                     g.conaffinity = 1
-            if b.name == "head_camera_link" or b.name == "head_tilt_link":
+            if b.name in ("head_camera_link", "head_tilt_link", "head_tilt"):
                 if not any(c.name == "head" for c in b.cameras):
                     c = b.add_camera()
                     c.name = "head"
-                    c.pos = [0.06, 0.0, 0.03]
-                    c.alt.xyaxes = [0.0, -1.0, 0.0, 0.0, 0.0, 1.0]
-                    c.fovy = 65.0
+                    # Exact URDF `head_tilt` frame (`rpy=[-pi/2, -1.26601, 0]`): at q=0 looks along +X_base,
+                    # image right=-Y_base, image up=+Z_base; increasing `head_tilt_joint` pitches down toward workbench.
+                    c.pos = [0.0895, 0.0347, 0.0]
+                    c.quat = [-0.418304, -0.570107, -0.418304, 0.570107]
+                    c.fovy = 68.0
             if b.name == "left_wrist_housing":
                 add_pad(b, "l_pad_a", [-0.014, -0.004, -0.100], [0.007, 0.020, 0.014], [0.18, 0.20, 0.24, 1.0])
                 # 4.0cm tall solid level ironing block flush with grip_site (-0.114..-0.074):
@@ -1026,6 +1028,10 @@ class MuJoCoNanoSession:
             world_spec.attach(nano_spec, prefix="", frame=mount)
 
             self.m = world_spec.compile()
+            if hasattr(mujoco.mjtDisableBit, "mjDSBL_NATIVECCD"):
+                # Work around MuJoCo 3.11.0 `mjc_ccd -> projectOriginPlane` SIGBUS on
+                # coplanar 4-layer thin-shell flex triangles by using battle-tested libccd.
+                self.m.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_NATIVECCD)
             self.d = mujoco.MjData(self.m)
 
             self.act_idx = {
@@ -1143,6 +1149,10 @@ class MuJoCoNanoSession:
             self.contact_counts = {}
             self.grasped_verts = {"left": [], "right": []}
             self._was_open = {"left": True, "right": True}
+            self.rec_active = False
+            self.rec_frames = []
+            self.rec_samples = []
+            self.rec_video_steps = []
 
             # Initial neutral ready posture (arms raised 28cm clear above workbench!)
             init_ctrl = {
@@ -1523,6 +1533,9 @@ class MuJoCoNanoSession:
                 }
                 with open(os.path.join(out_dir, "recording.json"), "w") as f:
                     json.dump(rec_doc, f, separators=(",", ":"))
+            self.rec_frames = []
+            self.rec_samples = []
+            self.rec_video_steps = []
             return {"ok": True, "recording": False, "gpu_frames": n_frames, "fps": self.rec_fps}
 
     def set_hud_note(self, note: str) -> dict:
@@ -1830,7 +1843,9 @@ class MuJoCoNanoSession:
             goal_ctrl[self.act_idx["act_base_y"]] = ty
             goal_ctrl[self.act_idx["act_base_yaw"]] = tyaw
             substeps_per_tick = 5
-            total_sub = max(1, int(steps) * substeps_per_tick)
+            clamped_steps = min(max(1, int(steps)), 2000)
+            clamped_settle = min(max(0, int(settle_steps)), 500)
+            total_sub = clamped_steps * substeps_per_tick
             for k in range(total_sub):
                 s = (k + 1) / total_sub
                 s = s * s * (3.0 - 2.0 * s)
@@ -1843,7 +1858,7 @@ class MuJoCoNanoSession:
                         self._publish_snapshot_locked()
                         if realtime:
                             time.sleep(0.016)
-            for _ in range(max(0, int(settle_steps))):
+            for _ in range(clamped_settle):
                 for _ in range(substeps_per_tick):
                     self._update_pinch_locked()
                     mujoco.mj_step(self.m, self.d)
@@ -1861,6 +1876,32 @@ class MuJoCoNanoSession:
                 "contacted": self.last_contacts,
             }
 
+    def act_wheel(
+        self,
+        vx: float = 0.0,
+        vy: float = 0.0,
+        wz: float = 0.0,
+        steps: int = 20,
+        realtime: bool = False,
+    ) -> dict:
+        clamped_steps = min(max(1, int(steps)), 2000)
+        with self.sim_lock:
+            assert self.m is not None and self.d is not None
+            dt_s = float(clamped_steps) * 0.01
+            bx, by, byaw = self._base_pose_locked()
+            c, s_ang = math.cos(byaw), math.sin(byaw)
+            nx = bx + (c * float(vx) - s_ang * float(vy)) * dt_s
+            ny = by + (s_ang * float(vx) + c * float(vy)) * dt_s
+            nyaw_deg = math.degrees(byaw + float(wz) * dt_s)
+        return self.act_base(
+            x_m=nx,
+            y_m=ny,
+            yaw_deg=nyaw_deg,
+            steps=clamped_steps,
+            settle_steps=2,
+            realtime=realtime,
+        )
+
     def act_joint(self, values: dict[str, float], steps: int = 50, settle_steps: int = 8, realtime: bool = False):
         with self.sim_lock:
             assert self.m is not None and self.d is not None
@@ -1872,7 +1913,9 @@ class MuJoCoNanoSession:
                 if aname in self.act_idx:
                     goal_ctrl[self.act_idx[aname]] = float(val)
             substeps_per_tick = 5
-            total_sub = max(1, int(steps) * substeps_per_tick)
+            clamped_steps = min(max(1, int(steps)), 2000)
+            clamped_settle = min(max(0, int(settle_steps)), 500)
+            total_sub = clamped_steps * substeps_per_tick
             for k in range(total_sub):
                 s = (k + 1) / total_sub
                 s = s * s * (3.0 - 2.0 * s)
@@ -1885,7 +1928,7 @@ class MuJoCoNanoSession:
                         self._publish_snapshot_locked()
                         if realtime:
                             time.sleep(0.016)
-            for _ in range(max(0, int(settle_steps))):
+            for _ in range(clamped_settle):
                 for _ in range(substeps_per_tick):
                     self._update_pinch_locked()
                     mujoco.mj_step(self.m, self.d)
@@ -1901,7 +1944,7 @@ class MuJoCoNanoSession:
         with self.sim_lock:
             assert self.m is not None and self.d is not None
             self.command_calls += 1
-            for _ in range(max(1, int(steps))):
+            for _ in range(min(max(1, int(steps)), 2000)):
                 for _ in range(5):
                     self._update_pinch_locked()
                     mujoco.mj_step(self.m, self.d)
@@ -1914,16 +1957,21 @@ class MuJoCoNanoSession:
             return {"ok": True, "tick": self.tick}
 
     def _render_on_main_thread(self, name: str, w: int, h: int) -> bytes:
+        rw = min(max(64, int(w)), 1280)
+        rh = min(max(64, int(h)), 800)
         with self.sim_lock:
             assert self.m is not None and self.d is not None
-            if self.renderer is None or self.renderer_env_id != self.env_id:
+            cur_dims = getattr(self, "renderer_dims", None)
+            if self.renderer is None or self.renderer_env_id != self.env_id or cur_dims != (rw, rh):
                 if self.renderer is not None:
                     try:
                         self.renderer.close()
                     except Exception:
                         pass
-                self.renderer = mujoco.Renderer(self.m, height=h, width=w)
+                    self.renderer = None
+                self.renderer = mujoco.Renderer(self.m, height=rh, width=rw)
                 self.renderer_env_id = self.env_id
+                self.renderer_dims = (rw, rh)
             cam_map = {
                 "observer": "observer",
                 "topdown": "topdown",
@@ -1969,6 +2017,15 @@ class MuJoCoNanoSession:
             }
             l_pos = self.d.site_xpos[self.l_site_id].tolist() if self.l_site_id >= 0 else [0.0, 0.0, 0.0]
             r_pos = self.d.site_xpos[self.r_site_id].tolist() if self.r_site_id >= 0 else [0.0, 0.0, 0.0]
+            cameras = {}
+            for cname in ("head", "left_wrist", "right_wrist"):
+                cid = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_CAMERA, cname)
+                if cid >= 0:
+                    cameras[cname] = {
+                        "pos_world": [round(float(x), 6) for x in self.d.cam_xpos[cid]],
+                        "xmat_world": [round(float(x), 6) for x in self.d.cam_xmat[cid]],
+                        "fovy_deg": round(float(self.m.cam_fovy[cid]), 3),
+                    }
             return {
                 "ok": True,
                 "engine": "mujoco",
@@ -1984,6 +2041,7 @@ class MuJoCoNanoSession:
                 },
                 "encoders": encoders,
                 "encoders_by_name": encoders,
+                "cameras": cameras,
                 "grippers_world_xyz": {
                     "left": [round(float(x), 4) for x in l_pos],
                     "right": [round(float(x), 4) for x in r_pos],
@@ -2177,6 +2235,7 @@ class MuJoCoNanoSession:
                     {"name": cname, "type": ctype, "passed": passed, "detail": detail, "measured": measured}
                 )
 
+            eval_snapshot = self.debug_eval_json()
             return {
                 "ok": True,
                 "passed": all_pass and len(out_checks) > 0,
@@ -2185,6 +2244,7 @@ class MuJoCoNanoSession:
                 "sim_time_s": round(float(self.d.time), 3),
                 "command_calls": self.command_calls,
                 "checks": out_checks,
+                "eval": eval_snapshot,
             }
 
 
@@ -2217,11 +2277,13 @@ def make_handler(session: MuJoCoNanoSession):
                 self._send(200, "application/json", json.dumps(session.debug_eval_json()).encode())
             elif p.startswith("/camera/") and p.endswith(".png"):
                 cam_name = p[len("/camera/") : -4]
-                w = int(qs.get("w", ["640"])[0])
-                h = int(qs.get("h", ["400"])[0])
                 try:
+                    w = int(qs.get("w", ["640"])[0])
+                    h = int(qs.get("h", ["400"])[0])
                     png = session.render_camera_png(cam_name, w, h)
                     self._send(200, "image/png", png)
+                except ValueError as e:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(e)}).encode())
                 except Exception as e:
                     self._send(500, "application/json", json.dumps({"ok": False, "error": str(e)}).encode())
             else:
@@ -2254,7 +2316,11 @@ def make_handler(session: MuJoCoNanoSession):
                         scenario_id=body.get("scenario_id") or (doc.get("id") if doc else None),
                         scenario_title=body.get("scenario_title") or (doc.get("title") if doc else None),
                         task_summary=body.get("task_summary") or (doc.get("instruction") if doc else None),
-                        judge_checks=body.get("judge_checks") or (doc.get("judge_checks") if doc else None),
+                        judge_checks=(
+                            body.get("judge_checks")
+                            or body.get("judge_predicates")
+                            or (doc.get("judge_checks") or doc.get("judge_predicates") if doc else None)
+                        ),
                         run_source=body.get("run_source") or f"MuJoCo {mujoco.__version__}",
                     )
                     self._send(200, "application/json", json.dumps({"ok": True, "tick": session.tick, "env_id": session.env_id}).encode())
@@ -2290,16 +2356,16 @@ def make_handler(session: MuJoCoNanoSession):
                     self._send(200, "application/json", json.dumps(res).encode())
                 elif p == "/act/wheel":
                     # Incremental base velocity command compatible with Nano's wheel protocol
-                    dt_s = float(body.get("steps", 20)) * 0.01
-                    bx, by, byaw = session._base_pose_locked()
-                    vx = float(body.get("vx", body.get("linear_m_s", 0.0)))
-                    vy = float(body.get("vy", 0.0))
-                    wz = float(body.get("wz", body.get("angular_rad_s", 0.0)))
-                    c, s_ang = math.cos(byaw), math.sin(byaw)
-                    nx = bx + (c * vx - s_ang * vy) * dt_s
-                    ny = by + (s_ang * vx + c * vy) * dt_s
-                    nyaw_deg = math.degrees(byaw + wz * dt_s)
-                    res = session.act_base(x_m=nx, y_m=ny, yaw_deg=nyaw_deg, steps=int(body.get("steps", 20)), settle_steps=2, realtime=bool(body.get("realtime", False)))
+                    vx = float(body.get("speed_m_s", body.get("vx", body.get("linear_m_s", 0.0))))
+                    vy = float(body.get("strafe_m_s", body.get("vy", 0.0)))
+                    wz = float(body.get("turn_rad_s", body.get("wz", body.get("angular_rad_s", 0.0))))
+                    res = session.act_wheel(
+                        vx=vx,
+                        vy=vy,
+                        wz=wz,
+                        steps=int(body.get("steps", 20)),
+                        realtime=bool(body.get("realtime", False)),
+                    )
                     self._send(200, "application/json", json.dumps(res).encode())
                 elif p == "/act/joint":
                     res = session.act_joint(
@@ -2326,8 +2392,21 @@ def make_handler(session: MuJoCoNanoSession):
                 elif p == "/vision/detect":
                     self._send(200, "application/json", json.dumps(session.vision_detect_json()).encode())
                 elif p == "/debug/judge":
-                    checks = body.get("checks") if isinstance(body, dict) else None
-                    self._send(200, "application/json", json.dumps(session.debug_judge_json(checks)).encode())
+                    checks = (
+                        (body.get("checks") or body.get("predicates"))
+                        if isinstance(body, dict)
+                        else None
+                    )
+                    verdict = session.debug_judge_json(checks)
+                    write_path = body.get("write_result_path") if isinstance(body, dict) else None
+                    if isinstance(write_path, str) and write_path.strip():
+                        out_p = os.path.abspath(write_path)
+                        os.makedirs(os.path.dirname(out_p), exist_ok=True)
+                        tmp_p = out_p + ".tmp"
+                        with open(tmp_p, "w") as f:
+                            json.dump(verdict, f, indent=2)
+                        os.replace(tmp_p, out_p)
+                    self._send(200, "application/json", json.dumps(verdict).encode())
                 else:
                     self._send(404, "application/json", b'{"ok":false,"error":"Not Found"}')
             except Exception as e:
@@ -2358,6 +2437,10 @@ def main():
             scene_path = cand_sc
     session = MuJoCoNanoSession(urdf, initial_scene_path=scene_path or None)
     print(f"mujoco_sim_server listening on http://{host}:{port_s} (MuJoCo {mujoco.__version__}, urdf={urdf}, scene={scene_path})", flush=True)
+    # macOS default Python worker-thread stack is only 512 KB, which MuJoCo 3.11's flex-cloth
+    # `mjc_ccd -> projectOriginPlane` collision recursion can overflow (SIGBUS) on 4-layer folds.
+    # Give every HTTP worker thread an 8 MB stack matching the main thread!
+    threading.stack_size(8 * 1024 * 1024)
     srv = ThreadingHTTPServer((host, int(port_s)), make_handler(session))
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()

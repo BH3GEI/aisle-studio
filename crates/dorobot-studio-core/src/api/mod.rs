@@ -23,6 +23,7 @@ pub mod experiment_replay;
 pub mod files;
 pub mod live;
 pub mod mock;
+pub mod native_batch;
 pub mod nexus;
 mod observation;
 pub mod project_tree;

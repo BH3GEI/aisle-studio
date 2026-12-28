@@ -6,6 +6,7 @@
 //!   3. `real_nano`: `dorobot-org/dorobot-studio` Feetech STS3215 omni-base driver & guard +
 //!      `dorobot-org/dorobot` `arm_node.py` & `robot_gate` contract
 pub mod audit;
+pub mod bimanual_fold;
 pub mod http;
 pub mod l2_graph;
 pub mod l2_skills;

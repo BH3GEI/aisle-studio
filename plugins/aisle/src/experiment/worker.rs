@@ -8,6 +8,7 @@ pub(super) struct WorkerSelection {
     pub(super) aliases: Vec<String>,
     pub(super) key: Option<(String, String, String)>,
     pub(super) ready: bool,
+    pub(super) measurement: Option<Value>,
     pub(super) identity: String,
     probe: Option<Reply>,
     pub(super) start: Option<Reply>,
@@ -76,6 +77,7 @@ impl ExperimentPane {
         if self.workers.key.as_ref() != Some(&key) {
             self.workers.key = Some(key);
             self.workers.probe = None;
+            self.workers.measurement = None;
             self.workers.ready = alias == "local";
             self.workers.identity.clear();
             if self.workers.ready {
@@ -99,6 +101,13 @@ impl ExperimentPane {
             match result {
                 Ok(v) if pinned.is_empty() || v["worker_id"].as_str() == Some(pinned.as_str()) => {
                     self.workers.ready = true;
+                    let free = v["slots"]
+                        .as_u64()
+                        .zip(v["occupied"].as_u64())
+                        .map(|(slots, n)| slots.saturating_sub(n));
+                    self.workers.measurement = Some(
+                        json!({"alias":self.worker_alias(),"remote":true,"compatible":true,"free_slots":free}),
+                    );
                     self.workers.identity = v["worker_id"].as_str().unwrap_or("").to_owned();
                     info.set_text(
                         cx,

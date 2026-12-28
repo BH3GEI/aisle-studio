@@ -53,6 +53,7 @@ pub struct StagedSceneTx {
     pub candidate: Scene,
     pub affected_ids: Vec<String>,
     pub edit_source: EditSource,
+    pending_assets: Vec<Asset>,
 }
 
 /// Snapshot exported to `SceneEditorPane` whenever `SceneStore` mutates.
@@ -63,6 +64,7 @@ pub struct SceneUiExport {
     pub catalog: Vec<Asset>,
     pub selected_id: Option<String>,
     pub candidate: Option<Scene>,
+    pub preview_id: Option<String>,
     pub overlays: ViewportOverlays,
     pub state_rev: u64,
 }
@@ -99,6 +101,7 @@ pub struct SceneStore {
     overlays: ViewportOverlays,
     staged: BTreeMap<String, StagedSceneTx>,
     robot_reach_m: f64,
+    head_pose: Option<[f64; 6]>,
     state_rev: u64,
 }
 
@@ -126,6 +129,7 @@ impl SceneStore {
             overlays: ViewportOverlays::default(),
             staged: BTreeMap::new(),
             robot_reach_m: 0.95,
+            head_pose: None,
             state_rev: 1,
         }
     }
@@ -205,24 +209,85 @@ impl SceneStore {
         SelectionBrief { scene_name: scene.name.clone(), object_count: scene.instances.len(), selected }
     }
 
+    pub fn preview_id(&self) -> Option<&str> {
+        self.staged.values().next_back().map(|s| s.tx_id.as_str())
+    }
+
     pub fn export_for_ui(&self) -> SceneUiExport {
-        let candidate = self
-            .staged
-            .values()
-            .next_back()
-            .map(|tx| tx.candidate.clone());
+        let preview = self.staged.values().next_back();
+        let mut pinned = self.pinned.clone();
+        if let Some(tx) = preview {
+            for asset in &tx.pending_assets {
+                pinned.insert(
+                    Revision {
+                        id: asset.id.clone(),
+                        revision: asset.revision,
+                    },
+                    asset.clone(),
+                );
+            }
+        }
         SceneUiExport {
             scene: self.editor.scene.clone(),
-            pinned: self.pinned.clone(),
+            pinned,
             catalog: self.catalog.clone(),
             selected_id: self.selected_id.clone(),
-            candidate,
+            candidate: preview.map(|tx| tx.candidate.clone()),
+            preview_id: preview.map(|tx| tx.tx_id.clone()),
             overlays: self.overlays,
             state_rev: self.state_rev,
         }
     }
 
     /// Open a saved scene revision (or default empty scene) directly into `SceneStore`.
+    /// The Scene pane lets the operator adjust instance poses during review.
+    /// Keep asset pins and provenance from the staged command authoritative.
+    pub fn resolve_editor_preview(
+        &mut self,
+        tx_id: &str,
+        rev: u64,
+        commit: bool,
+        scene: &Scene,
+    ) -> Result<CommandResult, AgentError> {
+        if !commit && self.staged.contains_key(tx_id) {
+            let cur = self.state_rev;
+            return self.resolve_tx(tx_id, cur, false);
+        }
+        if commit && self.state_rev == rev {
+            if let Some(tx) = self.staged.get_mut(tx_id).filter(|tx| tx.base_rev == rev) {
+                let mut candidate = tx.candidate.clone();
+                let mut edits = Vec::new();
+                for inst in &mut candidate.instances {
+                    let Some(changed) = scene
+                        .instances
+                        .iter()
+                        .find(|i| i.id == inst.id && i.asset == inst.asset)
+                    else {
+                        return Err(AgentError::InvalidArgs("Preview selection changed".into()));
+                    };
+                    if !changed.position_m.iter().all(|v| v.is_finite())
+                        || !changed.yaw_deg.is_finite()
+                    {
+                        return Err(AgentError::InvalidArgs("Preview pose must be finite".into()));
+                    }
+                    if changed.position_m != inst.position_m || changed.yaw_deg != inst.yaw_deg {
+                        inst.position_m = changed.position_m;
+                        inst.yaw_deg = changed.yaw_deg;
+                        edits.push(inst.id.clone());
+                    }
+                }
+                let affected = changed_ids(&self.editor.scene, &candidate);
+                if let Some(source) = candidate.edit_history.last_mut() {
+                    source.operator_adjusted = edits;
+                    source.affected.clone_from(&affected);
+                }
+                tx.candidate = candidate;
+                tx.affected_ids = affected;
+            }
+        }
+        self.resolve_tx(tx_id, rev, commit)
+    }
+
     pub fn open_scene_revision(&mut self, pin: &Revision) -> Result<u64, AgentError> {
         let scene = self
             .survey
@@ -255,18 +320,6 @@ impl SceneStore {
             }
             self.catalog = assets;
         }
-    }
-
-    fn ensure_pinned(&mut self, rev: &Revision) -> Result<Asset, AgentError> {
-        if let Some(a) = self.pinned.get(rev) {
-            return Ok(a.clone());
-        }
-        let asset = self
-            .survey
-            .asset_revision(rev)
-            .map_err(|e| AgentError::InvalidArgs(format!("missing asset revision: {e}")))?;
-        self.pinned.insert(rev.clone(), asset.clone());
-        Ok(asset)
     }
 
     fn resolve_asset(&self, selector: &str) -> Result<Asset, AgentError> {
@@ -676,6 +729,8 @@ impl SceneStore {
         }
         let before = self.editor.scene.clone();
         let mut next = before.clone();
+        let mut pinned = self.pinned.clone();
+        let mut pending_assets = Vec::new();
         let mut created_ids: Vec<String> = Vec::new();
         let mut op_notes: Vec<String> = Vec::new();
 
@@ -707,7 +762,7 @@ impl SceneStore {
                     if let Some(col) = op_v.get("collection").and_then(Value::as_str) {
                         inst.collection = Some(col.trim().to_owned());
                     }
-                    self.pinned.insert(
+                    pinned.insert(
                         Revision {
                             id: asset.id.clone(),
                             revision: asset.revision,
@@ -799,7 +854,7 @@ impl SceneStore {
                     } else {
                         None
                     };
-                    next.snap_to(&target_id, support, &self.pinned)
+                    next.snap_to(&target_id, support, &pinned)
                         .map_err(|e| AgentError::InvalidArgs(e.to_string()))?;
                     op_notes.push(format!("snap {}", next.instances[idx].name));
                 }
@@ -851,27 +906,14 @@ impl SceneStore {
                         .and_then(Value::as_str)
                         .ok_or_else(|| AgentError::InvalidArgs(format!("`{kind}` requires `target`")))?;
                     let idx = Self::resolve_instance_idx(&next, sel)?;
-                    let mut asset = self.ensure_pinned(&next.instances[idx].asset)?;
-                    // Keep revision synced with the latest on disk so resizing multiple instances
-                    // that share an asset ID in one batch never collides on revision + 1.
-                    if let Some(latest_rev) = self
-                        .catalog
-                        .iter()
-                        .find(|a| a.id == asset.id)
-                        .map(|a| a.revision)
-                        .or_else(|| {
-                            self.survey
-                                .assets()
-                                .ok()?
-                                .into_iter()
-                                .find(|a| a.id == asset.id)
-                                .map(|a| a.revision)
-                        })
-                    {
-                        if latest_rev > asset.revision {
-                            asset.revision = latest_rev;
-                        }
-                    }
+                    let pin = &next.instances[idx].asset;
+                    let mut asset = match pinned.get(pin) {
+                        Some(a) => a.clone(),
+                        None => self
+                            .survey
+                            .asset_revision(pin)
+                            .map_err(|e| AgentError::InvalidArgs(e.to_string()))?,
+                    };
                     let cur_m = asset_dimensions_m(&asset).unwrap_or([0.1, 0.1, 0.1]);
                     let target_dims = parse_positive_vec3_or_scalar(
                         op_v.get("dimensions_m").or_else(|| op_v.get("size_m")),
@@ -923,15 +965,15 @@ impl SceneStore {
                     }
                     let saved = self
                         .survey
-                        .save_asset(&asset)
+                        .plan_revision(&asset, &pending_assets)
                         .map_err(|e| AgentError::InvalidArgs(e.to_string()))?;
                     let new_pin = Revision {
                         id: saved.id.clone(),
                         revision: saved.revision,
                     };
-                    self.pinned.insert(new_pin.clone(), saved);
+                    pinned.insert(new_pin.clone(), saved.clone());
+                    pending_assets.push(saved);
                     next.instances[idx].asset = new_pin;
-                    self.reload_catalog();
                     op_notes.push(format!(
                         "{kind} {} ({:.3}x{:.3}x{:.3}m)",
                         next.instances[idx].name, new_dims_m[0], new_dims_m[1], new_dims_m[2]
@@ -944,7 +986,14 @@ impl SceneStore {
                         .and_then(Value::as_str)
                         .ok_or_else(|| AgentError::InvalidArgs("`set_asset_physics` requires `target`".into()))?;
                     let idx = Self::resolve_instance_idx(&next, sel)?;
-                    let mut asset = self.ensure_pinned(&next.instances[idx].asset)?;
+                    let pin = &next.instances[idx].asset;
+                    let mut asset = match pinned.get(pin) {
+                        Some(a) => a.clone(),
+                        None => self
+                            .survey
+                            .asset_revision(pin)
+                            .map_err(|e| AgentError::InvalidArgs(e.to_string()))?,
+                    };
                     if let Some(mass) = op_v.get("mass_kg").and_then(Value::as_f64) {
                         asset.physics.mass_kg.edit(Some(mass));
                     }
@@ -962,15 +1011,15 @@ impl SceneStore {
                     }
                     let saved = self
                         .survey
-                        .save_asset(&asset)
+                        .plan_revision(&asset, &pending_assets)
                         .map_err(|e| AgentError::InvalidArgs(e.to_string()))?;
                     let new_pin = Revision {
                         id: saved.id.clone(),
                         revision: saved.revision,
                     };
-                    self.pinned.insert(new_pin.clone(), saved);
+                    pinned.insert(new_pin.clone(), saved.clone());
+                    pending_assets.push(saved);
                     next.instances[idx].asset = new_pin;
-                    self.reload_catalog();
                     op_notes.push(format!("set_asset_physics {}", next.instances[idx].name));
                 }
                 "edit_mesh" => {
@@ -980,7 +1029,14 @@ impl SceneStore {
                         .and_then(Value::as_str)
                         .ok_or_else(|| AgentError::InvalidArgs("`edit_mesh` requires `target`".into()))?;
                     let idx = Self::resolve_instance_idx(&next, sel)?;
-                    let mut asset = self.ensure_pinned(&next.instances[idx].asset)?;
+                    let pin = &next.instances[idx].asset;
+                    let mut asset = match pinned.get(pin) {
+                        Some(a) => a.clone(),
+                        None => self
+                            .survey
+                            .asset_revision(pin)
+                            .map_err(|e| AgentError::InvalidArgs(e.to_string()))?,
+                    };
                     let mut mesh = asset
                         .mesh
                         .clone()
@@ -1001,15 +1057,15 @@ impl SceneStore {
                     asset.mesh = Some(mesh);
                     let saved = self
                         .survey
-                        .save_asset(&asset)
+                        .plan_revision(&asset, &pending_assets)
                         .map_err(|e| AgentError::InvalidArgs(e.to_string()))?;
                     let new_pin = Revision {
                         id: saved.id.clone(),
                         revision: saved.revision,
                     };
-                    self.pinned.insert(new_pin.clone(), saved);
+                    pinned.insert(new_pin.clone(), saved.clone());
+                    pending_assets.push(saved);
                     next.instances[idx].asset = new_pin;
-                    self.reload_catalog();
                     op_notes.push(format!("edit_mesh {}", next.instances[idx].name));
                 }
                 other => {
@@ -1028,6 +1084,7 @@ impl SceneStore {
             .map(str::to_owned)
             .unwrap_or_else(|| op_notes.join(", "));
         let edit_source = EditSource {
+            tx_id: Some(cmd.tx_id.clone()),
             provider: cmd.provenance.runtime.display_name().to_owned(),
             model: Some(cmd.provenance.model.clone()),
             instruction: instruction.clone(),
@@ -1041,14 +1098,15 @@ impl SceneStore {
         };
         next.edit_history.push(edit_source.clone());
 
-        let issues = Self::validation_issues_json(&next, &self.pinned);
-        let mode = match cmd.args.get("apply_mode").and_then(Value::as_str) {
-            Some("preview") | Some("preview_only") => ApplyMode::PreviewOnly,
-            Some("auto") | Some("auto_commit") => ApplyMode::AutoCommitWithUndo,
-            _ => cmd.mode,
-        };
-
-        if mode == ApplyMode::PreviewOnly {
+        let issues = Self::validation_issues_json(&next, &pinned);
+        let preview = cmd.mode == ApplyMode::PreviewOnly
+            || matches!(
+                cmd.args["apply_mode"].as_str(),
+                Some("preview" | "preview_only")
+            );
+        if preview {
+            self.state_rev += 1;
+            self.staged.clear();
             self.staged.insert(
                 cmd.tx_id.clone(),
                 StagedSceneTx {
@@ -1058,6 +1116,7 @@ impl SceneStore {
                     candidate: next,
                     affected_ids: affected.clone(),
                     edit_source,
+                    pending_assets,
                 },
             );
             Ok(json!({
@@ -1070,6 +1129,13 @@ impl SceneStore {
                 "state_rev": self.state_rev,
             }))
         } else {
+            self.survey
+                .publish_revisions(&pending_assets)
+                .map_err(|e| AgentError::InvalidArgs(e.to_string()))?;
+            self.pinned = pinned;
+            if !pending_assets.is_empty() {
+                self.reload_catalog();
+            }
             self.editor.change(next);
             if let Some(last_id) = created_ids.last() {
                 self.selected_id = Some(last_id.clone());
@@ -1088,33 +1154,105 @@ impl SceneStore {
         }
     }
 
+    pub(super) fn update_head_pose(
+        &mut self,
+        robot: &str,
+        joints: &BTreeMap<String, f64>,
+    ) -> Result<(), AgentError> {
+        use dorobot_nexus_native::{
+            kinematics::{NanoKinematics, Transform3},
+            vision::OnboardCameraId,
+        };
+        self.head_pose = None;
+        if robot != "Nano" {
+            return Err(AgentError::InvalidArgs(
+                "No registered head camera for this robot".into(),
+            ));
+        }
+        let kin = NanoKinematics::from_urdf_path(&crate::api::aisle::Robot::Nano.model())
+            .map_err(|e| AgentError::Protocol(e.to_string()))?;
+        let q =
+            kin.names
+                .iter()
+                .map(|name| {
+                    joints.get(name).copied().ok_or_else(|| {
+                        AgentError::InvalidArgs(format!("Missing preview joint {name}"))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+        let head = OnboardCameraId::Head
+            .base_from_camera_gl(&kin, &q)
+            .map_err(|e| AgentError::Protocol(e.to_string()))?;
+        let [x, y, yaw] = self.editor.scene.registration.robot_xy_yaw;
+        let world = Transform3::from_xyz_rpy([x, y, 0.], [0., 0., yaw.to_radians()]).mul(&head);
+        // OpenGL eye coordinates are +X right, +Y up, -Z forward.
+        let r = world.rot;
+        self.head_pose = Some([
+            world.pos[0],
+            world.pos[1],
+            world.pos[2],
+            (-r[2][0]).atan2(r[2][1]).to_degrees(),
+            r[2][2].clamp(-1., 1.).asin().to_degrees(),
+            (-r[1][2]).atan2(-r[0][2]).to_degrees(),
+        ]);
+        Ok(())
+    }
+
     fn op_render_view(&self, args: &Value) -> Result<Value, AgentError> {
-        let view = args
-            .get("view")
-            .and_then(Value::as_str)
-            .unwrap_or("top");
-        let camera = match view {
-            "top" => Camera::new(self.editor.scene.room_m, true),
-            "iso" | "perspective" => Camera::architectural(self.editor.scene.room_m, 2.4),
-            "robot_head" => {
-                let mut c = Camera::new(self.editor.scene.room_m, false);
-                c.orbit(0.4, -0.35);
-                c
-            }
-            cam_name => {
-                if self.editor.scene.registration.fixed_cameras.contains_key(cam_name) {
-                    Camera::architectural(self.editor.scene.room_m, 2.2)
+        let view = args.get("view").and_then(Value::as_str).unwrap_or("top");
+        let scene = &self.editor.scene;
+        let (camera, pose) = match view {
+            "top" => (Camera::new(scene.room_m, true), None),
+            "iso" | "perspective" => (Camera::architectural(scene.room_m, 2.4), None),
+            name => {
+                let pose = if name == "robot_head" {
+                    self.head_pose
                 } else {
-                    Camera::new(self.editor.scene.room_m, false)
+                    scene.registration.fixed_cameras.get(name).copied()
                 }
+                .ok_or_else(|| AgentError::InvalidArgs(format!("Unknown camera {name}")))?;
+                (Camera::registered(pose), Some(pose))
             }
         };
-        let frame = Viewport::render(
-            &self.editor.scene,
-            &self.pinned,
-            camera,
-            self.selected_id.as_deref(),
-        );
+        let mut flags = self.overlays;
+        if let Some(values) = args.get("overlays") {
+            flags = ViewportOverlays {
+                axes: false,
+                colliders: false,
+                camera_fov: false,
+            };
+            for value in values
+                .as_array()
+                .ok_or_else(|| AgentError::InvalidArgs("Expected an array of overlays".into()))?
+            {
+                match value.as_str() {
+                    Some("axes") => flags.axes = true,
+                    Some("colliders") => flags.colliders = true,
+                    Some("camera_fov") => flags.camera_fov = true,
+                    _ => return Err(AgentError::InvalidArgs(format!("Unknown overlay {value}"))),
+                }
+            }
+        }
+        let mut frame = Viewport::render(scene, &self.pinned, camera, self.selected_id.as_deref());
+        let mut overlays = Vec::new();
+        if flags.axes {
+            overlays.push("axes");
+            if camera.homogeneous([0.; 3])[3] >= viewport::NEAR_W {
+                frame.gizmo(camera, [0.; 3]);
+            }
+        }
+        if flags.colliders {
+            overlays.push("colliders");
+            frame.collider_outlines(scene, &self.pinned, camera);
+        }
+        if flags.camera_fov {
+            overlays.push("camera_fov");
+            for (name, &eye) in &scene.registration.fixed_cameras {
+                if name != view {
+                    frame.camera_frustum(camera, eye);
+                }
+            }
+        }
         let dir = self.aisle_root.join("agent-renders");
         fs::create_dir_all(&dir)
             .map_err(|e| AgentError::Protocol(format!("create render dir: {e}")))?;
@@ -1122,19 +1260,22 @@ impl SceneStore {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
             .collect();
-        let path = dir.join(format!("scene-{safe_view}-r{}.png", self.state_rev));
+        let digest = dorobot_nexus_native::sha256_bytes(frame.image.as_raw());
+        let path = dir.join(format!(
+            "scene-{safe_view}-r{}-{}.png",
+            self.state_rev,
+            &digest[..16]
+        ));
         frame
             .image
             .save(&path)
             .map_err(|e| AgentError::Protocol(format!("write render PNG: {e}")))?;
         let bytes_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let overlays = args
-            .get("overlays")
-            .cloned()
-            .unwrap_or_else(|| json!([]));
         Ok(json!({
             "path": path.to_string_lossy(),
             "view": view,
+            "camera_pose6":pose,
+            "projection": if view == "robot_head" { "nominal_urdf_head" } else if pose.is_some() { "registered" } else { "editor" },
             "width": viewport::WIDTH,
             "height": viewport::HEIGHT,
             "bytes_len": bytes_len,
@@ -1230,7 +1371,15 @@ impl AgentControllable for SceneStore {
                 if let Some(v) = cmd.args.get("camera_fov").and_then(Value::as_bool) {
                     self.overlays.camera_fov = v;
                 }
+                let prev_rev = self.state_rev;
                 self.state_rev += 1;
+                // Viewport overlays do not modify scene geometry; keep staged proposals
+                // resolvable (Apply or Discard) across overlay toggles.
+                for tx in self.staged.values_mut() {
+                    if tx.base_rev == prev_rev {
+                        tx.base_rev = self.state_rev;
+                    }
+                }
                 json!({ "viewport_overlays": self.overlays, "state_rev": self.state_rev })
             }
             "scene.resize_room" => {
@@ -1292,6 +1441,11 @@ impl AgentControllable for SceneStore {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| AgentError::InvalidArgs("missing `name`".into()))?;
+                if matches!(name, "top" | "iso" | "perspective" | "robot_head") {
+                    return Err(AgentError::InvalidArgs(
+                        "Camera name is reserved for a built-in view".into(),
+                    ));
+                }
                 let mut next = self.editor.scene.clone();
                 if cmd.args.get("remove").and_then(Value::as_bool) == Some(true) {
                     next.registration.fixed_cameras.remove(name);
@@ -1496,18 +1650,34 @@ impl AgentControllable for SceneStore {
         }
         let tx = self
             .staged
-            .remove(tx_id)
+            .get(tx_id)
+            .cloned()
             .ok_or_else(|| AgentError::InvalidArgs(format!("unknown staged tx `{tx_id}`")))?;
-        if tx.base_rev != self.state_rev {
+        if commit && tx.base_rev != self.state_rev {
             return Err(AgentError::ConflictStaleRevision {
                 expected: Some(tx.base_rev),
                 current: self.state_rev,
             });
         }
         if commit {
+            self.survey
+                .publish_revisions(&tx.pending_assets)
+                .map_err(|e| AgentError::InvalidArgs(e.to_string()))?;
+            for a in &tx.pending_assets {
+                self.pinned.insert(
+                    Revision {
+                        id: a.id.clone(),
+                        revision: a.revision,
+                    },
+                    a.clone(),
+                );
+            }
+            if !tx.pending_assets.is_empty() {
+                self.reload_catalog();
+            }
             self.editor.change(tx.candidate);
-            self.staged.clear();
         }
+        self.staged.clear();
         self.state_rev += 1;
         let issues = Self::validation_issues_json(&self.editor.scene, &self.pinned);
         Ok(CommandResult {
@@ -1580,7 +1750,7 @@ impl AgentControllable for SurveyStore {
     fn tool_specs(&self) -> Vec<ToolSpec> {
         vec![
             spec_ro("survey.get_state", "survey", "List imported room photos, active photo, current AssetEditor draft, and pending proposals.", json!({"type":"object","properties":{}})),
-            spec_mut("survey.propose_asset_from_photos", "survey", "Propose a structured metric asset draft from one or more room photos and ruler scale.", json!({"type":"object","properties":{"photo_ids":{"type":"array","items":{"type":"string"}},"instruction":{"type":"string"},"ruler_m":{"type":"number"},"expected_state_rev":{"type":"integer"}},"required":["instruction","expected_state_rev"]})),
+            spec_mut("survey.propose_asset_from_photos", "survey", "Propose a template linked to verified photos. For coplanar estimates mark a reference line and object axes in pixels on the first photo. Unmeasured dimensions remain null.", json!({"type":"object","properties":{"photo_ids":{"type":"array","items":{"type":"string"}},"instruction":{"type":"string"},"ruler_m":{"type":"number"},"reference_px":{"type":"array"},"axis_lines_px":{"type":"object","properties":{"width":{"type":"array"},"depth":{"type":"array"},"height":{"type":"array"}}},"expected_state_rev":{"type":"integer"}},"required":["photo_ids","instruction","expected_state_rev"]})),
             spec_mut("survey.update_asset_draft", "survey", "Update fields on the active AssetEditor draft (name, shape, dimensions_m, physics).", json!({"type":"object","properties":{"fields":{"type":"object"},"expected_state_rev":{"type":"integer"}},"required":["fields","expected_state_rev"]})),
             spec_mut("survey.commit_asset_revision", "survey", "Commit the current AssetEditor draft as an immutable asset revision in the catalog.", json!({"type":"object","properties":{"expected_state_rev":{"type":"integer"}},"required":["expected_state_rev"]})),
         ]
@@ -1600,13 +1770,104 @@ impl AgentControllable for SurveyStore {
                     .get("instruction")
                     .and_then(Value::as_str)
                     .unwrap_or("Surveyed object");
-                let ruler_m = cmd.args.get("ruler_m").and_then(Value::as_f64).unwrap_or(0.8);
-                let is_table = instruction.to_ascii_lowercase().contains("table");
+                let ids = cmd.args["photo_ids"]
+                    .as_array()
+                    .filter(|a| !a.is_empty())
+                    .ok_or_else(|| {
+                        AgentError::InvalidArgs("Supply at least one imported photo ID".into())
+                    })?;
+                let photos = self
+                    .survey
+                    .list()
+                    .map_err(|e| AgentError::Protocol(e.to_string()))?;
+                let sources = ids
+                    .iter()
+                    .map(|id| {
+                        let photo = photos
+                            .iter()
+                            .find(|p| id.as_str() == Some(p.id.as_str()))
+                            .ok_or_else(|| {
+                                AgentError::InvalidArgs(format!("Unknown survey photo {id}"))
+                            })?;
+                        self.survey
+                            .verify_source(photo)
+                            .map_err(|e| AgentError::InvalidArgs(e.to_string()))?;
+                        Ok(photo)
+                    })
+                    .collect::<Result<Vec<_>, AgentError>>()?;
+                let first = sources[0];
+                let ruler_m = cmd
+                    .args
+                    .get("ruler_m")
+                    .map(|v| {
+                        v.as_f64()
+                            .filter(|&m| m.is_finite() && m > 0.)
+                            .ok_or_else(|| {
+                                AgentError::InvalidArgs("Ruler length must be positive".into())
+                            })
+                    })
+                    .transpose()?;
+                let mut dimensions = [None; 3];
+                if cmd.args.get("axis_lines_px").is_some() || cmd.args.get("reference_px").is_some()
+                {
+                    let length = |line: &Value| -> Result<f64, AgentError> {
+                        let [a, b]: [[f64; 2]; 2] =
+                            serde_json::from_value(line.clone()).map_err(|_| {
+                                AgentError::InvalidArgs(
+                                    "Each line needs two pixel coordinates".into(),
+                                )
+                            })?;
+                        let pixels = (a[0] - b[0]).hypot(a[1] - b[1]);
+                        if pixels < 1.
+                            || [a, b].iter().any(|p| {
+                                !(0.0..first.width as f64).contains(&p[0])
+                                    || !(0.0..first.height as f64).contains(&p[1])
+                            })
+                        {
+                            return Err(AgentError::InvalidArgs(
+                                "Mark distinct points inside the first photo".into(),
+                            ));
+                        }
+                        Ok(pixels)
+                    };
+                    let scale = ruler_m.ok_or_else(|| {
+                        AgentError::InvalidArgs("Provide ruler_m for the reference".into())
+                    })? / length(&cmd.args["reference_px"])?;
+                    let lines = cmd.args["axis_lines_px"]
+                        .as_object()
+                        .filter(|l| !l.is_empty())
+                        .ok_or_else(|| {
+                            AgentError::InvalidArgs("Mark at least one object axis".into())
+                        })?;
+                    for (axis, line) in lines {
+                        let i = ["width", "depth", "height"]
+                            .iter()
+                            .position(|s| s == axis)
+                            .ok_or_else(|| {
+                                AgentError::InvalidArgs(format!("Unknown dimension {axis}"))
+                            })?;
+                        let val = scale * length(line)?;
+                        if !val.is_finite() || val <= 0.0 {
+                            return Err(AgentError::InvalidArgs(
+                                "Measured dimension must be positive and finite".into(),
+                            ));
+                        }
+                        dimensions[i] = Some(val);
+                    }
+                }
+                let is_table = instruction.to_ascii_lowercase().contains("table")
+                    || instruction.contains('桌');
                 let proposal = json!({
-                    "name": if is_table { "Surveyed table" } else { instruction.trim() },
+                    "name": instruction.trim(),
                     "shape": if is_table { "four_leg_table" } else { "box" },
-                    "dimensions_m": if is_table { [ruler_m.max(0.6), (ruler_m * 0.65).max(0.4), 0.45] } else { [ruler_m.clamp(0.05, 1.5), ruler_m.clamp(0.05, 1.5), 0.4] },
-                    "photo_ids": cmd.args.get("photo_ids").cloned().unwrap_or_else(|| json!([])),
+                    "dimensions_m": dimensions,
+                    "dimension_source": if dimensions.iter().any(Option::is_some) { "coplanar_pixel_estimate" } else { "unmeasured_template" },
+                    "needs_review": true,
+                    "ruler_m": ruler_m,
+                    "reference_px": cmd.args["reference_px"],
+                    "axis_lines_px": cmd.args["axis_lines_px"],
+                    "photo_ids": ids,
+                    "sources": sources,
                 });
                 self.proposals.push(proposal.clone());
                 self.state_rev += 1;

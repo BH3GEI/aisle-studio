@@ -790,6 +790,9 @@ fn mcp_bridge_binary_round_trip_over_authenticated_0600_unix_socket() {
             approval_id: None,
             state_rev_before: 1,
             state_rev_after: 2,
+            args_sha256: None,
+            before_hash: None,
+            after_hash: None,
             outcome: "committed".into(),
             policy: None,
         },
@@ -1181,4 +1184,49 @@ fn unhobble_compute_budget_reset_visibility_and_hidden_compat_tools() {
         .dispatch_tool("run.start_batch", &json!({"trial_count": 4}), None, None)
         .expect("new turn must restore compute budget");
     assert_eq!(r3["_compute_budget"]["turn_remaining"], 12);
+}
+
+#[test]
+fn non_object_arguments_are_rejected_and_audit_uses_canonical_op_name() {
+    let dir = std::env::temp_dir().join(format!(
+        "aisle-bridge-arg-obj-audit-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let audit = dir.join("agent-audit.jsonl");
+
+    let reg = EchoTestHandler::default_registry();
+    let handler = Arc::new(EchoTestHandler::default());
+    let disp = HostSecurityDispatcher::new(reg, AgentPolicy::PreviewFirst, handler);
+    disp.set_audit_path(Some(audit.clone()));
+
+    for bad in [Value::Null, json!([]), json!("invalid"), json!(42)] {
+        let err = disp
+            .dispatch_tool("run.start_batch", &bad, None, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentError::InvalidArgs(_)),
+            "expected InvalidArgs for {bad}, got {err:?}"
+        );
+    }
+
+    // Wire name (underscore) must be audited under its canonical dotted spec name.
+    let (_res, _) = disp
+        .dispatch_tool("run_start_batch", &json!({"trial_count": 2}), None, None)
+        .expect("wire name dispatches");
+    let lines: Vec<Value> = fs::read_to_string(&audit)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        lines.iter().any(|l| l["op"] == "run.start_batch" && l["outcome"] == "committed"),
+        "expected canonical op name in audit log: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l["op"] == "run_start_batch"),
+        "wire name leaked into audit log: {lines:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

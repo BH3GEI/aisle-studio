@@ -192,7 +192,7 @@ fn free_axis_of(joint: &rp::GenericJoint) -> rp::JointAxis {
 
 /// Computes G1's neutral foot-sole Z coordinate directly from the parsed URDF so the ground plane
 /// sits cleanly underneath the foot collision spheres (`floor_z = min_sole_z - 0.002`).
-pub(crate) fn compute_g1_floor_z(parsed_urdf: &urdf_rs::Robot) -> f32 {
+pub fn compute_g1_floor_z(parsed_urdf: &urdf_rs::Robot) -> f32 {
     let mut parent_of: HashMap<&str, (&str, [f64; 3], [f64; 3])> = HashMap::new();
     for j in &parsed_urdf.joints {
         parent_of.insert(
@@ -666,6 +666,9 @@ pub fn run_g1_standing_simulation(
     sim_params.contact_damping_ratio = 4.0;
     state.set_rbd_sim_params(0, sim_params);
 
+    // The DDS shadow controller runs in a separate worker. Keep the actual
+    // inputs and commands for a full parity check before accepting its output.
+    let mut shadow_inputs = Vec::new();
     let mut video_steps = Vec::new();
     let total_steps = WARMUP_STEPS + SCORED_STEPS;
     let record_fps = req.record_fps.clamp(1, 30);
@@ -710,7 +713,7 @@ pub fn run_g1_standing_simulation(
         video_frames,
         both_feet_steps,
         peak_tilt_deg,
-        final_shoulder_err,
+        achieved_delta,
         positive_work_j,
         impact_contacts,
         impact_hit_step,
@@ -815,6 +818,10 @@ pub fn run_g1_standing_simulation(
 
             let before_shoulder = q_meas[shoulder_idx];
             let targets = controller.advance(&q_meas, quat_xyzw).to_vec();
+            let [x, y, z, w] = quat_xyzw;
+            for value in q_meas.iter().chain(&[w, x, y, z]).chain(&targets) {
+                shadow_inputs.extend_from_slice(&(*value as f32).to_le_bytes());
+            }
 
             for jr in &joint_refs {
                 let err = (targets[jr.j_idx] - q_meas[jr.j_idx]) as f32;
@@ -1028,6 +1035,9 @@ pub fn run_g1_standing_simulation(
                         "step": scored_idx + 1,
                         "total_steps": SCORED_STEPS,
                         "joint": ctrl.joint,
+                        "measured_rad": q_meas[shoulder_idx] - init_a,
+                        "tilt_deg": tilt_deg,
+                        "both_feet": both_now,
                         "peak_tilt_deg": peak_tilt_deg,
                         "both_feet_loaded_steps": both_feet_steps,
                         "video_trace": req.record_video,
@@ -1116,7 +1126,7 @@ pub fn run_g1_standing_simulation(
         }
 
         let init_a = controller.initial_angle.unwrap_or(0.0);
-        let final_err = ((init_a + ctrl.delta_rad) - q_meas[shoulder_idx]).abs();
+        let measured_delta = q_meas[shoulder_idx] - init_a;
         Ok::<_, io::Error>((
             traj,
             samples,
@@ -1124,7 +1134,7 @@ pub fn run_g1_standing_simulation(
             video_frame_idx,
             both_feet_steps,
             peak_tilt_deg,
-            final_err,
+            measured_delta,
             positive_work_j,
             impact_contacts,
             impact_hit_step,
@@ -1141,10 +1151,10 @@ pub fn run_g1_standing_simulation(
     }
 
     let stood = peak_tilt_deg < 20.0 && both_feet_steps >= SCORED_STEPS * 3 / 4;
+    let final_shoulder_err = (ctrl.delta_rad - achieved_delta).abs();
     let reached = final_shoulder_err <= 0.035;
     let impact_ok = !impact_enabled || (impact_hit_step.is_some() && recovered_step.is_some());
     let passed = stood && reached && impact_ok && env_contacts.is_empty();
-    let achieved_delta = ctrl.delta_rad - final_shoulder_err;
     let recovery_s = impact_hit_step
         .zip(recovered_step)
         .map(|(h, r)| r.saturating_sub(h) as f64 * (DT as f64));
@@ -1166,7 +1176,10 @@ pub fn run_g1_standing_simulation(
         fs::rename(&tmp, req.out_dir.join("robot-trace.jsonl"))?;
     }
 
+    fs::write(req.out_dir.join("standing-inputs.f32"), &shadow_inputs)?;
     let mut result_json = json!({
+        "engine":"nexus3d-native",
+        "standing_inputs_sha256": crate::sha256_bytes(&shadow_inputs),
         "kind": "standing-inspection",
         "robot": req.robot,
         "joint": ctrl.joint,
@@ -1212,6 +1225,9 @@ pub fn run_g1_standing_simulation(
     }
     let source_json = json!({
         "adapter": "dorobot_nexus_native::g1_standing",
+        "control_sha256": crate::sha256_bytes(include_bytes!("g1_standing.rs")),
+        "standing_inputs": {"layout":"q,quat_wxyz,target:f32le", "joints":joint_names,
+                            "steps":total_steps, "warmup":WARMUP_STEPS},
         "backend": backend_name,
         "fixture": "floating G1, gravity and loaded feet",
         "fixture_profile": if impact_enabled { "standing-impact-development" } else { "standing-development" },

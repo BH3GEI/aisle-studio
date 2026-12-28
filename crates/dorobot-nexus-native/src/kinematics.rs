@@ -815,6 +815,58 @@ impl NanoKinematics {
         aligned
     }
 
+    /// Directed version of `align_left_jaw_to_closing_yaw_base` (modulo `2*pi`, NOT `pi`):
+    /// aligns `+n` (pointing from fixed `left_finger_a` toward moving `left_finger_b`) strictly
+    /// with `close_yaw_base`. Using `close_yaw_base = PI` (`-X`) places slim fixed `left_finger_a`
+    /// inside a drawer handle pocket (`+X`) while moving `left_finger_b` opens into free air (`-X`).
+    pub fn align_left_jaw_to_closing_yaw_base_directed(
+        &self,
+        q: &[f64],
+        close_yaw_base: f64,
+    ) -> Vec<f64> {
+        let mut aligned = q.to_vec();
+        let j5 = self.left_arm_indices[4];
+        let Ok(wrist) = self.fk("left_wrist_housing", q) else {
+            return aligned;
+        };
+        let jaw_base_yaw = |w: &Transform3| -> f64 {
+            let v = w.rotate_vec([0.971944321, 0.235211045, 0.0]);
+            v[1].atan2(v[0])
+        };
+        let full_turn_err = |a: f64, b: f64| -> f64 {
+            let mut d = (b - a).rem_euclid(2.0 * std::f64::consts::PI);
+            if d > std::f64::consts::PI {
+                d -= 2.0 * std::f64::consts::PI;
+            }
+            d
+        };
+        let cur_yaw = jaw_base_yaw(&wrist);
+        let delta = full_turn_err(cur_yaw, close_yaw_base);
+        let [lo, hi] = self.limits[j5];
+        let mut best_err = f64::INFINITY;
+        let mut best_roll = q[j5];
+        for k in -2..=2 {
+            let step = (k as f64) * 2.0 * std::f64::consts::PI;
+            for cand in [q[j5] + delta + step, q[j5] - delta + step] {
+                if cand < lo + 0.05 || cand > hi - 0.05 {
+                    continue;
+                }
+                aligned[j5] = cand;
+                if let Ok(w2) = self.fk("left_wrist_housing", &aligned) {
+                    let err = full_turn_err(jaw_base_yaw(&w2), close_yaw_base).abs();
+                    if err + 0.02 < best_err
+                        || ((err - best_err).abs() <= 0.02 && cand.abs() < best_roll.abs())
+                    {
+                        best_err = err;
+                        best_roll = cand;
+                    }
+                }
+            }
+        }
+        aligned[j5] = best_roll;
+        aligned
+    }
+
     /// Solves 4-DoF left-arm IK (holding `left_j5_roll` fixed) starting strictly from `seed_q`.
     pub fn solve_left_arm_ik_from_seed(
         &self,
