@@ -228,7 +228,7 @@ def main():
         for spec in [
             {"name": "Coffee table", "shape": "four_leg_table", "dimensions_m": [1.0, 0.6, 0.45], "appearance": "wood", "surface_name": "tabletop", "physics": {"movable": False, "friction": 0.65}},
             {"name": "Chair", "shape": "box", "dimensions_m": [0.5, 0.5, 0.8], "appearance": "gray", "physics": {"movable": False, "friction": 0.6}},
-            {"name": "Red cube", "shape": "box", "dimensions_m": [0.06, 0.06, 0.06], "appearance": "red", "physics": {"movable": True, "graspable": True, "mass_kg": 0.12}},
+            {"name": "Target red cube", "shape": "box", "dimensions_m": [0.06, 0.06, 0.06], "appearance": "red", "physics": {"movable": True, "graspable": True, "mass_kg": 0.12}},
         ]:
             spec["expected_state_rev"] = rev
             r = call_tool(creds, "scene.create_asset", spec, expected_rev=rev)
@@ -244,7 +244,7 @@ def main():
                 "ops": [
                     {"op": "add", "asset": "Coffee table", "name": "Coffee table", "position_m": [0.75, 0.0, 0.0]},
                     {"op": "add", "asset": "Chair", "name": "Chair 1", "position_m": [0.95, 0.15, 0.0]},
-                    {"op": "add", "asset": "Red cube", "name": "Red cube", "position_m": [0.38, -0.32, 0.0]},
+                    {"op": "add", "asset": "Target red cube", "name": "Target red cube", "position_m": [0.38, -0.32, 0.0]},
                 ],
                 "expected_state_rev": rev,
             },
@@ -264,7 +264,7 @@ def main():
             "scene.patch",
             {
                 "instruction": "Shift Chair 1 clear of coffee table",
-                "ops": [{"op": "translate", "target": "Chair 1", "delta_m": [0.90, 0.55, 0.0]}],
+                "ops": [{"op": "translate", "target": "Chair 1", "delta_m": [0.55, 0.70, 0.0]}],
                 "expected_state_rev": rev,
             },
             expected_rev=rev,

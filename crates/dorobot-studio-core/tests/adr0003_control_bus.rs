@@ -1907,3 +1907,143 @@ fn release_blocker_and_probe_regressions() {
     fs::write(&missing_joint, r#"{"robot":"Nano","kind":"joint-inspection"}"#).unwrap();
     assert!(native_batch::validate_controller(&missing_joint).is_err());
 }
+
+#[test]
+fn ui_selection_sync_preserves_state_rev_undo_stack_and_staged_preview() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bus = Arc::new(StudioControlBus::new(tmp.path().join("aisle")));
+    let dispatcher =
+        StudioControlBus::build_dispatcher(Arc::clone(&bus), AgentPolicy::PreviewFirst);
+
+    let (_, mut rev) = dispatcher
+        .dispatch_tool("scene.get_state", &json!({}), None, None)
+        .unwrap();
+    let (_, next_rev) = dispatcher
+        .dispatch_tool(
+            "scene.create_asset",
+            &json!({
+                "name": "Bench cube",
+                "shape": "box",
+                "dimensions_m": [0.06, 0.06, 0.06],
+                "appearance": "red",
+                "physics": { "movable": true, "graspable": true, "mass_kg": 0.12 },
+                "expected_state_rev": rev
+            }),
+            Some(rev),
+            None,
+        )
+        .unwrap();
+    rev = next_rev;
+
+    let (staged, next_rev) = dispatcher
+        .dispatch_tool(
+            "scene.patch",
+            &json!({
+                "instruction": "Add bench cube",
+                "ops": [{ "op": "add", "asset": "Bench cube", "name": "Bench cube", "position_m": [0.4, 0.0, 0.0] }],
+                "expected_state_rev": rev
+            }),
+            Some(rev),
+            None,
+        )
+        .unwrap();
+    rev = next_rev;
+    let tx_id = staged["tx_id"].as_str().unwrap().to_owned();
+    let (_, next_rev) = dispatcher
+        .dispatch_tool(
+            "scene.resolve_preview",
+            &json!({ "tx_id": tx_id, "commit": true, "expected_state_rev": rev }),
+            Some(rev),
+            None,
+        )
+        .unwrap();
+    rev = next_rev;
+
+    // Simulate SceneEditorPane::sync auto-selecting the first object after applying the export.
+    let export = bus.scene.lock().unwrap().export_for_ui();
+    assert_eq!(export.selected_id, None);
+    let first_id = export.scene.instances[0].id.clone();
+    let synced_rev = bus
+        .scene
+        .lock()
+        .unwrap()
+        .sync_from_ui(
+            Some(rev),
+            export.scene.clone(),
+            export.pinned.clone(),
+            export.catalog.clone(),
+            Some(first_id.clone()),
+        )
+        .expect("selection-only sync succeeds");
+
+    // Selection is reflected in selection_brief, while state_rev stays unchanged for CAS.
+    assert_eq!(synced_rev, rev);
+    assert_eq!(
+        bus.scene
+            .lock()
+            .unwrap()
+            .selection_brief()
+            .selected
+            .map(|s| s.name),
+        Some("Bench cube".to_owned())
+    );
+
+    // Immediate MCP undo with the same expected_state_rev succeeds and actually undoes the add
+    // (no duplicate no-op undo frame was pushed by the selection-only UI sync).
+    let (undone, rev_after_undo) = dispatcher
+        .dispatch_tool(
+            "scene.undo",
+            &json!({ "expected_state_rev": rev }),
+            Some(rev),
+            None,
+        )
+        .unwrap();
+    assert_eq!(undone["instance_count"], 0);
+    assert_eq!(rev_after_undo, rev + 1);
+
+    // Redo restores the object and a staged preview survives a subsequent selection-only UI sync.
+    let (_, rev_after_redo) = dispatcher
+        .dispatch_tool(
+            "scene.redo",
+            &json!({ "expected_state_rev": rev_after_undo }),
+            Some(rev_after_undo),
+            None,
+        )
+        .unwrap();
+    let (staged2, rev_staged) = dispatcher
+        .dispatch_tool(
+            "scene.patch",
+            &json!({
+                "instruction": "Shift bench cube",
+                "ops": [{ "op": "translate", "target": "Bench cube", "delta_m": [0.1, 0.0, 0.0] }],
+                "expected_state_rev": rev_after_redo
+            }),
+            Some(rev_after_redo),
+            None,
+        )
+        .unwrap();
+    let tx2 = staged2["tx_id"].as_str().unwrap().to_owned();
+    let export2 = bus.scene.lock().unwrap().export_for_ui();
+    let synced_rev2 = bus
+        .scene
+        .lock()
+        .unwrap()
+        .sync_from_ui(
+            Some(rev_staged),
+            export2.scene,
+            export2.pinned,
+            export2.catalog,
+            Some(first_id),
+        )
+        .expect("selection sync during preview");
+    assert_eq!(synced_rev2, rev_staged);
+    let (committed2, _) = dispatcher
+        .dispatch_tool(
+            "scene.resolve_preview",
+            &json!({ "tx_id": tx2, "commit": true, "expected_state_rev": rev_staged }),
+            Some(rev_staged),
+            None,
+        )
+        .unwrap();
+    assert_eq!(committed2["status"], "applied");
+}

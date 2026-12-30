@@ -1600,7 +1600,7 @@ impl PluginPanel for Panel {
                     (ids!(ev_aux_card), Themed::Bg),
                     (ids!(ev_curve_box), Themed::Bg),
                     (ids!(ev_scrubber_card), Themed::Bg),
-                    (ids!(summary), Themed::Bg),
+                    (ids!(ev_quad_bottom.summary), Themed::Bg),
                     (ids!(ev_lbl_0), Themed::Text),
                     (ids!(ev_lbl_1), Themed::Text),
                     (ids!(ev_lbl_2), Themed::Text),
