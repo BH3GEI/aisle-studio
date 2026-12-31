@@ -173,8 +173,8 @@ impl SceneStore {
                 return None;
             }
         }
-        let changed = self.editor.scene != scene || self.selected_id != selected_id;
-        if changed {
+        let scene_changed = self.editor.scene != scene;
+        if scene_changed {
             if self.editor.scene.id != scene.id {
                 self.editor.open(scene);
             } else {
@@ -185,6 +185,12 @@ impl SceneStore {
             self.selected_id = selected_id;
             self.staged.clear();
             self.state_rev += 1;
+        } else if self.selected_id != selected_id {
+            // Viewport selection changes (including SceneEditorPane::sync's default first-object
+            // selection after applying an MCP store export) do not mutate scene geometry: update
+            // selected_id without pushing a duplicate undo frame, dropping staged previews, or
+            // bumping state_rev behind external MCP clients' optimistic CAS.
+            self.selected_id = selected_id;
         }
         Some(self.state_rev)
     }
